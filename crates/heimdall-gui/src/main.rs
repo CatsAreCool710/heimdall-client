@@ -1,0 +1,1750 @@
+//! Heimdall desktop client.
+//!
+//! Built with wxWidgets (through wxDragon), so every control is the
+//! platform's own: Win32 on Windows, GTK on Linux, Cocoa on macOS. Screen
+//! readers know these controls already. Events are also spoken through the
+//! screen reader when one is running.
+
+// No console window behind the app in release builds.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::mpsc;
+
+use heimdall_core::engine::{
+    self, Command, Event, Handle, Login, LoginLink, Moderate, Secret, describe_status,
+};
+use heimdall_core::links;
+use heimdall_core::logs;
+mod speech;
+
+use heimdall_proto::moderation::Domains;
+use heimdall_proto::{
+    AccountInfo, AdminRequest, Availability, ChannelInfo, ClientMessage, ContactInfo,
+    PendingSignup, SignupMode, Status, Target, is_echo,
+};
+use speech::Speech;
+use wxdragon::ipc::{IPCClient, IPCConnection, IPCServer};
+use wxdragon::prelude::*;
+use wxdragon::widgets::SimpleBook;
+
+const ID_TALK: i32 = 1001;
+const ID_ECHO: i32 = 1002;
+const ID_NEW_CHANNEL: i32 = 1003;
+const ID_ADD_CHANNEL: i32 = 1004;
+const ID_ADD_CONTACT: i32 = 1005;
+const ID_REMOVE: i32 = 1006;
+const ID_WHO: i32 = 1007;
+const ID_LOG_OUT: i32 = 1008;
+const ID_QUIT: i32 = 1009;
+const ID_SPEAK: i32 = 1010;
+const ID_KEYS: i32 = 1011;
+const ID_CLEAR: i32 = 1012;
+const ID_ACCOUNT_PAGE: i32 = 1013;
+const ID_AVAILABLE: i32 = 1014;
+const ID_AWAY: i32 = 1015;
+const ID_BUSY: i32 = 1016;
+const ID_STATUS_MESSAGE: i32 = 1017;
+const ID_ADMIN_SIGNUPS: i32 = 1018;
+const ID_ADMIN_MODE: i32 = 1019;
+const ID_ADMIN_ACCOUNTS: i32 = 1020;
+const ID_ADMIN_PAGE: i32 = 1021;
+const ID_VERIFY: i32 = 1022;
+const ID_LINK_DEVICE: i32 = 1023;
+const ID_START_OVER: i32 = 1024;
+const ID_CHANGE_KEYS: i32 = 1029;
+const ID_RECOVERY: i32 = 1030;
+const ID_SOLO: i32 = 1031;
+const ID_CH_INFO: i32 = 1032;
+const ID_CH_LIMIT: i32 = 1033;
+const ID_CH_KICK: i32 = 1034;
+const ID_CH_BAN: i32 = 1035;
+const ID_CH_UNBAN: i32 = 1036;
+const ID_CH_ADMIN: i32 = 1037;
+const ID_CH_UNADMIN: i32 = 1038;
+const ID_CH_SERVERS: i32 = 1039;
+const ID_LOG_OFF: i32 = 1025;
+const ID_LOG_NORMAL: i32 = 1026;
+const ID_LOG_DETAILED: i32 = 1027;
+const ID_LOG_FOLDER: i32 = 1028;
+
+/// The talk key: backtick, left of 1 on US keyboards.
+const KEY_TALK: i32 = '`' as i32;
+
+/// Topic for messages from a second copy of the app, such as a login link
+/// opened while this one runs.
+const IPC_TOPIC: &str = "heimdall";
+const IPC_SHOW: &str = "show";
+
+const KEYS_HELP: &str = "Hold the backtick key (`), left of 1, to talk to the selected conversation, and let go to stop.\n\
+Ctrl+T starts talking, and Ctrl+T again stops, from anywhere in the window.\n\
+Ctrl+E selects Echo, the test contact that plays back what you say.\n\
+Ctrl+N makes a new channel. Ctrl+Shift+A adds an existing channel. Ctrl+K adds a contact.\n\
+Ctrl+D removes the selected conversation. Ctrl+W says who is online in the selected channel.\n\
+Ctrl+Shift+V shows the safety words to compare with the selected contact, to verify them.\n\
+Ctrl+Shift+L links a new device to your account, with the code it shows.\n\
+Ctrl+1, Ctrl+2 and Ctrl+3 set your status to available, away or busy. Ctrl+Shift+M sets a status message.\n\
+Ctrl+Shift+S turns spoken announcements on or off. Ctrl+L logs out. Ctrl+Q quits.\n\
+The activity log below the buttons keeps everything that was announced.";
+
+thread_local! {
+    /// Handles queued engine events and links on the UI thread.
+    static PUMP: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
+}
+
+/// Runs the pump; queued from other threads with `call_after`.
+fn pump() {
+    PUMP.with(|p| {
+        if let Some(f) = p.borrow_mut().as_mut() {
+            f();
+        }
+    });
+}
+
+fn wake_pump() {
+    wxdragon::app::call_after(Box::new(pump));
+    wxdragon::app::wake_up_idle();
+}
+
+/// One row of the conversation list.
+#[derive(Clone, PartialEq)]
+enum Item {
+    Channel(ChannelInfo),
+    Contact(ContactInfo),
+}
+
+impl Item {
+    fn target(&self) -> Target {
+        match self {
+            Item::Channel(c) => Target::Channel(c.name.clone()),
+            Item::Contact(c) => Target::Contact(c.name.clone()),
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Item::Channel(c) => &c.name,
+            Item::Contact(c) => &c.name,
+        }
+    }
+
+    /// What the list shows and the screen reader reads.
+    fn label(&self) -> String {
+        match self {
+            Item::Channel(c) => {
+                let online = match c.online {
+                    0 => "nobody online".to_string(),
+                    1 => "1 online".to_string(),
+                    n => format!("{n} online"),
+                };
+                format!("{}: channel, {online}", c.name)
+            }
+            Item::Contact(c) if is_echo(&c.name) => {
+                format!("{}: test contact, plays back what you say", c.name)
+            }
+            Item::Contact(c) => {
+                let state = if !c.mutual {
+                    "has not added you back".to_string()
+                } else if !c.online {
+                    "offline".to_string()
+                } else if c.status == Status::default() {
+                    "online".to_string()
+                } else {
+                    format!("online, {}", describe_status(&c.status))
+                };
+                let verified = if c.verified { ", verified" } else { "" };
+                format!("{}: contact, {state}{verified}", c.name)
+            }
+        }
+    }
+}
+
+/// What admins see of the server.
+#[derive(Default)]
+struct AdminView {
+    signups: SignupMode,
+    pending: Vec<PendingSignup>,
+    accounts: Vec<AccountInfo>,
+}
+
+#[derive(Clone, Copy)]
+struct Widgets {
+    frame: Frame,
+    book: SimpleBook,
+    server: TextCtrl,
+    username: TextCtrl,
+    password: TextCtrl,
+    remember: CheckBox,
+    login_button: Button,
+    login_status: StaticText,
+    list: ListBox,
+    talk_button: Button,
+    activity: TextCtrl,
+}
+
+struct App {
+    w: Widgets,
+    config: Config,
+    speech: Speech,
+    engine: Option<Handle>,
+    events_tx: mpsc::Sender<Event>,
+    items: Vec<Item>,
+    /// In a talk turn, as far as the UI knows.
+    talking: bool,
+    /// Solo mode is on.
+    solo: bool,
+    /// The talk key is down.
+    key_held: bool,
+    /// Our address while logged in.
+    address: String,
+    /// The WebSocket we are connected to, for the account web page.
+    server_url: String,
+    admin: Option<AdminView>,
+    status: Status,
+    /// A device token handed over at login, saved once the address is known.
+    new_token: Option<String>,
+    /// The address whose saved login this session started with.
+    saved_login: Option<String>,
+    /// Verified contacts whose keys changed, until accepted.
+    keys_changed: Vec<String>,
+}
+
+type Shared = Rc<RefCell<App>>;
+
+impl App {
+    fn say(&mut self, text: &str) {
+        self.w.activity.append_text(&format!("{text}\n"));
+        self.speech.say(text);
+    }
+
+    fn logged_in(&self) -> bool {
+        self.engine.is_some() && !self.address.is_empty()
+    }
+
+    fn selected(&self) -> Option<&Item> {
+        self.w
+            .list
+            .get_selection()
+            .and_then(|i| self.items.get(i as usize))
+    }
+
+    fn send(&self, command: Command) {
+        if let Some(engine) = &self.engine {
+            engine.send(command);
+        }
+    }
+
+    fn send_msg(&self, msg: ClientMessage) {
+        self.send(Command::Send(msg));
+    }
+
+    fn talk_start(&mut self) {
+        if self.engine.is_none() || self.talking {
+            return;
+        }
+        let Some(target) = self.selected().map(Item::target) else {
+            self.say("Pick a conversation first.");
+            return;
+        };
+        self.talking = true;
+        self.send(Command::TalkStart(target));
+    }
+
+    fn talk_stop(&mut self) {
+        if self.talking {
+            self.talking = false;
+            self.send(Command::TalkStop);
+        }
+    }
+
+    fn show_talking(&self) {
+        self.w
+            .talk_button
+            .set_label(if self.talking { "Stop talking" } else { "Talk" });
+    }
+
+    fn status_line(&mut self, text: &str) {
+        self.w.login_status.set_label(text);
+        self.speech.say(text);
+    }
+
+    /// Logs in with what is typed on the login page.
+    fn login(&mut self) {
+        let server = self.w.server.get_value().trim().to_string();
+        let username = self.w.username.get_value().trim().to_string();
+        let password = self.w.password.get_value();
+        if username.is_empty() || password.is_empty() {
+            self.status_line("Fill in your address and password.");
+            return;
+        }
+        self.config.write_string("server", &server);
+        self.config.write_string("username", &username);
+        let remember = self.w.remember.is_checked();
+        self.config.write_bool("remember", remember);
+        self.config.flush(false);
+        self.saved_login = None;
+        self.start(Login {
+            server,
+            username,
+            secret: Secret::Password(password),
+            remember_as: remember.then(links::device_label),
+            key_store: None,
+        });
+    }
+
+    /// Logs in with the login saved for the last address, if there is one.
+    fn login_saved(&mut self) -> bool {
+        let username = self.w.username.get_value().trim().to_string();
+        if username.is_empty() || !self.config.read_bool("remember", true) {
+            return false;
+        }
+        let Some(token) = links::saved_token(&username) else {
+            return false;
+        };
+        // Connect where we last got in, so a server found by discovery
+        // does not need finding again.
+        let server = self.config.read_string("connected_server", "");
+        let server = if server.is_empty() {
+            self.w.server.get_value().trim().to_string()
+        } else {
+            server
+        };
+        self.saved_login = Some(username.clone());
+        self.start(Login {
+            server,
+            username,
+            secret: Secret::Token(token),
+            remember_as: None,
+            key_store: None,
+        });
+        true
+    }
+
+    /// Logs in with a link from the account web page.
+    fn login_link(&mut self, link: LoginLink) {
+        self.w.username.set_value(&link.address);
+        self.config.write_string("username", &link.address);
+        self.config.flush(false);
+        let remember = self.w.remember.is_checked();
+        self.saved_login = None;
+        self.say(&format!("Logging in as {} from a link.", link.address));
+        self.start(Login {
+            server: link.server,
+            username: link.address,
+            secret: Secret::Token(link.token),
+            remember_as: remember.then(links::device_label),
+            key_store: None,
+        });
+    }
+
+    fn start(&mut self, mut login: Login) {
+        // Encryption keys live per account, next to the app's settings.
+        login.key_store = links::key_store(&login.username);
+        self.w.login_button.enable(false);
+        self.w.login_status.set_label("Connecting...");
+        let tx = self.events_tx.clone();
+        self.engine = Some(engine::start(login, move |event| {
+            let _ = tx.send(event);
+            wake_pump();
+        }));
+    }
+
+    /// Logs out for good on this computer: the saved login is revoked.
+    fn log_out(&mut self) {
+        if self.logged_in() && links::saved_token(&self.address).is_some() {
+            self.send_msg(ClientMessage::ForgetDevice);
+            links::forget_token(&self.address);
+        }
+        // Dropping the engine closes the connection; its Closed event
+        // returns to the login page.
+        self.engine = None;
+    }
+
+    /// Handles an engine event. Returns it back if it needs a dialog,
+    /// which is shown once the app is no longer borrowed.
+    fn handle(&mut self, event: Event) -> Option<Event> {
+        match event {
+            Event::DeviceToken(token) => self.new_token = Some(token),
+            Event::Connected {
+                address,
+                server,
+                admin,
+                ..
+            } => {
+                self.address = address;
+                self.server_url = server;
+                if let Some(token) = self.new_token.take()
+                    && let Err(e) = links::save_token(&self.address, &token)
+                {
+                    self.say(&format!("Could not save the login on this computer: {e}"));
+                }
+                self.config.write_string("username", &self.address);
+                self.config
+                    .write_string("connected_server", &self.server_url);
+                self.config.flush(false);
+                self.admin = admin.then(AdminView::default);
+                self.status = Status::default();
+                build_menus(&self.w.frame, self.speech.enabled, admin, &self.status);
+                self.w
+                    .frame
+                    .set_title(&format!("Heimdall - {}", self.address));
+                self.w.password.set_value("");
+                self.w.login_status.set_label("");
+                self.w.book.set_selection(1);
+                self.w.list.set_focus();
+                if admin {
+                    self.say("You are an admin of this server: see the Admin menu.");
+                }
+                self.speech.focus_moved();
+            }
+            Event::LoginRefused => {
+                // A saved login that no longer works is of no use.
+                if let Some(address) = self.saved_login.take() {
+                    links::forget_token(&address);
+                }
+            }
+            Event::OwnStatus(status) => {
+                self.status = status;
+                check_status(&self.w.frame, &self.status);
+                let text = format!("Your status: {}.", describe_status(&self.status));
+                self.say(&text);
+            }
+            Event::Admin {
+                signups,
+                pending,
+                accounts,
+            } => {
+                self.admin = Some(AdminView {
+                    signups,
+                    pending,
+                    accounts,
+                });
+            }
+            Event::Lists { channels, contacts } => self.set_lists(channels, contacts),
+            Event::Say(text) => self.say(&text),
+            Event::Talking(on) => {
+                self.talking = on;
+                self.show_talking();
+            }
+            // Every conversation is encrypted; nothing worth saying aloud.
+            Event::Secured(_) => {}
+            // The engine has said what to do; the menus have the commands.
+            event @ (Event::NeedsLink { .. } | Event::RecoveryKey { .. }) => return Some(event),
+            Event::Linked | Event::LinkRequested => {}
+            Event::KeysChanged { contact, verified } => {
+                if verified && !self.keys_changed.contains(&contact) {
+                    self.keys_changed.push(contact);
+                }
+            }
+            event @ Event::SafetyWords { .. } => return Some(event),
+            Event::Closed(reason) => {
+                self.engine = None;
+                self.address.clear();
+                self.admin = None;
+                self.new_token = None;
+                self.talking = false;
+                self.show_talking();
+                self.items.clear();
+                self.w.list.clear();
+                build_menus(
+                    &self.w.frame,
+                    self.speech.enabled,
+                    false,
+                    &Status::default(),
+                );
+                self.w.frame.set_title("Heimdall");
+                self.w.book.set_selection(0);
+                self.w.login_button.enable(true);
+                self.status_line(&reason);
+                self.w.password.set_focus();
+            }
+        }
+        None
+    }
+
+    fn set_lists(&mut self, channels: Vec<ChannelInfo>, contacts: Vec<ContactInfo>) {
+        let keep = self.selected().map(Item::target);
+        self.items = channels
+            .into_iter()
+            .map(Item::Channel)
+            .chain(contacts.into_iter().map(Item::Contact))
+            .collect();
+        let labels: Vec<String> = self.items.iter().map(Item::label).collect();
+        let list = self.w.list;
+        // Change rows in place where possible so the screen reader is not
+        // thrown back to the top of the list on every update.
+        let count = list.get_count() as usize;
+        for (i, label) in labels.iter().enumerate() {
+            if i < count {
+                if list.get_string(i as u32).as_deref() != Some(label.as_str()) {
+                    list.set_string(i as u32, label);
+                }
+            } else {
+                list.append(label);
+            }
+        }
+        for i in (labels.len()..count).rev() {
+            list.delete(i as u32);
+        }
+        let had = keep.is_some();
+        let found = keep.and_then(|t| self.items.iter().position(|i| i.target() == t));
+        match found {
+            Some(index) => {
+                if list.get_selection() != Some(index as u32) {
+                    list.set_selection(index as u32, true);
+                }
+            }
+            // First fill: start at the top.
+            None if !had => {
+                if !self.items.is_empty() {
+                    list.set_selection(0, true);
+                }
+            }
+            // What was selected is gone. Selecting another row instead
+            // could send the next talk somewhere unexpected, such as a
+            // whole channel, so nothing is selected.
+            None => {
+                if let Some(current) = list.get_selection() {
+                    list.set_selection(current, false);
+                }
+                self.say(
+                    "The conversation you had selected is gone from your lists. Pick another.",
+                );
+            }
+        }
+    }
+
+    fn select_echo(&mut self) {
+        if let Some(i) = self
+            .items
+            .iter()
+            .position(|i| matches!(i, Item::Contact(c) if is_echo(&c.name)))
+        {
+            self.w.list.set_selection(i as u32, true);
+            self.w.list.set_focus();
+            self.speech.focus_moved();
+        }
+    }
+
+    fn set_availability(&self, availability: Availability) {
+        let status = Status {
+            availability,
+            message: self.status.message.clone(),
+        };
+        self.send(Command::SetStatus(status));
+    }
+
+    /// Opens a page of the server's web site in the browser.
+    fn open_web(&mut self, page: &str) {
+        let Some(account) = engine::account_page(&self.server_url) else {
+            self.say("Log in first.");
+            return;
+        };
+        let url = account.trim_end_matches("/account").to_string() + page;
+        if let Err(e) = webbrowser::open(&url) {
+            self.say(&format!("Could not open the browser: {e}"));
+        }
+    }
+}
+
+/// Asks for a line of text. Returns `None` if cancelled.
+fn ask_with(parent: &Frame, question: &str, title: &str, value: &str) -> Option<String> {
+    let dialog = TextEntryDialog::builder(parent, question, title)
+        .with_default_value(value)
+        .build();
+    if dialog.show_modal() != ID_OK {
+        return None;
+    }
+    dialog.get_value().map(|v| v.trim().to_string())
+}
+
+/// Asks for a line of text. Returns `None` if cancelled or empty.
+fn ask(parent: &Frame, question: &str, title: &str) -> Option<String> {
+    ask_with(parent, question, title, "").filter(|v| !v.is_empty())
+}
+
+fn confirm(parent: &Frame, question: &str, title: &str) -> bool {
+    let dialog = MessageDialog::builder(parent, question, title)
+        .with_style(
+            MessageDialogStyle::YesNo
+                | MessageDialogStyle::IconQuestion
+                | MessageDialogStyle::NoDefault,
+        )
+        .build();
+    dialog.show_modal() == ID_YES
+}
+
+/// Lets the user pick one of `choices`. Returns its index.
+fn choose(
+    parent: &Frame,
+    question: &str,
+    title: &str,
+    choices: &[String],
+    selected: usize,
+) -> Option<usize> {
+    let refs: Vec<&str> = choices.iter().map(String::as_str).collect();
+    let dialog = SingleChoiceDialog::builder(parent, question, title, &refs).build();
+    dialog.set_selection(selected as i32);
+    if dialog.show_modal() != ID_OK {
+        return None;
+    }
+    usize::try_from(dialog.get_selection()).ok()
+}
+
+/// Admin menu commands. Each shows dialogs, then sends one request; the
+/// server answers with the new state and a line saying what happened.
+fn admin_action(app: &Shared, id: i32) {
+    let frame = app.borrow().w.frame;
+    let Some((signups, pending, accounts, me)) = app.borrow().admin.as_ref().map(|a| {
+        let name = app
+            .borrow()
+            .address
+            .split('@')
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        (a.signups, a.pending.clone(), a.accounts.clone(), name)
+    }) else {
+        return;
+    };
+    match id {
+        ID_ADMIN_SIGNUPS => {
+            if pending.is_empty() {
+                app.borrow_mut().say("No sign-ups are waiting.");
+                return;
+            }
+            let rows: Vec<String> = pending
+                .iter()
+                .map(|p| {
+                    if p.note.is_empty() {
+                        p.name.clone()
+                    } else {
+                        format!("{}: {}", p.name, p.note)
+                    }
+                })
+                .collect();
+            let Some(i) = choose(
+                &frame,
+                "Sign-ups waiting for approval:",
+                "Sign-up requests",
+                &rows,
+                0,
+            ) else {
+                return;
+            };
+            let name = pending[i].name.clone();
+            let actions = [format!("Approve {name}"), format!("Turn {name} away")];
+            match choose(
+                &frame,
+                &format!("What to do with {name}'s request?"),
+                "Sign-up request",
+                &actions,
+                0,
+            ) {
+                Some(0) => app
+                    .borrow()
+                    .send_msg(ClientMessage::Admin(AdminRequest::Approve { name })),
+                Some(1)
+                    if confirm(
+                        &frame,
+                        &format!("Turn {name} away? Their request is deleted."),
+                        "Turn away",
+                    ) =>
+                {
+                    app.borrow()
+                        .send_msg(ClientMessage::Admin(AdminRequest::Reject { name }));
+                }
+                _ => {}
+            }
+        }
+        ID_ADMIN_MODE => {
+            let modes = [SignupMode::Closed, SignupMode::Approval, SignupMode::Open];
+            let rows = vec![
+                "Closed: only admins make accounts".to_string(),
+                "By approval: anyone may ask, an admin lets them in".to_string(),
+                "Open: anyone may sign up".to_string(),
+            ];
+            let now = modes.iter().position(|m| *m == signups).unwrap_or(0);
+            if let Some(i) = choose(&frame, "Who may create an account?", "Sign-ups", &rows, now)
+                && i != now
+            {
+                app.borrow()
+                    .send_msg(ClientMessage::Admin(AdminRequest::SetSignups {
+                        mode: modes[i],
+                    }));
+            }
+        }
+        ID_ADMIN_ACCOUNTS => {
+            let rows: Vec<String> = accounts
+                .iter()
+                .map(|a| {
+                    let mut row = a.name.clone();
+                    if a.admin {
+                        row += ", admin";
+                    }
+                    if a.disabled {
+                        row += ", disabled";
+                    }
+                    row
+                })
+                .collect();
+            let Some(i) = choose(&frame, "Accounts on this server:", "Accounts", &rows, 0) else {
+                return;
+            };
+            let account = &accounts[i];
+            let name = account.name.clone();
+            if name.eq_ignore_ascii_case(&me) {
+                app.borrow_mut().say("You cannot disable your own account.");
+            } else if account.disabled {
+                if confirm(
+                    &frame,
+                    &format!("Enable {name}, so they can log in again?"),
+                    "Enable account",
+                ) {
+                    app.borrow()
+                        .send_msg(ClientMessage::Admin(AdminRequest::Enable { name }));
+                }
+            } else if confirm(
+                &frame,
+                &format!("Disable {name}? They are logged out on every device at once."),
+                "Disable account",
+            ) {
+                app.borrow()
+                    .send_msg(ClientMessage::Admin(AdminRequest::Disable { name }));
+            }
+        }
+        ID_ADMIN_PAGE => app.borrow_mut().open_web("/admin"),
+        _ => {}
+    }
+}
+
+/// Menu commands and buttons. Dialogs are shown without holding the app
+/// borrowed, so engine events can still be handled while one is open.
+fn action(app: &Shared, id: i32) {
+    let frame = app.borrow().w.frame;
+    match id {
+        ID_TALK => {
+            let mut a = app.borrow_mut();
+            if a.talking {
+                a.talk_stop();
+            } else {
+                a.talk_start();
+            }
+        }
+        ID_ECHO => app.borrow_mut().select_echo(),
+        ID_NEW_CHANNEL => {
+            if let Some(name) = ask(&frame, "Name of the new channel:", "New channel") {
+                app.borrow().send(Command::CreateChannel(name));
+            }
+        }
+        ID_ADD_CHANNEL => {
+            if let Some(name) = ask(&frame, "Name of the channel to add:", "Add channel") {
+                app.borrow().send(Command::AddChannel(name));
+            }
+        }
+        ID_ADD_CONTACT => {
+            if let Some(name) = ask(
+                &frame,
+                "Name or address of the person to add, as in kim or kim@example.org:",
+                "Add contact",
+            ) {
+                app.borrow().send(Command::AddContact(name));
+            }
+        }
+        ID_REMOVE => {
+            let selected = app.borrow().selected().cloned();
+            match selected {
+                None => app.borrow_mut().say("Nothing is selected."),
+                Some(Item::Contact(c)) if is_echo(&c.name) => {
+                    app.borrow_mut().say("Echo is always on the list.")
+                }
+                Some(item) => {
+                    let name = item.name().to_string();
+                    let question = match item {
+                        Item::Channel(_) => format!("Remove {name} from your list?"),
+                        Item::Contact(_) => format!(
+                            "Remove {name} from your contacts? Your conversation with them is closed for both of you."
+                        ),
+                    };
+                    if confirm(&frame, &question, "Remove") {
+                        app.borrow().send(Command::Remove(item.target()));
+                    }
+                }
+            }
+        }
+        ID_WHO => {
+            let selected = app.borrow().selected().cloned();
+            match selected {
+                Some(Item::Channel(c)) => app.borrow().send(Command::Who(c.name)),
+                Some(Item::Contact(c)) => {
+                    let text = Item::Contact(c).label();
+                    app.borrow_mut().say(&text);
+                }
+                None => app.borrow_mut().say("Nothing is selected."),
+            }
+        }
+        ID_CLEAR => app.borrow().w.activity.clear(),
+        ID_SOLO => {
+            let selected = app.borrow().selected().map(Item::target);
+            let mut a = app.borrow_mut();
+            let target = if a.solo { None } else { selected };
+            if !a.solo && target.is_none() {
+                a.say("Select a conversation first.");
+                return;
+            }
+            a.solo = target.is_some();
+            if let Some(bar) = frame.get_menu_bar() {
+                bar.check_item(ID_SOLO, a.solo);
+            }
+            a.send(Command::Solo(target));
+        }
+        ID_CH_INFO | ID_CH_LIMIT | ID_CH_KICK | ID_CH_BAN | ID_CH_UNBAN | ID_CH_ADMIN
+        | ID_CH_UNADMIN | ID_CH_SERVERS => channel_command(app, &frame, id),
+        ID_AVAILABLE => app.borrow().set_availability(Availability::Available),
+        ID_AWAY => app.borrow().set_availability(Availability::Away),
+        ID_BUSY => app.borrow().set_availability(Availability::Busy),
+        ID_STATUS_MESSAGE => {
+            let (current, logged_in) = {
+                let a = app.borrow();
+                (a.status.clone(), a.logged_in())
+            };
+            if !logged_in {
+                return;
+            }
+            let question = "Status message, shown to your contacts. Leave it empty for none:";
+            if let Some(message) = ask_with(&frame, question, "Status message", &current.message) {
+                let status = Status {
+                    availability: current.availability,
+                    message,
+                };
+                app.borrow().send(Command::SetStatus(status));
+            }
+        }
+        ID_ACCOUNT_PAGE => app.borrow_mut().open_web("/account"),
+        ID_VERIFY => {
+            let selected = app.borrow().selected().cloned();
+            match selected {
+                Some(Item::Contact(c)) if !is_echo(&c.name) => {
+                    app.borrow().send(Command::SafetyWords(c.name))
+                }
+                _ => app.borrow_mut().say("Select a contact to verify."),
+            }
+        }
+        ID_LINK_DEVICE => {
+            if !app.borrow().logged_in() {
+                return;
+            }
+            let question = "On the new device, log in to your account. It shows an 8-digit code. Type that code here:";
+            if let Some(code) = ask(&frame, question, "Link a device") {
+                app.borrow().send(Command::LinkDevice(code));
+            }
+        }
+        ID_START_OVER => {
+            if !app.borrow().logged_in() {
+                return;
+            }
+            let question = "Start over with new keys? Use this only if you have no other device to link this one with. \
+Your other devices are unlinked, your contacts see that your keys changed, and your saved lists start empty.";
+            if confirm(&frame, question, "Start over") {
+                app.borrow().send(Command::StartOver);
+            }
+        }
+        ID_RECOVERY => {
+            if !app.borrow().logged_in() {
+                return;
+            }
+            let question = "Make a new recovery key? The words you have now stop working.";
+            if confirm(&frame, question, "Recovery key") {
+                app.borrow().send(Command::SetUpRecovery);
+            }
+        }
+        ID_CHANGE_KEYS => {
+            if !app.borrow().logged_in() {
+                return;
+            }
+            let question = "Change your account's keys? Do this if a device was lost or stolen. Every other device and browser is logged out and has to be linked again. Your contacts see that your keys changed, and contacts who verified you will need to verify again. Your lists are kept.";
+            if confirm(&frame, question, "Change keys") {
+                app.borrow().send(Command::ChangeKeys);
+            }
+        }
+        ID_LOG_OUT => app.borrow_mut().log_out(),
+        ID_QUIT => {
+            frame.close(false);
+        }
+        ID_LOG_OFF | ID_LOG_NORMAL | ID_LOG_DETAILED => {
+            let level = match id {
+                ID_LOG_OFF => logs::Level::Off,
+                ID_LOG_DETAILED => logs::Level::Detailed,
+                _ => logs::Level::Normal,
+            };
+            logs::set_level(level);
+            check_log_level(&frame);
+            let mut a = app.borrow_mut();
+            a.config.write_string("log_level", level.name());
+            a.config.flush(false);
+            a.say(match level {
+                logs::Level::Off => "Diagnostic log off.",
+                logs::Level::Normal => "Diagnostic log normal.",
+                logs::Level::Detailed => {
+                    "Detailed diagnostic log on. It names your conversations, so share it only with someone you trust."
+                }
+            });
+        }
+        ID_LOG_FOLDER => match logs::dir() {
+            Some(dir) => {
+                let _ = std::fs::create_dir_all(&dir);
+                if webbrowser::open(&dir.to_string_lossy()).is_err() {
+                    app.borrow_mut()
+                        .say(&format!("The logs are in {}.", dir.display()));
+                }
+            }
+            None => app
+                .borrow_mut()
+                .say("There is no log folder on this computer."),
+        },
+        ID_SPEAK => {
+            let mut a = app.borrow_mut();
+            a.speech.enabled = !a.speech.enabled;
+            let on = a.speech.enabled;
+            a.config.write_bool("speak", on);
+            a.config.flush(false);
+            if let Some(bar) = frame.get_menu_bar() {
+                bar.check_item(ID_SPEAK, on);
+            }
+            // Say it even when turning speech off, so the change is heard.
+            let text = if on {
+                "Spoken announcements on."
+            } else {
+                "Spoken announcements off."
+            };
+            a.w.activity.append_text(&format!("{text}\n"));
+            a.speech.enabled = true;
+            a.speech.say(text);
+            a.speech.enabled = on;
+        }
+        ID_KEYS => {
+            MessageDialog::builder(&frame, KEYS_HELP, "Keys")
+                .with_style(MessageDialogStyle::OK)
+                .build()
+                .show_modal();
+        }
+        ID_ADMIN_SIGNUPS | ID_ADMIN_MODE | ID_ADMIN_ACCOUNTS | ID_ADMIN_PAGE => {
+            admin_action(app, id)
+        }
+        _ => {}
+    }
+}
+
+/// Shows the safety words to compare with a contact and asks whether
+/// they match. A verified contact whose keys changed gets the new keys
+/// accepted if they do.
+/// A Channel menu command for the selected channel.
+fn channel_command(app: &Shared, frame: &Frame, id: i32) {
+    let selected = app.borrow().selected().cloned();
+    let Some(Item::Channel(c)) = selected else {
+        app.borrow_mut().say("Select a channel first.");
+        return;
+    };
+    let channel = c.name;
+    let person = |question: &str, title: &str| ask(frame, question, title);
+    let what = match id {
+        ID_CH_INFO => Some(Moderate::Show),
+        ID_CH_LIMIT => ask(
+            frame,
+            &format!("Longest turn in {channel}, in seconds. 0 uses the server's limit."),
+            "Longest turn",
+        )
+        .and_then(|t| match t.trim().parse::<u32>() {
+            Ok(n) => Some(Moderate::TalkLimit(n)),
+            Err(_) => {
+                app.borrow_mut().say("That is not a number of seconds.");
+                None
+            }
+        }),
+        ID_CH_KICK => person(
+            &format!("Who to put out of {channel}? Their name, or name@server."),
+            "Kick",
+        )
+        .map(Moderate::Kick),
+        ID_CH_BAN => person(
+            &format!("Who to ban from {channel}? Their name, or name@server."),
+            "Ban",
+        )
+        .map(Moderate::Ban),
+        ID_CH_UNBAN => {
+            person(&format!("Who to let back into {channel}?"), "Unban").map(Moderate::Unban)
+        }
+        ID_CH_ADMIN => person(
+            &format!("Who to make an admin of {channel}? Their name, or name@server."),
+            "Make admin",
+        )
+        .map(Moderate::MakeAdmin),
+        ID_CH_UNADMIN => person(
+            &format!("Whose admin rights in {channel} to take?"),
+            "Remove admin",
+        )
+        .map(Moderate::RemoveAdmin),
+        ID_CH_SERVERS => servers_dialog(frame, &channel).map(Moderate::Servers),
+        _ => None,
+    };
+    if let Some(what) = what {
+        app.borrow().send(Command::Moderate { channel, what });
+    }
+}
+
+/// Which servers' accounts may join a channel.
+fn servers_dialog(frame: &Frame, channel: &str) -> Option<Domains> {
+    let choices = [
+        "Anyone".to_string(),
+        "Only accounts of some servers".to_string(),
+        "Everyone but accounts of some servers".to_string(),
+    ];
+    let pick = choose(
+        frame,
+        &format!("Who may join {channel}?"),
+        "Which servers",
+        &choices,
+        0,
+    )?;
+    if pick == 0 {
+        return Some(Domains::Open);
+    }
+    let list = ask(
+        frame,
+        "Which servers? Their domains, separated by spaces or commas, such as example.org.",
+        "Which servers",
+    )?;
+    let domains: Vec<String> = list
+        .split([' ', ','])
+        .map(|d| d.trim().to_lowercase())
+        .filter(|d| !d.is_empty())
+        .collect();
+    Some(if pick == 1 {
+        Domains::Allow(domains)
+    } else {
+        Domains::Block(domains)
+    })
+}
+
+/// This device has no account keys yet: link it, restore them with the
+/// recovery key, or start over.
+fn needs_link_dialog(app: &Shared, code: &str) {
+    let frame = app.borrow().w.frame;
+    let (a, b) = code.split_at(code.len() / 2);
+    // A message box, so screen readers read all of it when it opens; text
+    // spoken by the app could be cut off by the focus moving.
+    let text = format!(
+        "This device is not linked to your account yet, so it cannot join conversations. Echo works meanwhile.
+
+To link it from a device where you already use Heimdall, choose File, Link a device there, and type {a} {b}. Then choose Cancel here.
+
+Or restore your account's keys with your recovery key, or start over with new keys."
+    );
+    let dialog = MessageDialog::builder(&frame, &text, "Link this device")
+        .with_style(
+            MessageDialogStyle::YesNo
+                | MessageDialogStyle::Cancel
+                | MessageDialogStyle::CancelDefault
+                | MessageDialogStyle::IconInformation,
+        )
+        .build();
+    dialog.set_yes_no_labels("&Restore with recovery key", "&Start over");
+    match dialog.show_modal() {
+        ID_YES => {
+            let Some(key) = ask(
+                &frame,
+                "Type your recovery key: the twelve words, in order, with spaces between them.",
+                "Restore with recovery key",
+            ) else {
+                return;
+            };
+            app.borrow().send(Command::Recover(key));
+        }
+        ID_NO => {
+            let question = "Start over with new keys? Your other devices are unlinked, your contacts see that your keys changed, and your saved lists start empty. If you have your recovery key, restore with it instead.";
+            if confirm(&frame, question, "Start over") {
+                app.borrow().send(Command::StartOver);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Shows a new recovery key, once.
+fn recovery_key_dialog(app: &Shared, words: &[String]) {
+    let frame = app.borrow().w.frame;
+    let numbered: Vec<String> = words
+        .iter()
+        .enumerate()
+        .map(|(i, w)| format!("{}. {w}", i + 1))
+        .collect();
+    let text = format!(
+        "Your recovery key is these twelve words:
+
+{}
+
+Write them down and keep them somewhere safe, away from this computer. If you lose your devices, they get you back into your account on a new one, with your contacts and channels. Anyone who has them can do the same, so keep them private.
+
+They are not shown again. To make new ones, choose File, Make a new recovery key.",
+        numbered.join("
+")
+    );
+    MessageDialog::builder(&frame, &text, "Your recovery key")
+        .with_style(MessageDialogStyle::OK | MessageDialogStyle::IconInformation)
+        .build()
+        .show_modal();
+}
+
+fn safety_words_dialog(app: &Shared, contact: &str, words: &[String]) {
+    let frame = app.borrow().w.frame;
+    let changed = app.borrow().keys_changed.iter().any(|c| c == contact);
+    let words = words.join(" ");
+    app.borrow_mut()
+        .say(&format!("Safety words with {contact}: {words}."));
+    let question = if changed {
+        format!(
+            "{contact}'s keys changed. Read these words to {contact}, in person or by phone, and have them read theirs:\n\n{words}\n\nDo they match? Yes accepts the new keys and marks {contact} verified."
+        )
+    } else {
+        format!(
+            "Read these words to {contact}, in person or by phone, and have them read theirs:\n\n{words}\n\nDo they match? Yes marks {contact} verified."
+        )
+    };
+    let matched = confirm(&frame, &question, &format!("Verify {contact}"));
+    let a = app.borrow();
+    if matched {
+        if changed {
+            a.send(Command::AcceptKeys(contact.to_string()));
+        }
+        a.send(Command::SetVerified(contact.to_string(), true));
+        drop(a);
+        app.borrow_mut().keys_changed.retain(|c| c != contact);
+    } else {
+        a.send(Command::SetVerified(contact.to_string(), false));
+        drop(a);
+        app.borrow_mut().say(&format!(
+            "The words did not match, so {contact} is not verified. If you expected them to match, someone may be in between."
+        ));
+    }
+}
+
+/// Ticks the diagnostic log level in the Options menu.
+fn check_log_level(frame: &Frame) {
+    if let Some(bar) = frame.get_menu_bar() {
+        let level = logs::level();
+        bar.check_item(ID_LOG_OFF, level == logs::Level::Off);
+        bar.check_item(ID_LOG_NORMAL, level == logs::Level::Normal);
+        bar.check_item(ID_LOG_DETAILED, level == logs::Level::Detailed);
+    }
+}
+
+/// Builds the menu bar. The Admin menu is only there for admins.
+fn build_menus(frame: &Frame, speak: bool, admin: bool, status: &Status) {
+    let file = Menu::builder()
+        .append_item(
+            ID_ACCOUNT_PAGE,
+            "Open my &account page",
+            "Devices, password and login links, in the browser",
+        )
+        .append_item(
+            ID_LINK_DEVICE,
+            "Link a &device...\tCtrl+Shift+L",
+            "Give a new device your account's keys, with the code it shows",
+        )
+        .append_item(
+            ID_RECOVERY,
+            "Make a new &recovery key...",
+            "Twelve words that get you back in on a new device; the old ones stop working",
+        )
+        .append_item(
+            ID_CHANGE_KEYS,
+            "&Change keys and unlink other devices...",
+            "For a lost or stolen device: new keys, lists kept, other devices logged out",
+        )
+        .append_item(
+            ID_START_OVER,
+            "&Start over with new keys...",
+            "For a device that cannot be linked: new keys, other devices unlinked",
+        )
+        .append_separator()
+        .append_item(
+            ID_LOG_OUT,
+            "&Log out\tCtrl+L",
+            "Log out, and stop staying logged in on this computer",
+        )
+        .append_item(ID_QUIT, "&Quit\tCtrl+Q", "Close Heimdall")
+        .build();
+    let talk = Menu::builder()
+        .append_item(
+            ID_TALK,
+            "&Talk or stop talking\tCtrl+T",
+            "Talk to the selected conversation",
+        )
+        .append_item(
+            ID_ECHO,
+            "Select &Echo test\tCtrl+E",
+            "Select the Echo test contact",
+        )
+        .append_check_item(
+            ID_SOLO,
+            "&Solo: hear only the selected conversation\tCtrl+Shift+O",
+            "Hear only the selected conversation; again to hear them all",
+        )
+        .build();
+    let channel = Menu::builder()
+        .append_item(
+            ID_CH_INFO,
+            "Channel &info\tCtrl+I",
+            "Admins, rules and bans of the selected channel",
+        )
+        .append_separator()
+        .append_item(
+            ID_CH_LIMIT,
+            "Longest &turn...",
+            "Admins: how long a turn may last in the selected channel",
+        )
+        .append_item(
+            ID_CH_KICK,
+            "&Kick someone...",
+            "Admins: put someone out of the selected channel; they can come back",
+        )
+        .append_item(
+            ID_CH_BAN,
+            "&Ban someone...",
+            "Admins: put someone out of the selected channel and keep them out",
+        )
+        .append_item(
+            ID_CH_UNBAN,
+            "&Unban someone...",
+            "Admins: let someone back in",
+        )
+        .append_item(
+            ID_CH_ADMIN,
+            "Make someone an &admin...",
+            "Admins: give someone admin rights in the selected channel",
+        )
+        .append_item(
+            ID_CH_UNADMIN,
+            "&Remove an admin...",
+            "Admins: take someone's admin rights; the admin key changes",
+        )
+        .append_item(
+            ID_CH_SERVERS,
+            "Which &servers may join...",
+            "Admins: anyone, only some servers' accounts, or all but some",
+        )
+        .build();
+    let lists = Menu::builder()
+        .append_item(ID_NEW_CHANNEL, "&New channel...\tCtrl+N", "Make a channel")
+        .append_item(
+            ID_ADD_CHANNEL,
+            "&Add channel...\tCtrl+Shift+A",
+            "Add an existing channel to your list",
+        )
+        .append_item(
+            ID_ADD_CONTACT,
+            "Add &contact...\tCtrl+K",
+            "Add a person to your contacts",
+        )
+        .append_item(
+            ID_REMOVE,
+            "&Remove selected...\tCtrl+D",
+            "Remove the selected conversation from your list",
+        )
+        .append_item(
+            ID_VERIFY,
+            "&Verify contact...\tCtrl+Shift+V",
+            "Compare safety words with the selected contact",
+        )
+        .append_separator()
+        .append_item(
+            ID_WHO,
+            "&Who is online\tCtrl+W",
+            "Who is online in the selected channel",
+        )
+        .append_item(ID_CLEAR, "C&lear activity log", "Empty the activity log")
+        .build();
+    let status_menu = Menu::builder()
+        .append_check_item(
+            ID_AVAILABLE,
+            "&Available\tCtrl+1",
+            "Show your contacts you are available",
+        )
+        .append_check_item(ID_AWAY, "A&way\tCtrl+2", "Show your contacts you are away")
+        .append_check_item(
+            ID_BUSY,
+            "&Busy, do not disturb\tCtrl+3",
+            "Show your contacts you are busy",
+        )
+        .append_separator()
+        .append_item(
+            ID_STATUS_MESSAGE,
+            "Status &message...\tCtrl+Shift+M",
+            "A short message for your contacts",
+        )
+        .build();
+    let options = Menu::builder()
+        .append_check_item(
+            ID_SPEAK,
+            "&Speak announcements\tCtrl+Shift+S",
+            "Speak events through the screen reader",
+        )
+        .append_separator()
+        .append_check_item(ID_LOG_OFF, "Diagnostic log &off", "Keep no log")
+        .append_check_item(
+            ID_LOG_NORMAL,
+            "Diagnostic log &normal",
+            "Log connections and problems",
+        )
+        .append_check_item(
+            ID_LOG_DETAILED,
+            "Diagnostic log &detailed",
+            "Also log every talk turn and key change, for bug reports",
+        )
+        .append_item(
+            ID_LOG_FOLDER,
+            "Open the log &folder",
+            "Where the diagnostic logs are kept",
+        )
+        .build();
+    let help = Menu::builder()
+        .append_item(ID_KEYS, "&Keys\tF1", "List the keys")
+        .build();
+    let mut bar = MenuBar::builder()
+        .append(file, "&File")
+        .append(talk, "&Talk")
+        .append(lists, "&Conversations")
+        .append(channel, "C&hannel")
+        .append(status_menu, "&Status")
+        .append(options, "&Options");
+    if admin {
+        let admin_menu = Menu::builder()
+            .append_item(
+                ID_ADMIN_SIGNUPS,
+                "Sign-up &requests...",
+                "Approve or turn away people asking for an account",
+            )
+            .append_item(
+                ID_ADMIN_MODE,
+                "Who may &sign up...",
+                "Close sign-ups, require approval, or open them",
+            )
+            .append_item(
+                ID_ADMIN_ACCOUNTS,
+                "&Accounts...",
+                "Disable or enable accounts",
+            )
+            .append_item(
+                ID_ADMIN_PAGE,
+                "Open the admin &page",
+                "The admin page, in the browser",
+            )
+            .build();
+        bar = bar.append(admin_menu, "A&dmin");
+    }
+    let bar = bar.append(help, "&Help").build();
+    frame.set_menu_bar(bar);
+    if let Some(bar) = frame.get_menu_bar() {
+        bar.check_item(ID_SPEAK, speak);
+    }
+    check_log_level(frame);
+    check_status(frame, status);
+}
+
+fn check_status(frame: &Frame, status: &Status) {
+    if let Some(bar) = frame.get_menu_bar() {
+        bar.check_item(ID_AVAILABLE, status.availability == Availability::Available);
+        bar.check_item(ID_AWAY, status.availability == Availability::Away);
+        bar.check_item(ID_BUSY, status.availability == Availability::Busy);
+    }
+}
+
+/// Stops talking when the talk key is let go on `control`, or when focus
+/// leaves it while the key is held (tabbing away, switching windows), so
+/// the microphone is never left on.
+fn release_talk_on<W: WindowEvents>(control: &W, app: &Shared) {
+    let up = app.clone();
+    control.on_key_up(move |event| {
+        if let WindowEventData::Keyboard(key) = &event
+            && key.get_key_code() == Some(KEY_TALK)
+        {
+            let mut a = up.borrow_mut();
+            if a.key_held {
+                a.key_held = false;
+                a.talk_stop();
+            }
+            return;
+        }
+        event.skip(true);
+    });
+    let lost = app.clone();
+    control.on_kill_focus(move |event| {
+        let mut a = lost.borrow_mut();
+        if a.key_held {
+            a.key_held = false;
+            a.talk_stop();
+        }
+        drop(a);
+        event.skip(true);
+    });
+}
+
+/// Adds a label and then its control, so screen readers pair them.
+fn labelled<W: WxWidget>(
+    panel: &Panel,
+    sizer: &BoxSizer,
+    label: &str,
+    make: impl FnOnce(&Panel) -> W,
+    grow: i32,
+) -> W {
+    let text = StaticText::builder(panel).with_label(label).build();
+    sizer.add(
+        &text,
+        0,
+        SizerFlag::Left | SizerFlag::Right | SizerFlag::Top,
+        8,
+    );
+    let control = make(panel);
+    sizer.add(&control, grow, SizerFlag::Expand | SizerFlag::All, 8);
+    control
+}
+
+/// A login link from the command line, as when one is opened from the web.
+fn link_argument() -> Option<String> {
+    std::env::args()
+        .skip(1)
+        .find(|a| a.starts_with("heimdall:"))
+}
+
+/// Handles a message from another copy of the app: a login link, or a
+/// request to come to the front.
+fn incoming(app: &Shared, text: &str) {
+    let frame = app.borrow().w.frame;
+    if frame.is_iconized() {
+        frame.iconize(false);
+    }
+    frame.show(true);
+    frame.raise();
+    if text == IPC_SHOW {
+        return;
+    }
+    let Some(link) = engine::parse_login_link(text) else {
+        app.borrow_mut()
+            .say("Got a link that is not a Heimdall login link; ignored it.");
+        return;
+    };
+    let (busy, current) = {
+        let a = app.borrow();
+        (a.engine.is_some(), a.address.clone())
+    };
+    if busy {
+        // Never switch accounts behind the user's back.
+        let who = if current.is_empty() {
+            "the current login".to_string()
+        } else {
+            current
+        };
+        let question = format!(
+            "Log out of {who} and log in as {} from the link?",
+            link.address
+        );
+        if !confirm(&frame, &question, "Login link") {
+            return;
+        }
+        app.borrow_mut().engine = None;
+    }
+    app.borrow_mut().login_link(link);
+}
+
+fn main() {
+    SystemOptions::set_option_by_int("msw.no-manifest-check", 1);
+    let _ = wxdragon::main(|_| {
+        // One copy per user. A second copy (say, opened by a login link)
+        // hands its link to the first and quits.
+        let checker = SingleInstanceChecker::new("HeimdallPushToTalk", None);
+        if let Some(checker) = &checker
+            && checker.is_another_running()
+        {
+            let message = link_argument().unwrap_or_else(|| IPC_SHOW.to_string());
+            if let Some(conn) =
+                IPCClient::new().make_connection("localhost", &links::ipc_service(), IPC_TOPIC)
+            {
+                conn.execute_string(&message);
+            }
+            std::process::exit(0);
+        }
+        if let Some(checker) = checker {
+            Box::leak(Box::new(checker));
+        }
+        // Make login links open this app. Harmless if it fails.
+        let _ = links::register_scheme();
+
+        let config = Config::new("Heimdall", None, None, None, ConfigStyle::empty());
+        logs::init(logs::Level::from_name(
+            &config.read_string("log_level", "normal"),
+        ));
+        let speak = config.read_bool("speak", Speech::screen_reader_running());
+
+        let frame = Frame::builder()
+            .with_title("Heimdall")
+            .with_size(Size::new(560, 640))
+            .build();
+        wxdragon::app::set_top_window(&frame);
+        build_menus(&frame, speak, false, &Status::default());
+
+        let book = SimpleBook::builder(&frame).build();
+
+        // Login page.
+        let login_page = Panel::builder(&book).build();
+        let ls = BoxSizer::builder(Orientation::Vertical).build();
+        let username = labelled(
+            &login_page,
+            &ls,
+            "&Address, like kim@example.org",
+            |p| TextCtrl::builder(p).build(),
+            0,
+        );
+        username.set_value(&config.read_string("username", ""));
+        let password = labelled(
+            &login_page,
+            &ls,
+            "&Password",
+            |p| {
+                TextCtrl::builder(p)
+                    .with_style(TextCtrlStyle::Password | TextCtrlStyle::ProcessEnter)
+                    .build()
+            },
+            0,
+        );
+        let server = labelled(
+            &login_page,
+            &ls,
+            "&Server, only if it cannot be found from your address",
+            |p| TextCtrl::builder(p).build(),
+            0,
+        );
+        server.set_value(&config.read_string("server", ""));
+        let remember = CheckBox::builder(&login_page)
+            .with_label("Stay logged in on this &computer")
+            .build();
+        remember.set_value(config.read_bool("remember", true));
+        ls.add(&remember, 0, SizerFlag::All, 8);
+        let login_button = Button::builder(&login_page).with_label("&Log in").build();
+        login_button.set_default();
+        ls.add(&login_button, 0, SizerFlag::All, 8);
+        let login_status = StaticText::builder(&login_page).with_label("").build();
+        ls.add(&login_status, 0, SizerFlag::Expand | SizerFlag::All, 8);
+        login_page.set_sizer(ls, true);
+
+        // Conversation page.
+        let main_page = Panel::builder(&book).build();
+        let ms = BoxSizer::builder(Orientation::Vertical).build();
+        let list = labelled(
+            &main_page,
+            &ms,
+            "Con&versations (hold the ` key to talk)",
+            |p| ListBox::builder(p).build(),
+            2,
+        );
+        let buttons = BoxSizer::builder(Orientation::Horizontal).build();
+        let button = |label: &str, id: i32| {
+            let b = Button::builder(&main_page).with_label(label).build();
+            buttons.add(&b, 0, SizerFlag::All, 4);
+            (b, id)
+        };
+        let talk_button = button("Talk", ID_TALK);
+        let others = [
+            button("New channel", ID_NEW_CHANNEL),
+            button("Add channel", ID_ADD_CHANNEL),
+            button("Add contact", ID_ADD_CONTACT),
+            button("Remove", ID_REMOVE),
+            button("Who is online", ID_WHO),
+        ];
+        ms.add_sizer(&buttons, 0, SizerFlag::All, 4);
+        let activity = labelled(
+            &main_page,
+            &ms,
+            "&Activity",
+            |p| {
+                TextCtrl::builder(p)
+                    .with_style(TextCtrlStyle::MultiLine | TextCtrlStyle::ReadOnly)
+                    .build()
+            },
+            1,
+        );
+        main_page.set_sizer(ms, true);
+
+        book.add_page(&login_page, "Log in", true, None);
+        book.add_page(&main_page, "Conversations", false, None);
+
+        let (events_tx, events_rx) = mpsc::channel();
+        let w = Widgets {
+            frame,
+            book,
+            server,
+            username,
+            password,
+            remember,
+            login_button,
+            login_status,
+            list,
+            talk_button: talk_button.0,
+            activity,
+        };
+        let app: Shared = Rc::new(RefCell::new(App {
+            w,
+            config,
+            speech: Speech::new(speak),
+            engine: None,
+            events_tx,
+            items: Vec::new(),
+            talking: false,
+            solo: false,
+            key_held: false,
+            address: String::new(),
+            server_url: String::new(),
+            admin: None,
+            status: Status::default(),
+            new_token: None,
+            saved_login: None,
+            keys_changed: Vec::new(),
+        }));
+
+        // Engine events and links from other copies, on the UI thread.
+        let (links_tx, links_rx) = mpsc::channel::<String>();
+        {
+            let app = app.clone();
+            PUMP.with(|p| {
+                *p.borrow_mut() = Some(Box::new(move || {
+                    while let Ok(event) = events_rx.try_recv() {
+                        let dialog = app.borrow_mut().handle(event);
+                        match dialog {
+                            Some(Event::SafetyWords { contact, words }) => {
+                                safety_words_dialog(&app, &contact, &words)
+                            }
+                            Some(Event::NeedsLink { code }) => needs_link_dialog(&app, &code),
+                            Some(Event::RecoveryKey { words }) => recovery_key_dialog(&app, &words),
+                            _ => {}
+                        }
+                    }
+                    while let Ok(text) = links_rx.try_recv() {
+                        incoming(&app, &text);
+                    }
+                }))
+            });
+        }
+
+        // Listen for other copies of the app.
+        let service = links::ipc_service();
+        if !cfg!(windows) {
+            // A socket left over from a crash would block the new one.
+            let _ = std::fs::remove_file(&service);
+        }
+        let ipc = IPCServer::new(move |topic| {
+            if topic != IPC_TOPIC {
+                return None;
+            }
+            let tx = links_tx.clone();
+            Some(
+                IPCConnection::builder()
+                    .on_execute(move |_topic, data, _format| {
+                        let text = String::from_utf8_lossy(data)
+                            .trim_end_matches('\0')
+                            .trim()
+                            .to_string();
+                        let _ = tx.send(text);
+                        wake_pump();
+                        true
+                    })
+                    .build(),
+            )
+        });
+        if ipc.create(&service) {
+            Box::leak(Box::new(ipc));
+        }
+
+        // Logging in.
+        let on_login = {
+            let app = app.clone();
+            move || app.borrow_mut().login()
+        };
+        {
+            let go = on_login.clone();
+            login_button.on_click(move |_| go());
+        }
+        password.on_text_enter(move |_| on_login());
+
+        // Menus and buttons.
+        {
+            let app = app.clone();
+            frame.on_menu(move |event| action(&app, event.get_id()));
+        }
+        for (b, id) in std::iter::once(talk_button).chain(others) {
+            let app = app.clone();
+            b.on_click(move |_| action(&app, id));
+        }
+
+        // Hold the backtick key (`) anywhere on the conversation page to
+        // talk. Key presses reach the frame's char hook first, whatever has
+        // focus.
+        {
+            let app = app.clone();
+            frame.on_char_hook(move |event| {
+                if let WindowEventData::Keyboard(key) = &event
+                    && key.get_key_code() == Some(KEY_TALK)
+                    && !key.control_down()
+                    && !key.alt_down()
+                {
+                    let mut a = app.borrow_mut();
+                    if a.logged_in() {
+                        if !a.key_held {
+                            a.key_held = true;
+                            a.talk_start();
+                        }
+                        return; // swallow key repeat while held
+                    }
+                }
+                event.skip(true);
+            });
+        }
+        // Key releases only go to the focused control, so every control on
+        // the page listens for them.
+        release_talk_on(&list, &app);
+        release_talk_on(&activity, &app);
+        release_talk_on(&main_page, &app);
+        release_talk_on(&book, &app);
+        release_talk_on(&frame, &app);
+        for (b, _) in std::iter::once(talk_button).chain(others) {
+            release_talk_on(&b, &app);
+        }
+
+        {
+            let app = app.clone();
+            frame.on_close(move |event| {
+                // Closing keeps a saved login; only Log out forgets it.
+                app.borrow_mut().engine = None;
+                PUMP.with(|p| p.borrow_mut().take());
+                event.skip(true);
+            });
+        }
+
+        let fs = BoxSizer::builder(Orientation::Vertical).build();
+        fs.add(&book, 1, SizerFlag::Expand, 0);
+        frame.set_sizer(fs, true);
+        frame.centre();
+        frame.show(true);
+
+        // Log in by itself where possible: a link we were opened with, or
+        // the login saved last time.
+        if let Some(link) = link_argument() {
+            incoming(&app, &link);
+        } else if !app.borrow_mut().login_saved() {
+            if username.get_value().is_empty() {
+                username.set_focus();
+            } else {
+                password.set_focus();
+            }
+        }
+    });
+}

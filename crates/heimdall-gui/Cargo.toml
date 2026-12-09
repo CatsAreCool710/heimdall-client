@@ -1,0 +1,20 @@
+[package]
+name = "heimdall-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Heimdall push-to-talk desktop app, with native controls for screen readers"
+
+[[bin]]
+name = "heimdall"
+path = "src/main.rs"
+
+[dependencies]
+heimdall-core = { path = "../heimdall-core" }
+heimdall-proto = { path = "../../protocol/crates/heimdall-proto" }
+wxdragon = "0.9.25"
+tts = { version = "0.26.3", features = ["tolk"] }
+webbrowser = "1.2.8"
+anyhow = "1.0.105"
+tracing = "0.1.44"

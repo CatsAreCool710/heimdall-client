@@ -1,0 +1,539 @@
+//! Channel moderation on this device: the channel's admin key (held by its
+//! admins), its signed rules, and what admins can do with them.
+//!
+//! Everything is signed with the channel's admin key and names people by
+//! full address, so another server, or a member, can check it without
+//! trusting the server that keeps it. Bans and server rules are enforced
+//! here, by every member: anyone they rule out is taken out of the
+//! encrypted group.
+
+use heimdall_e2ee::{ChannelAdmin, Invite, RoomKey};
+use heimdall_proto::moderation::{ChannelState, Domains, Policy};
+use heimdall_proto::{RoomRequest, from_b64, to_b64};
+
+use super::{Mic, Out, Session, Speaker, Target, room};
+
+/// What this device knows of a channel's moderation.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ChannelInfo {
+    /// The admin key, checked against the one this device knew before.
+    pub admin_key: Option<Vec<u8>>,
+    /// The rules, as signed by the admin key.
+    pub rules: Option<Policy>,
+    /// The longest turn, in seconds.
+    pub talk_limit: u32,
+}
+
+/// A moderation command, for the channel named.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Moderate {
+    /// The longest turn, in seconds; 0 for the server's.
+    TalkLimit(u32),
+    /// Put someone out now; they can come back.
+    Kick(String),
+    /// Put someone out and keep them out.
+    Ban(String),
+    Unban(String),
+    /// Hand the admin key to someone.
+    MakeAdmin(String),
+    /// Take someone's admin rights: the key changes, and the other admins
+    /// get the new one.
+    RemoveAdmin(String),
+    /// Which servers' accounts may be in the channel.
+    Servers(Domains),
+    /// Say who the admins are and what the rules are.
+    Show,
+}
+
+impl<M: Mic, S: Speaker> Session<'_, M, S> {
+    fn channel_id(&self, channel: &str) -> String {
+        RoomKey::for_channel(channel, &self.domain).id()
+    }
+
+    fn channel_key(channel: &str) -> String {
+        heimdall_proto::name_key(channel)
+    }
+
+    /// The admin key this device holds for `channel`.
+    pub(super) fn admin_of(&self, channel: &str) -> Option<ChannelAdmin> {
+        let seed = self.vault.admin_keys.get(&Self::channel_key(channel))?;
+        let bytes: [u8; 32] = from_b64(seed)?.try_into().ok()?;
+        Some(ChannelAdmin::from_bytes(&bytes))
+    }
+
+    /// The rules this device trusts for the room, if it is a channel's.
+    pub(super) fn channel_rules(&self, id: &str) -> Option<Policy> {
+        self.rooms.get(id)?.channel.as_ref()?.rules.clone()
+    }
+
+    /// For a channel this device is an admin of: the signature that lets
+    /// a turn take the floor from whoever has it.
+    pub(super) fn takeover(&self, id: &str) -> Option<Vec<u8>> {
+        let Target::Channel(name) = &self.rooms.get(id)?.conversation else {
+            return None;
+        };
+        let admin = self.admin_of(name)?;
+        let challenge = self.challenge.as_ref()?;
+        // Only if the server knows this key as the channel's.
+        let info = self.rooms.get(id)?.channel.as_ref()?;
+        (info.admin_key.as_ref() == Some(&admin.public()))
+            .then(|| admin.sign_action(challenge, id, "talk"))
+    }
+
+    /// A new channel: its admin key, kept until the server says it exists.
+    pub(super) fn new_channel_admin(&mut self, query: &str) -> Vec<u8> {
+        let admin = ChannelAdmin::generate();
+        let public = admin.public();
+        self.creating.insert(query.to_string(), admin);
+        public
+    }
+
+    /// The channel `name` was made from `query`: this device is its admin.
+    pub(super) fn channel_created(&mut self, query: &str, name: &str) -> Vec<Out> {
+        let Some(admin) = self.creating.remove(query) else {
+            return Vec::new();
+        };
+        let key = Self::channel_key(name);
+        let seed = to_b64(&admin.to_bytes());
+        let public = to_b64(&admin.public());
+        self.edit(move |v| {
+            v.admin_keys.insert(key.clone(), seed.clone());
+            v.channel_keys.insert(key.clone(), public.clone());
+        })
+    }
+
+    /// The server told us a channel's admin key and rules, on opening its
+    /// room or when they changed.
+    pub(super) fn channel_state(
+        &mut self,
+        id: &str,
+        state: Option<ChannelState>,
+        talk_limit: u32,
+    ) -> Vec<Out> {
+        let Some(Target::Channel(name)) = self.rooms.get(id).map(|r| r.conversation.clone()) else {
+            return Vec::new();
+        };
+        let key = Self::channel_key(&name);
+        let mut out = Vec::new();
+        let state = state.unwrap_or(ChannelState {
+            admin_key: None,
+            handovers: Vec::new(),
+            policy: None,
+        });
+        let pinned = self.vault.channel_keys.get(&key).and_then(|k| from_b64(k));
+        let admin_key = match (&state.admin_key, &pinned) {
+            (None, None) => None,
+            (Some(current), None) => {
+                // The first key seen for the channel is trusted from then on.
+                let public = to_b64(current);
+                let k = key.clone();
+                out.extend(self.edit(move |v| {
+                    v.channel_keys.insert(k.clone(), public.clone());
+                }));
+                Some(current.clone())
+            }
+            (Some(current), Some(known)) if current == known => Some(current.clone()),
+            (Some(current), Some(known)) if state.follows_from(id, known) => {
+                let public = to_b64(current);
+                let k = key.clone();
+                out.extend(self.edit(move |v| {
+                    v.channel_keys.insert(k.clone(), public.clone());
+                }));
+                Some(current.clone())
+            }
+            (_, Some(known)) => {
+                tracing::warn!(channel = %name, "admin key that does not follow from the known one");
+                self.say(format!(
+                    "The server gave {name} admin keys that do not follow from the ones you knew, so its rules are ignored."
+                ));
+                Some(known.clone())
+            }
+        };
+        let rules = admin_key
+            .as_ref()
+            .zip(state.policy.as_ref())
+            .and_then(|(k, p)| p.open(k))
+            .filter(|p| p.room == id);
+        let before = self
+            .rooms
+            .get(id)
+            .and_then(|r| r.channel.clone())
+            .unwrap_or_default();
+        // Rules never go back to an older version.
+        let rules = match (rules, before.rules.clone()) {
+            (Some(new), Some(old)) if new.version < old.version => Some(old),
+            (new, old) => new.or(old),
+        };
+        if let Some(r) = self.rooms.get_mut(id) {
+            r.channel = Some(super::moderation::ChannelInfo {
+                admin_key: admin_key.clone(),
+                rules: rules.clone(),
+                talk_limit,
+            });
+        }
+        if before.talk_limit != 0 && before.talk_limit != talk_limit {
+            self.say(format!(
+                "Turns in {name} can now be up to {talk_limit} seconds."
+            ));
+        }
+        // An admin key we hold that is no longer the channel's: our admin
+        // rights were taken.
+        if let Some(mine) = self.admin_of(&name)
+            && admin_key.as_ref().is_some_and(|k| *k != mine.public())
+        {
+            self.say(format!("You are no longer an admin of {name}."));
+            let k = key.clone();
+            out.extend(self.edit(move |v| {
+                v.admin_keys.remove(&k);
+            }));
+        }
+        let me = self.address.clone();
+        if let Some(r) = &rules
+            && !r.allows(&me)
+            && before.rules.as_ref().is_none_or(|b| b.allows(&me))
+        {
+            self.say(format!("You are not allowed in {name} any more."));
+        }
+        // A channel we made, with no rules yet: we are its admin.
+        if rules.is_none()
+            && let Some(mine) = self.admin_of(&name)
+            && admin_key.as_ref() == Some(&mine.public())
+        {
+            out.extend(self.publish(id, |p| {
+                if !p.is_admin(&me) {
+                    p.admins.push(me.clone());
+                }
+            }));
+        }
+        // New rules may rule members out.
+        out.extend(self.tidy(id));
+        out
+    }
+
+    /// Signs and sends new rules for a channel this device is an admin
+    /// of, made by `change` from the current ones.
+    fn publish(&mut self, id: &str, change: impl FnOnce(&mut Policy)) -> Vec<Out> {
+        let Some(Target::Channel(name)) = self.rooms.get(id).map(|r| r.conversation.clone()) else {
+            return Vec::new();
+        };
+        let Some(admin) = self.admin_of(&name) else {
+            return Vec::new();
+        };
+        let mut rules = self.channel_rules(id).unwrap_or_else(|| Policy {
+            room: id.to_string(),
+            ..Policy::default()
+        });
+        rules.version += 1;
+        change(&mut rules);
+        let policy = admin.sign_policy(&rules);
+        if let Some(info) = self.rooms.get_mut(id).and_then(|r| r.channel.as_mut()) {
+            info.rules = Some(rules);
+        }
+        vec![room(RoomRequest::SetPolicy {
+            room: id.to_string(),
+            policy,
+        })]
+    }
+
+    /// The server put this connection out of a channel.
+    pub(super) fn kicked(&mut self, id: &str) -> Vec<Out> {
+        let Some(r) = self.rooms.remove(id) else {
+            return Vec::new();
+        };
+        self.keys.forget(id);
+        let Target::Channel(name) = r.conversation else {
+            return Vec::new();
+        };
+        self.say(format!(
+            "An admin put you out of {name}. You can add it again later, unless they banned you."
+        ));
+        self.edit(move |v| v.channels.retain(|c| !c.eq_ignore_ascii_case(&name)))
+    }
+
+    /// An invitation that hands us a channel's admin key.
+    pub(super) fn admin_granted(&mut self, from: &str, invite: &Invite) -> Vec<Out> {
+        let (Some(grant), Some(seed), Some(room_key)) =
+            (invite.admin.as_ref(), invite.admin_key(), invite.room_key())
+        else {
+            return Vec::new();
+        };
+        let channel = grant.channel.clone();
+        if RoomKey::for_channel(&channel, &self.domain).to_bytes() != room_key {
+            tracing::warn!("an admin key for a channel that does not match its name");
+            return Vec::new();
+        }
+        let admin = ChannelAdmin::from_bytes(&seed);
+        let id = self.channel_id(&channel);
+        // If we know the channel's admin key, this must be it.
+        if let Some(known) = self
+            .rooms
+            .get(&id)
+            .and_then(|r| r.channel.as_ref())
+            .and_then(|c| c.admin_key.clone())
+            && known != admin.public()
+        {
+            tracing::warn!(%channel, "an admin key that is not the channel's");
+            return Vec::new();
+        }
+        self.say(format!("{from} made you an admin of {channel}."));
+        let key = Self::channel_key(&channel);
+        let seed = to_b64(&seed);
+        self.edit(move |v| {
+            v.admin_keys.insert(key.clone(), seed.clone());
+            if !v.channels.iter().any(|c| c.eq_ignore_ascii_case(&channel)) {
+                v.channels.push(channel.clone());
+            }
+        })
+    }
+
+    /// Hands the admin key to `address`, sealed to their inbox.
+    fn grant_admin(&mut self, channel: &str, address: &str, admin: &ChannelAdmin) -> Vec<Out> {
+        let Some(identity) = self.directory.get(address).and_then(|l| l.identity.clone()) else {
+            return self.lookup(address, true).into_iter().collect();
+        };
+        let Some(secret) = self.keys.secret() else {
+            return Vec::new();
+        };
+        let room_key = RoomKey::for_channel(channel, &self.domain).to_bytes();
+        match secret.invite(
+            &self.address,
+            address,
+            &identity,
+            &room_key,
+            Some((channel, &admin.to_bytes())),
+        ) {
+            Ok(data) => vec![room(RoomRequest::Deliver {
+                to: address.to_string(),
+                data,
+            })],
+            Err(e) => {
+                self.say(format!("Could not reach {}: {e}.", self.display(address)));
+                Vec::new()
+            }
+        }
+    }
+
+    /// Runs a moderation command for `channel`.
+    pub(super) fn moderate(&mut self, channel: &str, what: Moderate) -> Vec<Out> {
+        let id = self.channel_id(channel);
+        if !self.rooms.contains_key(&id) {
+            self.say(format!("{channel} is not in your channels."));
+            return Vec::new();
+        }
+        if what == Moderate::Show {
+            return self.show_rules(channel, &id);
+        }
+        let Some(admin) = self.admin_of(channel) else {
+            self.say(format!("Only admins of {channel} can do that."));
+            return Vec::new();
+        };
+        let Some(challenge) = self.challenge.clone() else {
+            self.say("Still connecting for conversations. Try again in a moment.");
+            return Vec::new();
+        };
+        let me = self.address.clone();
+        match what {
+            Moderate::Show => unreachable!(),
+            Moderate::TalkLimit(seconds) => {
+                self.say(if seconds == 0 {
+                    format!("Turns in {channel} now follow the server's limit.")
+                } else {
+                    format!("Turns in {channel} can be up to {seconds} seconds.")
+                });
+                self.publish(&id, |p| p.talk_limit = seconds)
+            }
+            Moderate::Kick(name) | Moderate::Ban(name) if self.contact_address(&name) == me => {
+                self.say("You cannot put yourself out.");
+                Vec::new()
+            }
+            Moderate::Kick(name) => {
+                let address = self.contact_address(&name);
+                let mut out = self.put_out(&id, &address, &admin, &challenge);
+                if out.is_empty() {
+                    self.say(format!("{name} is not in {channel} right now."));
+                } else {
+                    self.say(format!("Put {name} out of {channel}."));
+                }
+                out.extend(self.tidy(&id));
+                out
+            }
+            Moderate::Ban(name) => {
+                let address = self.contact_address(&name);
+                let mut out = self.publish(&id, |p| {
+                    if !p.banned.iter().any(|b| b.eq_ignore_ascii_case(&address)) {
+                        p.banned.push(address.clone());
+                    }
+                    p.admins.retain(|a| !a.eq_ignore_ascii_case(&address));
+                });
+                out.extend(self.put_out(&id, &address, &admin, &challenge));
+                out.extend(self.tidy(&id));
+                self.say(format!("Banned {name} from {channel}."));
+                out
+            }
+            Moderate::Unban(name) => {
+                let address = self.contact_address(&name);
+                self.say(format!("{name} may join {channel} again."));
+                self.publish(&id, |p| {
+                    p.banned.retain(|b| !b.eq_ignore_ascii_case(&address))
+                })
+            }
+            Moderate::MakeAdmin(name) => {
+                let address = self.contact_address(&name);
+                if !self.directory.contains_key(&address) {
+                    self.say(format!("Looking up {name}. Try again in a moment."));
+                    return self.lookup(&address, true).into_iter().collect();
+                }
+                let mut out = self.grant_admin(channel, &address, &admin);
+                out.extend(self.publish(&id, |p| {
+                    if !p.is_admin(&address) {
+                        p.admins.push(address.clone());
+                    }
+                }));
+                self.say(format!("Made {name} an admin of {channel}."));
+                out
+            }
+            Moderate::RemoveAdmin(name) => {
+                let address = self.contact_address(&name);
+                let others: Vec<String> = self
+                    .channel_rules(&id)
+                    .map(|p| p.admins)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|a| !a.eq_ignore_ascii_case(&address) && !a.eq_ignore_ascii_case(&me))
+                    .collect();
+                if let Some(missing) = others.iter().find(|a| !self.directory.contains_key(*a)) {
+                    let missing = missing.clone();
+                    self.say("Looking up the other admins. Try again in a moment.");
+                    return self.lookup(&missing, true).into_iter().collect();
+                }
+                // A new key: the old one, which they hold, stops working.
+                let next = ChannelAdmin::generate();
+                let mut out = vec![room(RoomRequest::SetAdminKey {
+                    room: id.clone(),
+                    key: next.public(),
+                    signature: admin.hand_over(&id, &next),
+                })];
+                let key = Self::channel_key(channel);
+                let (seed, public) = (to_b64(&next.to_bytes()), to_b64(&next.public()));
+                out.extend(self.edit(move |v| {
+                    v.admin_keys.insert(key.clone(), seed.clone());
+                    v.channel_keys.insert(key.clone(), public.clone());
+                }));
+                if let Some(info) = self.rooms.get_mut(&id).and_then(|r| r.channel.as_mut()) {
+                    info.admin_key = Some(next.public());
+                }
+                for other in &others {
+                    out.extend(self.grant_admin(channel, other, &next));
+                }
+                out.extend(self.publish(&id, |p| {
+                    p.admins.retain(|a| !a.eq_ignore_ascii_case(&address));
+                }));
+                self.say(format!(
+                    "{name} is no longer an admin of {channel}. The other admins got the new admin key."
+                ));
+                out
+            }
+            Moderate::Servers(domains) => {
+                self.say(match &domains {
+                    Domains::Open => format!("Anyone may join {channel}."),
+                    Domains::Allow(list) => {
+                        format!("Only accounts of {} may join {channel}.", list.join(", "))
+                    }
+                    Domains::Block(list) => {
+                        format!("Accounts of {} may not join {channel}.", list.join(", "))
+                    }
+                });
+                let mut out = self.publish(&id, |p| p.domains = domains);
+                out.extend(self.tidy(&id));
+                out
+            }
+        }
+    }
+
+    /// Asks the server to put every connection of `address` out of the
+    /// room, and takes their devices out of the group.
+    fn put_out(
+        &mut self,
+        id: &str,
+        address: &str,
+        admin: &ChannelAdmin,
+        challenge: &[u8],
+    ) -> Vec<Out> {
+        let subs: Vec<u32> = self
+            .rooms
+            .get(id)
+            .map(|r| {
+                r.subs
+                    .iter()
+                    .filter(|(_, who)| who.as_deref() == Some(address))
+                    .map(|(s, _)| *s)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut out: Vec<Out> = subs
+            .iter()
+            .map(|sub| {
+                room(RoomRequest::Kick {
+                    room: id.to_string(),
+                    sub: *sub,
+                    signature: admin.sign_action(challenge, id, &format!("kick {sub}")),
+                })
+            })
+            .collect();
+        let Some(key) = self.rooms.get(id).map(|r| r.key.clone()) else {
+            return out;
+        };
+        let policy = self.policy(id);
+        let had = self.keys.members(id).iter().any(|m| m.address == address);
+        if had {
+            match self
+                .keys
+                .tidy(&key, &|m| m.address != address && policy.keep(m))
+            {
+                Ok(Some(c)) => out.push(Self::commit_message(id, c)),
+                Ok(None) => {}
+                Err(e) => self.group_failed(id, e),
+            }
+        }
+        if out.is_empty() && !had {
+            return Vec::new();
+        }
+        out
+    }
+
+    fn show_rules(&mut self, channel: &str, id: &str) -> Vec<Out> {
+        let info = self
+            .rooms
+            .get(id)
+            .and_then(|r| r.channel.clone())
+            .unwrap_or_default();
+        let mut parts = Vec::new();
+        match &info.rules {
+            Some(r) if !r.admins.is_empty() => {
+                let names: Vec<String> = r.admins.iter().map(|a| self.display(a)).collect();
+                parts.push(format!("Admins: {}.", names.join(", ")));
+            }
+            _ if info.admin_key.is_none() => parts.push("No admins.".into()),
+            _ => {}
+        }
+        if self.admin_of(channel).is_some() {
+            parts.push("You are an admin.".into());
+        }
+        if info.talk_limit > 0 {
+            parts.push(format!("Turns up to {} seconds.", info.talk_limit));
+        }
+        if let Some(r) = &info.rules {
+            if !r.banned.is_empty() {
+                let names: Vec<String> = r.banned.iter().map(|a| self.display(a)).collect();
+                parts.push(format!("Banned: {}.", names.join(", ")));
+            }
+            match &r.domains {
+                Domains::Open => {}
+                Domains::Allow(l) => parts.push(format!("Only accounts of {}.", l.join(", "))),
+                Domains::Block(l) => parts.push(format!("Not accounts of {}.", l.join(", "))),
+            }
+        }
+        self.say(format!("{channel}: {}", parts.join(" ")));
+        Vec::new()
+    }
+}

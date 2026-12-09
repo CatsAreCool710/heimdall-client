@@ -1,0 +1,685 @@
+//! Microphone capture, speaker playback, Opus coding and the little
+//! transmission tones.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc as std_mpsc};
+
+use anyhow::{Context, anyhow};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
+use heimdall_proto::{FRAME_SAMPLES, SAMPLE_RATE};
+use opusic_c::{Application, Bitrate, Channels, Decoder, Encoder, SampleRate, Signal};
+
+/// Opus bitrate. Constant bitrate on purpose: with variable bitrate the size
+/// of each packet follows the speech, which leaks words even when encrypted.
+const BITRATE: u32 = 24_000;
+
+/// How much incoming audio to collect before starting playback, to ride out
+/// network jitter.
+const PREBUFFER_MS: u32 = 200;
+
+/// How long the microphone stays on after the talk key comes up, so the
+/// last word is not clipped.
+const HANG_MS: u64 = 200;
+
+/// Volume of the transmission tones, 0 to 1.
+const TONE_VOLUME: f32 = 0.2;
+
+// ---------------------------------------------------------------------------
+// Resampling
+// ---------------------------------------------------------------------------
+
+/// Streaming linear resampler, good enough for speech.
+pub struct Resampler {
+    step: f64,
+    pos: f64,
+    last: f32,
+}
+
+impl Resampler {
+    pub fn new(from: u32, to: u32) -> Self {
+        Resampler {
+            step: from as f64 / to as f64,
+            pos: 0.0,
+            last: 0.0,
+        }
+    }
+
+    pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        if self.step == 1.0 {
+            out.extend_from_slice(input);
+            return;
+        }
+        let Some(&final_sample) = input.last() else {
+            return;
+        };
+        let n = input.len() as f64;
+        // Index -1 is the last sample of the previous call.
+        let at = |i: isize| if i < 0 { self.last } else { input[i as usize] };
+        while self.pos < n - 1.0 {
+            let i = self.pos.floor();
+            let frac = (self.pos - i) as f32;
+            let a = at(i as isize);
+            let b = at(i as isize + 1);
+            out.push(a + (b - a) * frac);
+            self.pos += self.step;
+        }
+        self.pos -= n;
+        self.last = final_sample;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Capture and encoding
+// ---------------------------------------------------------------------------
+
+enum Chunk {
+    /// Mono samples at the device rate.
+    Samples(Vec<f32>),
+    /// A new talk turn begins: drop anything left over.
+    Reset,
+    /// The talk turn ended: encode what is left, then send the end marker.
+    Flush,
+}
+
+/// Microphone input. Audio is only encoded while a talk turn is active.
+pub struct Capture {
+    _stream: cpal::Stream,
+    transmitting: Arc<AtomicBool>,
+    /// Counts talk turns, so a late end of one turn never ends the next.
+    turn: Arc<AtomicU64>,
+    chunks: std_mpsc::Sender<Chunk>,
+    pub device_name: String,
+}
+
+impl Capture {
+    /// Starts the default microphone. Each encoded 20 ms Opus packet is sent
+    /// on `packets`; an empty packet marks the end of a talk turn.
+    pub fn start(packets: tokio::sync::mpsc::UnboundedSender<Vec<u8>>) -> anyhow::Result<Self> {
+        let host = cpal::default_host();
+        let device = host
+            .default_input_device()
+            .ok_or_else(|| anyhow!("no microphone found"))?;
+        let device_name = device_label(&device);
+        let supported = device
+            .default_input_config()
+            .context("reading microphone settings")?;
+        let format = supported.sample_format();
+        let config: StreamConfig = supported.into();
+        let rate = config.sample_rate;
+        let channels = config.channels as usize;
+
+        let transmitting = Arc::new(AtomicBool::new(false));
+        let (chunks_tx, chunks_rx) = std_mpsc::channel();
+
+        std::thread::Builder::new()
+            .name("opus-encoder".into())
+            .spawn(move || encoder_thread(rate, chunks_rx, packets))
+            .context("starting encoder thread")?;
+
+        let stream = match format {
+            SampleFormat::F32 => {
+                build_input::<f32>(&device, config, channels, &transmitting, &chunks_tx)
+            }
+            SampleFormat::I16 => {
+                build_input::<i16>(&device, config, channels, &transmitting, &chunks_tx)
+            }
+            SampleFormat::I32 => {
+                build_input::<i32>(&device, config, channels, &transmitting, &chunks_tx)
+            }
+            SampleFormat::U16 => {
+                build_input::<u16>(&device, config, channels, &transmitting, &chunks_tx)
+            }
+            other => return Err(anyhow!("microphone sample format {other} is not supported")),
+        }?;
+        stream.play().context("starting microphone")?;
+
+        Ok(Capture {
+            _stream: stream,
+            transmitting,
+            turn: Arc::new(AtomicU64::new(0)),
+            chunks: chunks_tx,
+            device_name,
+        })
+    }
+
+    pub fn begin_turn(&self) {
+        self.turn.fetch_add(1, Ordering::SeqCst);
+        let _ = self.chunks.send(Chunk::Reset);
+        self.transmitting.store(true, Ordering::SeqCst);
+    }
+
+    /// Ends the turn after a short hang time; the end marker follows the
+    /// last frame.
+    pub fn end_turn(&self) {
+        if !self.transmitting.load(Ordering::SeqCst) {
+            return;
+        }
+        let turn = self.turn.load(Ordering::SeqCst);
+        let (transmitting, turns, chunks) = (
+            self.transmitting.clone(),
+            self.turn.clone(),
+            self.chunks.clone(),
+        );
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(HANG_MS));
+            // A new turn began meanwhile: it carries on, and this one's end
+            // marker is not sent.
+            if turns.load(Ordering::SeqCst) == turn && transmitting.swap(false, Ordering::SeqCst) {
+                let _ = chunks.send(Chunk::Flush);
+            }
+        });
+    }
+}
+
+fn build_input<T>(
+    device: &cpal::Device,
+    config: StreamConfig,
+    channels: usize,
+    transmitting: &Arc<AtomicBool>,
+    chunks: &std_mpsc::Sender<Chunk>,
+) -> anyhow::Result<cpal::Stream>
+where
+    T: SizedSample + Send + 'static,
+    f32: FromSample<T>,
+{
+    let transmitting = transmitting.clone();
+    let chunks = chunks.clone();
+    let stream = device.build_input_stream(
+        config,
+        move |data: &[T], _: &cpal::InputCallbackInfo| {
+            if !transmitting.load(Ordering::Relaxed) {
+                return;
+            }
+            let mono: Vec<f32> = data
+                .chunks(channels)
+                .map(|frame| {
+                    frame.iter().map(|s| f32::from_sample(*s)).sum::<f32>() / channels as f32
+                })
+                .collect();
+            let _ = chunks.send(Chunk::Samples(mono));
+        },
+        |err| tracing::warn!("microphone error: {err}"),
+        None,
+    )?;
+    Ok(stream)
+}
+
+fn new_encoder() -> Encoder {
+    let mut enc =
+        Encoder::new(Channels::Mono, SampleRate::Hz48000, Application::Voip).expect("opus encoder");
+    enc.set_bitrate(Bitrate::Value(BITRATE))
+        .expect("set bitrate");
+    enc.set_vbr(false).expect("set cbr");
+    enc.set_signal(Signal::Voice).expect("set signal");
+    enc
+}
+
+fn encoder_thread(
+    device_rate: u32,
+    chunks: std_mpsc::Receiver<Chunk>,
+    packets: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+) {
+    let mut encoder = new_encoder();
+    let mut resampler = Resampler::new(device_rate, SAMPLE_RATE);
+    let mut pending: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES * 4);
+
+    let encode = |frame: &[f32], encoder: &mut Encoder| -> bool {
+        let mut out = Vec::with_capacity(1275);
+        match encoder.encode_float_to_vec(frame, &mut out) {
+            Ok(_) => packets.send(out).is_ok(),
+            Err(e) => {
+                tracing::warn!("opus encode error: {e:?}");
+                true
+            }
+        }
+    };
+
+    while let Ok(chunk) = chunks.recv() {
+        match chunk {
+            Chunk::Reset => {
+                pending.clear();
+                resampler = Resampler::new(device_rate, SAMPLE_RATE);
+                let _ = encoder.reset();
+            }
+            Chunk::Samples(samples) => {
+                resampler.process(&samples, &mut pending);
+                while pending.len() >= FRAME_SAMPLES {
+                    if !encode(&pending[..FRAME_SAMPLES], &mut encoder) {
+                        return;
+                    }
+                    pending.drain(..FRAME_SAMPLES);
+                }
+            }
+            Chunk::Flush => {
+                if !pending.is_empty() {
+                    pending.resize(FRAME_SAMPLES, 0.0);
+                    if !encode(&pending, &mut encoder) {
+                        return;
+                    }
+                    pending.clear();
+                }
+                if packets.send(Vec::new()).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decoding
+// ---------------------------------------------------------------------------
+
+/// Decodes one incoming talk turn and converts it to the speaker's rate.
+pub struct StreamDecoder {
+    decoder: Decoder,
+    resampler: Resampler,
+    next_seq: u32,
+}
+
+impl StreamDecoder {
+    pub fn new(output_rate: u32) -> Self {
+        StreamDecoder {
+            decoder: Decoder::new(Channels::Mono, SampleRate::Hz48000).expect("opus decoder"),
+            resampler: Resampler::new(SAMPLE_RATE, output_rate),
+            next_seq: 0,
+        }
+    }
+
+    /// Decodes a packet, concealing up to a few lost frames before it.
+    pub fn decode(&mut self, seq: u32, packet: &[u8]) -> Vec<f32> {
+        if seq < self.next_seq {
+            return Vec::new(); // duplicate or out of order; drop it
+        }
+        // Far ahead (over ten seconds): not believable; dropped, so one bad
+        // frame cannot make the rest of the turn look old.
+        if seq - self.next_seq > 500 {
+            return Vec::new();
+        }
+        let mut pcm = Vec::with_capacity(FRAME_SAMPLES * 2);
+        let missing = (seq - self.next_seq).min(5);
+        for _ in 0..missing {
+            let _ = self
+                .decoder
+                .decode_float_to_vec(&[], &mut pcm, FRAME_SAMPLES, false);
+        }
+        if let Err(e) = self
+            .decoder
+            .decode_float_to_vec(packet, &mut pcm, FRAME_SAMPLES * 6, false)
+        {
+            tracing::debug!("opus decode error: {e:?}");
+        }
+        self.next_seq = seq.saturating_add(1);
+
+        let mut out = Vec::with_capacity(pcm.len() * 2);
+        self.resampler.process(&pcm, &mut out);
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Playback
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+pub enum Tone {
+    /// Someone else started talking.
+    IncomingStart,
+    /// Someone else stopped talking.
+    IncomingEnd,
+    /// You got the floor.
+    Granted,
+    /// You let go.
+    OwnEnd,
+    /// Someone else has the floor.
+    Busy,
+}
+
+/// One incoming talk turn's audio.
+struct VoiceStream {
+    samples: VecDeque<f32>,
+    /// Holding playback until enough has arrived to ride out jitter.
+    buffering: bool,
+    /// The turn is over; drop the stream once it has played out.
+    ended: bool,
+}
+
+#[derive(Default)]
+struct Playout {
+    /// Incoming turns by stream id. Several can play at once (a channel and
+    /// a contact talking together); they are mixed.
+    voices: HashMap<u32, VoiceStream>,
+    prebuffer: usize,
+    tones: VecDeque<f32>,
+}
+
+impl Playout {
+    /// Next output sample: tones plus every playing voice.
+    fn next_sample(&mut self) -> f32 {
+        let mut s = self.tones.pop_front().unwrap_or(0.0);
+        for v in self.voices.values_mut() {
+            if v.buffering && (v.samples.len() >= self.prebuffer || v.ended) {
+                v.buffering = false;
+            }
+            if !v.buffering {
+                s += v.samples.pop_front().unwrap_or(0.0);
+            }
+        }
+        s
+    }
+
+    fn drop_finished(&mut self) {
+        self.voices
+            .retain(|_, v| !(v.ended && v.samples.is_empty()));
+    }
+}
+
+/// Speaker output: a voice queue per incoming turn, plus tones mixed on top.
+pub struct Playback {
+    _stream: cpal::Stream,
+    shared: Arc<Mutex<Playout>>,
+    pub rate: u32,
+    pub device_name: String,
+}
+
+impl Playback {
+    pub fn start() -> anyhow::Result<Self> {
+        let host = cpal::default_host();
+        let device = host
+            .default_output_device()
+            .ok_or_else(|| anyhow!("no speakers found"))?;
+        let device_name = device_label(&device);
+        let supported = device
+            .default_output_config()
+            .context("reading speaker settings")?;
+        let format = supported.sample_format();
+        let config: StreamConfig = supported.into();
+        let rate = config.sample_rate;
+        let channels = config.channels as usize;
+
+        let shared = Arc::new(Mutex::new(Playout {
+            prebuffer: (rate * PREBUFFER_MS / 1000) as usize,
+            ..Default::default()
+        }));
+
+        let stream = match format {
+            SampleFormat::F32 => build_output::<f32>(&device, config, channels, &shared),
+            SampleFormat::I16 => build_output::<i16>(&device, config, channels, &shared),
+            SampleFormat::I32 => build_output::<i32>(&device, config, channels, &shared),
+            SampleFormat::U16 => build_output::<u16>(&device, config, channels, &shared),
+            other => return Err(anyhow!("speaker sample format {other} is not supported")),
+        }?;
+        stream.play().context("starting speakers")?;
+
+        Ok(Playback {
+            _stream: stream,
+            shared,
+            rate,
+            device_name,
+        })
+    }
+
+    /// A new incoming talk turn: start buffering it.
+    pub fn voice_started(&self, stream: u32) {
+        let mut p = self.shared.lock().unwrap();
+        p.voices.insert(
+            stream,
+            VoiceStream {
+                samples: VecDeque::new(),
+                buffering: true,
+                ended: false,
+            },
+        );
+    }
+
+    pub fn push_voice(&self, stream: u32, samples: &[f32]) {
+        let mut p = self.shared.lock().unwrap();
+        let Some(v) = p.voices.get_mut(&stream) else {
+            return;
+        };
+        v.samples.extend(samples);
+        // Cap at a few seconds so a stalled speaker cannot grow without bound.
+        let cap = self.rate as usize * 5;
+        while v.samples.len() > cap {
+            v.samples.pop_front();
+        }
+    }
+
+    /// The incoming talk turn ended: play what is left, then the end tone.
+    pub fn voice_ended(&self, stream: u32) {
+        let tone = make_tone(Tone::IncomingEnd, self.rate);
+        let mut p = self.shared.lock().unwrap();
+        if let Some(v) = p.voices.get_mut(&stream) {
+            v.samples.extend(tone);
+            v.ended = true;
+        }
+    }
+
+    /// Plays a tone right away, mixed over any voice.
+    pub fn tone(&self, tone: Tone) {
+        let samples = make_tone(tone, self.rate);
+        self.shared.lock().unwrap().tones.extend(samples);
+    }
+}
+
+/// The speakers as the engine sees them: decodes each incoming stream and
+/// plays them mixed.
+pub struct Speakers {
+    playback: Playback,
+    decoders: HashMap<u32, StreamDecoder>,
+}
+
+impl Speakers {
+    pub fn start() -> anyhow::Result<Self> {
+        Ok(Speakers {
+            playback: Playback::start()?,
+            decoders: HashMap::new(),
+        })
+    }
+
+    pub fn device_name(&self) -> &str {
+        &self.playback.device_name
+    }
+}
+
+impl crate::engine::Speaker for Speakers {
+    fn voice_started(&mut self, stream: u32) {
+        self.decoders
+            .insert(stream, StreamDecoder::new(self.playback.rate));
+        self.playback.voice_started(stream);
+    }
+
+    fn voice_frame(&mut self, stream: u32, seq: u32, payload: &[u8]) {
+        if let Some(dec) = self.decoders.get_mut(&stream) {
+            let pcm = dec.decode(seq, payload);
+            self.playback.push_voice(stream, &pcm);
+        }
+    }
+
+    fn voice_ended(&mut self, stream: u32) {
+        self.decoders.remove(&stream);
+        self.playback.voice_ended(stream);
+    }
+
+    fn tone(&mut self, tone: Tone) {
+        self.playback.tone(tone);
+    }
+}
+
+fn build_output<T>(
+    device: &cpal::Device,
+    config: StreamConfig,
+    channels: usize,
+    shared: &Arc<Mutex<Playout>>,
+) -> anyhow::Result<cpal::Stream>
+where
+    T: SizedSample + FromSample<f32> + Send + 'static,
+{
+    let shared = shared.clone();
+    let stream = device.build_output_stream(
+        config,
+        move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+            let mut p = shared.lock().unwrap();
+            for frame in data.chunks_mut(channels) {
+                let s = p.next_sample();
+                frame.fill(T::from_sample(s.clamp(-1.0, 1.0)));
+            }
+            p.drop_finished();
+        },
+        |err| tracing::warn!("speaker error: {err}"),
+        None,
+    )?;
+    Ok(stream)
+}
+
+/// Builds a tone as a list of (frequency in Hz, length in ms) beeps, with
+/// frequency 0 meaning a gap.
+fn make_tone(tone: Tone, rate: u32) -> Vec<f32> {
+    let beeps: &[(f32, u32)] = match tone {
+        Tone::IncomingStart => &[(880.0, 50), (1320.0, 70)],
+        Tone::IncomingEnd => &[(1320.0, 50), (880.0, 70)],
+        Tone::Granted => &[(1046.5, 90)],
+        Tone::OwnEnd => &[(784.0, 60)],
+        Tone::Busy => &[(420.0, 140), (0.0, 80), (420.0, 140)],
+    };
+    let mut out = Vec::new();
+    for &(freq, ms) in beeps {
+        let n = (rate * ms / 1000) as usize;
+        // 5 ms fade in and out so the beeps do not click.
+        let fade = ((rate / 200) as usize).min(n / 2).max(1);
+        for i in 0..n {
+            if freq == 0.0 {
+                out.push(0.0);
+                continue;
+            }
+            let env = (i.min(n - 1 - i) as f32 / fade as f32).min(1.0);
+            let t = i as f32 / rate as f32;
+            out.push((t * freq * std::f32::consts::TAU).sin() * TONE_VOLUME * env);
+        }
+    }
+    out
+}
+
+fn device_label(device: &cpal::Device) -> String {
+    device
+        .description()
+        .map(|d| d.name().to_string())
+        .unwrap_or_else(|_| "unknown device".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_rate_passes_through() {
+        let mut r = Resampler::new(48_000, 48_000);
+        let mut out = Vec::new();
+        r.process(&[0.1, 0.2, 0.3], &mut out);
+        assert_eq!(out, [0.1, 0.2, 0.3]);
+    }
+
+    #[test]
+    fn resampled_length_tracks_ratio() {
+        for (from, to) in [
+            (44_100, 48_000),
+            (48_000, 44_100),
+            (16_000, 48_000),
+            (48_000, 24_000),
+        ] {
+            let mut r = Resampler::new(from, to);
+            let mut out = Vec::new();
+            let block = vec![0.5f32; 441];
+            let blocks = 200;
+            for _ in 0..blocks {
+                r.process(&block, &mut out);
+            }
+            let expected = (441 * blocks) as f64 * to as f64 / from as f64;
+            assert!(
+                (out.len() as f64 - expected).abs() <= 2.0,
+                "{from}->{to}: got {} want about {expected}",
+                out.len()
+            );
+            // A constant signal stays constant (after the first sample,
+            // which blends from silence).
+            assert!(out[2..].iter().all(|&s| (s - 0.5).abs() < 1e-6));
+        }
+    }
+
+    #[test]
+    fn opus_roundtrip_keeps_a_tone() {
+        let mut enc = new_encoder();
+        let mut dec = StreamDecoder::new(48_000);
+        let tone: Vec<f32> = (0..FRAME_SAMPLES * 10)
+            .map(|i| (i as f32 / 48_000.0 * 440.0 * std::f32::consts::TAU).sin() * 0.5)
+            .collect();
+        let mut decoded = Vec::new();
+        for (seq, frame) in tone.chunks(FRAME_SAMPLES).enumerate() {
+            let mut packet = Vec::with_capacity(1275);
+            enc.encode_float_to_vec(frame, &mut packet).unwrap();
+            // Constant bitrate: 24 kbit/s over 20 ms is 60 bytes.
+            assert_eq!(packet.len(), 60);
+            decoded.extend(dec.decode(seq as u32, &packet));
+        }
+        assert_eq!(decoded.len(), tone.len());
+        let energy: f32 = decoded[FRAME_SAMPLES * 5..]
+            .iter()
+            .map(|s| s * s)
+            .sum::<f32>();
+        assert!(energy > 100.0, "decoded audio is too quiet: {energy}");
+    }
+
+    #[test]
+    fn lost_frames_are_concealed() {
+        let mut enc = new_encoder();
+        let mut dec = StreamDecoder::new(48_000);
+        let silence = vec![0.0f32; FRAME_SAMPLES];
+        let mut packet = Vec::with_capacity(1275);
+        enc.encode_float_to_vec(&silence, &mut packet).unwrap();
+        assert_eq!(dec.decode(0, &packet).len(), FRAME_SAMPLES);
+        // Frames 1 and 2 never arrived.
+        assert_eq!(dec.decode(3, &packet).len(), FRAME_SAMPLES * 3);
+        // A late duplicate is ignored.
+        assert!(dec.decode(2, &packet).is_empty());
+    }
+
+    #[test]
+    fn tones_are_quiet_and_sized() {
+        let t = make_tone(Tone::Busy, 48_000);
+        assert_eq!(t.len(), 48 * (140 + 80 + 140));
+        assert!(t.iter().all(|s| s.abs() <= TONE_VOLUME));
+    }
+
+    #[test]
+    fn streams_buffer_then_mix() {
+        let mut p = Playout {
+            prebuffer: 3,
+            ..Default::default()
+        };
+        let voice = |samples: &[f32]| VoiceStream {
+            samples: samples.iter().copied().collect(),
+            buffering: true,
+            ended: false,
+        };
+        p.voices.insert(1, voice(&[0.1, 0.1]));
+        // Only two of three samples so far: still buffering, silent.
+        assert_eq!(p.next_sample(), 0.0);
+        p.voices.get_mut(&1).unwrap().samples.push_back(0.1);
+        assert_eq!(p.next_sample(), 0.1);
+
+        // A second stream that has ended plays at once, without waiting.
+        p.voices.insert(
+            2,
+            VoiceStream {
+                ended: true,
+                ..voice(&[0.2])
+            },
+        );
+        assert!((p.next_sample() - 0.3).abs() < 1e-6);
+        p.drop_finished();
+        assert!(!p.voices.contains_key(&2));
+        assert!(p.voices.contains_key(&1), "stream 1 has not ended yet");
+    }
+}

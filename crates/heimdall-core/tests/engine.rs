@@ -1,0 +1,1009 @@
+//! Drives the client engine against a real server, with a fake microphone
+//! and speaker.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use heimdall_core::audio::Tone;
+use heimdall_core::engine::{self, Command, Event, Login, Mic, Moderate, Secret, Speaker};
+use heimdall_e2ee::RoomKey;
+use heimdall_proto::{Availability, ClientMessage, Status, Target};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+const PASSWORD: &str = "test password";
+
+/// The server program the tests run: `HEIMDALL_SERVER`, or the debug
+/// build of the heimdall-server repository checked out next to this one.
+fn server_binary() -> PathBuf {
+    if let Ok(path) = std::env::var("HEIMDALL_SERVER") {
+        return path.into();
+    }
+    let exe = format!("heimdall-server{}", std::env::consts::EXE_SUFFIX);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../heimdall-server/target/debug")
+        .join(exe);
+    assert!(
+        path.exists(),
+        "these tests run a real server: build it in the heimdall-server repository \
+         (cargo build), or set HEIMDALL_SERVER to the program. Looked for {}",
+        path.display()
+    );
+    path
+}
+
+/// A server running for one test, stopped when dropped. Derefs to its
+/// address, `127.0.0.1:port`.
+struct Server {
+    addr: String,
+    child: Child,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl std::ops::Deref for Server {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.addr
+    }
+}
+
+impl std::fmt::Display for Server {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.addr)
+    }
+}
+
+async fn start_server() -> Server {
+    start_server_for("example.org", false).await
+}
+
+/// Starts a server for `domain` with accounts Kim, Sam and Root (an admin).
+/// With `advertise`, its discovery document gives its own address as the
+/// WebSocket URL, as a server on another host than its domain would.
+async fn start_server_for(domain: &str, advertise: bool) -> Server {
+    // Logs show with --nocapture, for a failing test.
+    let log = std::env::var("HEIMDALL_TEST_LOG").ok();
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(log.clone().unwrap_or_else(|| "off".into()))
+        .with_test_writer()
+        .try_init();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let addr = format!("127.0.0.1:{port}");
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("heimdall.toml");
+    let websocket = if advertise {
+        format!("websocket_url = \"ws://{addr}/ws\"\n")
+    } else {
+        String::new()
+    };
+    std::fs::write(
+        &config,
+        format!(
+            "[server]\ndomain = \"{domain}\"\nbind = \"{addr}\"\n{websocket}\n\
+             [database]\npath = \"heimdall.db\"\n\n[push]\nenabled = false\n\n\
+             [logging]\nlevel = \"{}\"\n",
+            if log.is_some() { "info" } else { "warn" }
+        ),
+    )
+    .unwrap();
+    let bin = server_binary();
+    for (name, admin) in [("Kim", false), ("Sam", false), ("Root", true)] {
+        let mut cmd = std::process::Command::new(&bin);
+        // CI and containers often run as root.
+        cmd.env("HEIMDALL_ALLOW_ROOT", "1")
+            .arg("--config")
+            .arg(&config)
+            .args(["user", "add", name, "--password-stdin"]);
+        if admin {
+            cmd.arg("--admin");
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!("{PASSWORD}\n").as_bytes())
+            .unwrap();
+        let done = child.wait_with_output().unwrap();
+        assert!(
+            done.status.success(),
+            "adding {name}: {}",
+            String::from_utf8_lossy(&done.stderr)
+        );
+    }
+    let child = std::process::Command::new(&bin)
+        .env("HEIMDALL_ALLOW_ROOT", "1")
+        .arg("--config")
+        .arg(&config)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(if log.is_some() {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        })
+        .spawn()
+        .unwrap();
+    let server = Server {
+        addr,
+        child,
+        _dir: dir,
+    };
+    for _ in 0..400 {
+        if tokio::net::TcpStream::connect(&server.addr).await.is_ok() {
+            return server;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the server did not start listening on {}", server.addr);
+}
+
+/// Sends three frames when a turn starts and the end marker when it stops,
+/// like the real encoder.
+struct FakeMic(UnboundedSender<Vec<u8>>);
+
+impl Mic for FakeMic {
+    fn begin_turn(&self) {
+        for i in 1..=3u8 {
+            let _ = self.0.send(vec![i; 10]);
+        }
+    }
+    fn end_turn(&self) {
+        let _ = self.0.send(Vec::new());
+    }
+}
+
+/// Writes down what it was asked to play.
+#[derive(Clone, Default)]
+struct FakeSpeaker(Arc<Mutex<Vec<String>>>);
+
+impl Speaker for FakeSpeaker {
+    fn voice_started(&mut self, _stream: u32) {
+        self.0.lock().unwrap().push("start".into());
+    }
+    fn voice_frame(&mut self, _stream: u32, _seq: u32, payload: &[u8]) {
+        self.0.lock().unwrap().push(format!("frame {}", payload[0]));
+    }
+    fn voice_ended(&mut self, _stream: u32) {
+        self.0.lock().unwrap().push("end".into());
+    }
+    fn tone(&mut self, tone: Tone) {
+        self.0.lock().unwrap().push(format!("tone {tone:?}"));
+    }
+}
+
+struct Client {
+    commands: UnboundedSender<Command>,
+    events: UnboundedReceiver<Event>,
+    played: FakeSpeaker,
+}
+
+impl Client {
+    fn start(server: &str, username: &str, password: &str) -> Client {
+        Client::start_with(Login {
+            server: server.into(),
+            username: username.into(),
+            secret: Secret::Password(password.into()),
+            remember_as: None,
+            key_store: None,
+        })
+    }
+
+    fn start_with(login: Login) -> Client {
+        let (commands, commands_rx) = unbounded_channel();
+        let (events_tx, events) = unbounded_channel();
+        let (packets_tx, packets_rx) = unbounded_channel();
+        let played = FakeSpeaker::default();
+        let mut speaker = played.clone();
+        tokio::spawn(async move {
+            let mic = FakeMic(packets_tx);
+            let mut notify = move |e: Event| {
+                let _ = events_tx.send(e);
+            };
+            engine::run(
+                login,
+                &mic,
+                packets_rx,
+                &mut speaker,
+                commands_rx,
+                &mut notify,
+            )
+            .await;
+        });
+        Client {
+            commands,
+            events,
+            played,
+        }
+    }
+
+    async fn logged_in(server: &str, username: &str) -> Client {
+        let mut c = Client::start(server, username, PASSWORD);
+        c.wait(|e| matches!(e, Event::Lists { .. })).await;
+        c
+    }
+
+    fn send(&self, command: Command) {
+        self.commands.send(command).unwrap();
+    }
+
+    /// Waits for an event matching `want`, returning it.
+    async fn wait(&mut self, want: impl Fn(&Event) -> bool) -> Event {
+        let mut seen = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), self.events.recv()).await {
+                Ok(Some(e)) if want(&e) => return e,
+                Ok(Some(e)) => seen.push(e),
+                other => panic!("did not get the event; got {other:?} after {seen:?}"),
+            }
+        }
+    }
+
+    async fn wait_say(&mut self, text: &str) {
+        self.wait(|e| matches!(e, Event::Say(t) if t.contains(text)))
+            .await;
+    }
+
+    fn played(&self) -> Vec<String> {
+        self.played.0.lock().unwrap().clone()
+    }
+}
+
+fn echo() -> Target {
+    Target::Contact("Echo".into())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bad_password_closes_with_the_reason() {
+    let server = start_server().await;
+    let mut c = Client::start(&server, "Kim", "wrong password");
+    let Event::Closed(reason) = c.wait(|e| matches!(e, Event::Closed(_))).await else {
+        unreachable!()
+    };
+    assert!(reason.contains("wrong username or password"), "{reason}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unreachable_server_is_reported() {
+    let mut c = Client::start("127.0.0.1:1", "Kim", PASSWORD);
+    let Event::Closed(reason) = c.wait(|e| matches!(e, Event::Closed(_))).await else {
+        unreachable!()
+    };
+    assert!(reason.contains("Could not connect"), "{reason}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn login_shows_address_and_echo() {
+    let server = start_server().await;
+    let mut c = Client::start(&server, "kim", PASSWORD);
+    let connected = c.wait(|e| matches!(e, Event::Connected { .. })).await;
+    assert!(
+        matches!(&connected, Event::Connected { name, address, admin: false, .. } if name == "Kim" && address == "Kim@example.org"),
+        "{connected:?}"
+    );
+    let Event::Lists { channels, contacts } = c.wait(|e| matches!(e, Event::Lists { .. })).await
+    else {
+        unreachable!()
+    };
+    assert!(channels.is_empty());
+    assert_eq!(contacts[0].name, "Echo");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn echo_round_trip() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+
+    kim.send(Command::TalkStart(echo()));
+    assert_eq!(
+        kim.wait(|e| matches!(e, Event::Talking(_))).await,
+        Event::Talking(true)
+    );
+    kim.send(Command::TalkStop);
+    assert_eq!(
+        kim.wait(|e| matches!(e, Event::Talking(_))).await,
+        Event::Talking(false)
+    );
+
+    kim.wait_say("Echo done").await;
+    // Let go before the grant arrived: the frames were held, not lost.
+    let played = kim.played();
+    // The three frames come back in order, between start and end.
+    let voice: Vec<&str> = played
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !p.starts_with("tone"))
+        .collect();
+    assert_eq!(
+        voice,
+        ["start", "frame 1", "frame 2", "frame 3", "end"],
+        "{played:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_server_the_address_needs_a_domain() {
+    let mut c = Client::start("", "kim", PASSWORD);
+    let Event::Closed(reason) = c.wait(|e| matches!(e, Event::Closed(_))).await else {
+        unreachable!()
+    };
+    assert!(reason.contains("full address"), "{reason}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_finds_the_server_for_a_domain() {
+    // Users are kim@example.net; the server answers somewhere else.
+    let addr = start_server_for("example.net", true).await;
+    let doc = engine::discover_at(&format!("http://{addr}/.well-known/heimdall"))
+        .await
+        .unwrap();
+    assert_eq!(doc.domain, "example.net");
+    assert_eq!(doc.websocket, format!("ws://{addr}/ws"));
+
+    // Logging in at the discovered address with the full address works.
+    let mut c = Client::start(&doc.websocket, "kim@example.net", PASSWORD);
+    let connected = c.wait(|e| matches!(e, Event::Connected { .. })).await;
+    assert!(
+        matches!(&connected, Event::Connected { address, .. } if address == "Kim@example.net"),
+        "{connected:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_that_is_not_heimdall_is_refused() {
+    let addr = start_server().await;
+    // The server's root page is plain text, not a discovery document.
+    assert!(
+        engine::discover_at(&format!("http://{addr}/"))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn staying_logged_in_uses_a_device_token() {
+    let server = start_server().await;
+    let mut c = Client::start_with(Login {
+        server: server.to_string(),
+        username: "Kim".into(),
+        secret: Secret::Password(PASSWORD.into()),
+        remember_as: Some("Test laptop".into()),
+        key_store: None,
+    });
+    let Event::DeviceToken(token) = c.wait(|e| matches!(e, Event::DeviceToken(_))).await else {
+        unreachable!()
+    };
+    c.wait(|e| matches!(e, Event::Connected { .. })).await;
+    c.send(Command::Quit);
+
+    // Next start: no password, just the saved token.
+    let token_login = |token: &str| Login {
+        server: server.to_string(),
+        username: String::new(),
+        secret: Secret::Token(token.into()),
+        remember_as: None,
+        key_store: None,
+    };
+    let mut again = Client::start_with(token_login(&token));
+    let connected = again.wait(|e| matches!(e, Event::Connected { .. })).await;
+    assert!(matches!(&connected, Event::Connected { name, .. } if name == "Kim"));
+
+    // Logging out for good revokes it, and the app hears so next time.
+    again.send(Command::Send(ClientMessage::ForgetDevice));
+    again.wait_say("This device is logged out").await;
+    let mut third = Client::start_with(token_login(&token));
+    third.wait(|e| matches!(e, Event::LoginRefused)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn admins_get_the_admin_state_and_status_is_echoed() {
+    let server = start_server().await;
+    let mut root = Client::start(&server, "Root", PASSWORD);
+    let connected = root.wait(|e| matches!(e, Event::Connected { .. })).await;
+    assert!(matches!(connected, Event::Connected { admin: true, .. }));
+    let admin = root.wait(|e| matches!(e, Event::Admin { .. })).await;
+    let Event::Admin { accounts, .. } = admin else {
+        unreachable!()
+    };
+    assert_eq!(accounts.len(), 3);
+
+    let away = Status {
+        availability: Availability::Away,
+        message: "lunch".into(),
+    };
+    root.send(Command::SetStatus(away.clone()));
+    assert_eq!(
+        root.wait(|e| matches!(e, Event::OwnStatus(_))).await,
+        Event::OwnStatus(away)
+    );
+}
+
+// --- encryption, contacts and devices -------------------------------------
+
+/// Makes a channel known to both clients and waits until both have its
+/// encryption set up.
+async fn share_channel(kim: &mut Client, sam: &mut Client, channel: &str) -> Target {
+    kim.send(Command::CreateChannel(channel.into()));
+    kim.wait(|e| matches!(e, Event::Lists { channels, .. } if !channels.is_empty()))
+        .await;
+    sam.send(Command::AddChannel(channel.to_lowercase()));
+    let target = Target::Channel(channel.into());
+    kim.wait(|e| *e == Event::Secured(target.clone())).await;
+    sam.wait(|e| *e == Event::Secured(target.clone())).await;
+    // Kim's copy takes in Sam's join on the way.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    target
+}
+
+/// Adds each as the other's contact and waits until both have their room's
+/// encryption set up.
+async fn befriend(kim: &mut Client, sam: &mut Client) {
+    kim.send(Command::AddContact("Sam@example.org".into()));
+    sam.wait_say("Kim added you as a contact").await;
+    sam.send(Command::AddContact("Kim".into()));
+    kim.wait(|e| matches!(e, Event::Lists { contacts, .. } if contacts.iter().any(|c| c.name == "Sam" && c.mutual)))
+        .await;
+    sam.wait(|e| matches!(e, Event::Lists { contacts, .. } if contacts.iter().any(|c| c.name == "Kim" && c.mutual)))
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn channel_admins_take_over_set_limits_and_ban() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    let general = share_channel(&mut kim, &mut sam, "General").await;
+    let moderate = |what| Command::Moderate {
+        channel: "General".into(),
+        what,
+    };
+
+    // Kim made it, so Kim is its admin; Sam is not.
+    sam.send(moderate(Moderate::Show));
+    sam.wait_say("Admins: Kim").await;
+    sam.send(moderate(Moderate::TalkLimit(5)));
+    sam.wait_say("Only admins of General").await;
+
+    kim.send(moderate(Moderate::TalkLimit(5)));
+    sam.wait_say("can now be up to 5 seconds").await;
+
+    // An admin takes the floor.
+    sam.send(Command::TalkStart(general.clone()));
+    kim.wait_say("Sam talking in General").await;
+    kim.send(Command::TalkStart(general.clone()));
+    sam.wait_say("a channel admin took over").await;
+    sam.wait_say("Kim talking in General").await;
+    kim.send(Command::TalkStop);
+    sam.wait_say("Kim done").await;
+
+    // Solo on another conversation: General is not heard.
+    sam.send(Command::Solo(Some(echo())));
+    sam.wait_say("Solo: only Echo").await;
+    kim.send(Command::TalkStart(general.clone()));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    kim.send(Command::TalkStop);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    sam.send(Command::Solo(None));
+    sam.wait(|e| {
+        assert!(
+            !matches!(e, Event::Say(t) if t.contains("Kim talking")),
+            "heard while solo on Echo"
+        );
+        matches!(e, Event::Say(t) if t.contains("Solo off"))
+    })
+    .await;
+
+    // A ban puts Sam out and keeps him out.
+    kim.send(moderate(Moderate::Ban("Sam".into())));
+    sam.wait_say("An admin put you out of General").await;
+    kim.send(moderate(Moderate::Show));
+    kim.wait_say("Banned: Sam").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn channel_admin_rights_are_handed_on_and_taken() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    share_channel(&mut kim, &mut sam, "General").await;
+    let moderate = |what| Command::Moderate {
+        channel: "General".into(),
+        what,
+    };
+
+    kim.send(moderate(Moderate::MakeAdmin("Sam".into())));
+    let said = kim
+        .wait(|e| matches!(e, Event::Say(t) if t.contains("Made Sam") || t.contains("Looking up")))
+        .await;
+    if matches!(&said, Event::Say(t) if t.contains("Looking up")) {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        kim.send(moderate(Moderate::MakeAdmin("Sam".into())));
+        kim.wait_say("Made Sam").await;
+    }
+    sam.wait_say("made you an admin of General").await;
+    sam.send(moderate(Moderate::TalkLimit(7)));
+    kim.wait_say("can now be up to 7 seconds").await;
+
+    // Taken back: the admin key changes, and Sam's stops working.
+    kim.send(moderate(Moderate::RemoveAdmin("Sam".into())));
+    sam.wait_say("no longer an admin of General").await;
+    sam.send(moderate(Moderate::TalkLimit(9)));
+    sam.wait_say("Only admins of General").await;
+    // Kim's new key works.
+    kim.send(moderate(Moderate::TalkLimit(11)));
+    sam.wait_say("can now be up to 11 seconds").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn channel_talk_and_busy() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    let general = share_channel(&mut kim, &mut sam, "General").await;
+
+    kim.send(Command::TalkStart(general.clone()));
+    sam.wait_say("Kim talking in General").await;
+
+    // Sam is refused and his turn is over at once.
+    sam.send(Command::TalkStart(general.clone()));
+    assert_eq!(
+        sam.wait(|e| matches!(e, Event::Talking(_))).await,
+        Event::Talking(true)
+    );
+    assert_eq!(
+        sam.wait(|e| matches!(e, Event::Talking(_))).await,
+        Event::Talking(false)
+    );
+    sam.wait_say("Kim is talking").await;
+
+    kim.send(Command::TalkStop);
+    sam.wait_say("Kim done").await;
+    let heard = sam.played();
+    for frame in ["frame 1", "frame 2", "frame 3"] {
+        assert!(heard.iter().any(|p| p == frame), "{heard:?}");
+    }
+    assert!(heard.iter().any(|p| p == "tone Busy"), "{heard:?}");
+
+    // Now the floor is free for Sam.
+    sam.send(Command::TalkStart(general));
+    kim.wait_say("Sam talking in General").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn contacts_become_mutual_and_presence_is_announced() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+
+    // Before Sam adds Kim back, there is no talking to him.
+    kim.send(Command::AddContact("Sam@example.org".into()));
+    sam.wait_say("Kim added you as a contact").await;
+    kim.wait(|e| matches!(e, Event::Lists { contacts, .. } if contacts.iter().any(|c| c.name == "Sam" && !c.mutual)))
+        .await;
+    kim.send(Command::TalkStart(Target::Contact("Sam".into())));
+    kim.wait_say("has not added you back").await;
+
+    sam.send(Command::AddContact("Kim".into()));
+    kim.wait(|e| matches!(e, Event::Lists { contacts, .. } if contacts.iter().any(|c| c.name == "Sam" && c.mutual)))
+        .await;
+    kim.wait_say("Sam is online").await;
+
+    sam.send(Command::Quit);
+    kim.wait_say("Sam is offline").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_a_contact_closes_it_for_both() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    befriend(&mut kim, &mut sam).await;
+
+    kim.send(Command::Remove(Target::Contact("Sam".into())));
+    sam.wait_say("Kim removed you as a contact").await;
+    sam.wait(|e| matches!(e, Event::Lists { contacts, .. } if contacts.len() == 1))
+        .await;
+}
+
+/// A room connection that is not an encrypting device: what the server,
+/// or anyone who learned the room's key, would see.
+async fn eavesdropper(
+    server: &str,
+    room: &RoomKey,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    use futures_util::{SinkExt, StreamExt};
+    use heimdall_proto::passes::PassRequest;
+    use heimdall_proto::{RoomEvent, RoomRequest, ServerMessage};
+    use tokio_tungstenite::tungstenite::Message;
+    let url = format!("ws://{server}/ws");
+    let text = |t: String| Message::Text(t.into());
+    async fn next(
+        ws: &mut (impl StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin),
+    ) -> String {
+        loop {
+            if let Message::Text(t) = ws.next().await.unwrap().unwrap() {
+                return t.to_string();
+            }
+        }
+    }
+    // A pass, from an account connection.
+    let (mut account, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let login = ClientMessage::Login {
+        username: "Root".into(),
+        password: PASSWORD.into(),
+        protocol: heimdall_proto::PROTOCOL_VERSION,
+        device: None,
+        key_device: None,
+    };
+    account.send(text(login.to_json())).await.unwrap();
+    let keys = loop {
+        if let Ok(ServerMessage::Welcome { pass_keys, .. }) =
+            ServerMessage::from_json(&next(&mut account).await)
+        {
+            break pass_keys;
+        }
+    };
+    let request = PassRequest::new(1);
+    account
+        .send(text(
+            ClientMessage::PassRequest {
+                blinded: request.blinded.clone(),
+            }
+            .to_json(),
+        ))
+        .await
+        .unwrap();
+    let pass = loop {
+        if let Ok(ServerMessage::Passes {
+            day,
+            evaluated,
+            proof,
+            ..
+        }) = ServerMessage::from_json(&next(&mut account).await)
+        {
+            let key = keys.iter().find(|k| k.day == day).unwrap();
+            break request
+                .finish(day, &key.key, &evaluated, &proof)
+                .unwrap()
+                .remove(0);
+        }
+    };
+    // The room connection.
+    let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    ws.send(text(
+        RoomRequest::Hello {
+            protocol: heimdall_proto::PROTOCOL_VERSION,
+        }
+        .to_json(),
+    ))
+    .await
+    .unwrap();
+    next(&mut ws).await;
+    ws.send(text(RoomRequest::Pass { pass }.to_json()))
+        .await
+        .unwrap();
+    let RoomEvent::Ready { challenge } = RoomEvent::from_json(&next(&mut ws).await).unwrap() else {
+        panic!("not admitted")
+    };
+    let open = RoomRequest::Open {
+        room: room.id(),
+        auth_key: room.auth_key(),
+        proof: room.prove(&challenge),
+        watch: None,
+    };
+    ws.send(text(open.to_json())).await.unwrap();
+    // Keep the account connection open with the room one.
+    std::mem::forget(account);
+    ws
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn channel_audio_is_sealed_end_to_end() {
+    use futures_util::StreamExt;
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    let lobby = share_channel(&mut kim, &mut sam, "Lobby").await;
+    let mut eve = eavesdropper(&server, &RoomKey::for_channel("Lobby", "example.org")).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    kim.send(Command::TalkStart(lobby));
+    sam.wait_say("Kim talking in Lobby").await;
+    kim.send(Command::TalkStop);
+    sam.wait_say("Kim done").await;
+    let heard = sam.played();
+    for frame in ["frame 1", "frame 2", "frame 3"] {
+        assert!(heard.iter().any(|p| p == frame), "{heard:?}");
+    }
+
+    // What went over the wire is not the audio.
+    let mut frames = Vec::new();
+    while frames.len() < 3 {
+        let msg = tokio::time::timeout(Duration::from_secs(3), eve.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let tokio_tungstenite::tungstenite::Message::Binary(b) = msg {
+            frames.push(heimdall_proto::AudioDown::decode(&b).unwrap().payload);
+        }
+    }
+    for (i, payload) in frames.iter().enumerate() {
+        let plain = vec![i as u8 + 1; 10];
+        assert!(payload.len() > plain.len(), "header and tag added");
+        assert!(
+            !payload.windows(plain.len()).any(|w| w == plain.as_slice()),
+            "frame {i} went out readable"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_talk_is_sealed_too() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    befriend(&mut kim, &mut sam).await;
+
+    sam.send(Command::TalkStart(Target::Contact("Kim".into())));
+    kim.wait_say("Sam talking to you").await;
+    sam.send(Command::TalkStop);
+    kim.wait_say("Sam done").await;
+    assert!(
+        kim.played().iter().any(|p| p == "frame 3"),
+        "{:?}",
+        kim.played()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_device_is_linked_and_gets_the_lists() {
+    let server = start_server().await;
+    let mut laptop = Client::logged_in(&server, "Kim").await;
+    laptop.send(Command::CreateChannel("Lobby".into()));
+    laptop
+        .wait(|e| *e == Event::Secured(Target::Channel("Lobby".into())))
+        .await;
+
+    // The phone has no keys yet: it shows a code to type on the laptop.
+    let mut phone = Client::start(&server, "Kim", PASSWORD);
+    let Event::NeedsLink { code } = phone.wait(|e| matches!(e, Event::NeedsLink { .. })).await
+    else {
+        unreachable!()
+    };
+    laptop.wait(|e| *e == Event::LinkRequested).await;
+
+    // A wrong code does not link it.
+    laptop.send(Command::LinkDevice("1111 1111".into()));
+    let Event::NeedsLink { code: again } =
+        phone.wait(|e| matches!(e, Event::NeedsLink { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_ne!(code, again);
+
+    laptop.wait(|e| *e == Event::LinkRequested).await;
+    laptop.send(Command::LinkDevice(again));
+    phone.wait(|e| *e == Event::Linked).await;
+    // The phone reads the lists the laptop saved, and joins the channel.
+    phone
+        .wait(|e| *e == Event::Secured(Target::Channel("Lobby".into())))
+        .await;
+
+    // A change on one device shows on the other.
+    phone.send(Command::CreateChannel("Garden".into()));
+    laptop
+        .wait(|e| matches!(e, Event::Lists { channels, .. } if channels.iter().any(|c| c.name == "Garden")))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recovery_key_restores_the_account_on_a_new_device() {
+    let server = start_server().await;
+    // A new account gets a recovery key at once.
+    let mut laptop = Client::start(&server, "Kim", PASSWORD);
+    let Event::RecoveryKey { words } = laptop
+        .wait(|e| matches!(e, Event::RecoveryKey { .. }))
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(words.len(), 12);
+    laptop.send(Command::CreateChannel("Lobby".into()));
+    laptop
+        .wait(|e| *e == Event::Secured(Target::Channel("Lobby".into())))
+        .await;
+    // The laptop is gone; a new phone has only the words.
+    drop(laptop);
+
+    let mut phone = Client::start(&server, "Kim", PASSWORD);
+    phone.wait(|e| matches!(e, Event::NeedsLink { .. })).await;
+    let mut wrong = words.clone();
+    wrong.swap(0, 1);
+    phone.send(Command::Recover(wrong.join(" ")));
+    phone.wait_say("Could not restore").await;
+    phone.send(Command::Recover(words.join(", ").to_uppercase()));
+    phone.wait(|e| *e == Event::Linked).await;
+    // Its lists and channels come back.
+    phone
+        .wait(|e| *e == Event::Secured(Target::Channel("Lobby".into())))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changing_keys_shuts_out_other_devices_and_keeps_the_lists() {
+    let server = start_server().await;
+    let mut laptop = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    befriend(&mut laptop, &mut sam).await;
+    laptop.send(Command::CreateChannel("Lobby".into()));
+    laptop
+        .wait(|e| *e == Event::Secured(Target::Channel("Lobby".into())))
+        .await;
+
+    // A second device, linked: the one that will go missing.
+    let mut phone = Client::start(&server, "Kim", PASSWORD);
+    let Event::NeedsLink { code } = phone.wait(|e| matches!(e, Event::NeedsLink { .. })).await
+    else {
+        unreachable!()
+    };
+    laptop.wait(|e| *e == Event::LinkRequested).await;
+    laptop.send(Command::LinkDevice(code));
+    phone.wait(|e| *e == Event::Linked).await;
+
+    laptop.send(Command::ChangeKeys);
+    // The phone is logged out.
+    phone.wait(|e| matches!(e, Event::Closed(_))).await;
+    // Sam hears that Kim's keys changed, and the two can still talk.
+    sam.wait_say("Kim's keys changed").await;
+    laptop
+        .wait(|e| *e == Event::Secured(Target::Contact("Sam".into())))
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    laptop.send(Command::TalkStart(Target::Contact("Sam".into())));
+    sam.wait_say("Kim talking to you").await;
+    laptop.send(Command::TalkStop);
+
+    // The lists survive, sealed with the new keys: a new device linked
+    // afterwards reads them.
+    let mut tablet = Client::start(&server, "Kim", PASSWORD);
+    let Event::NeedsLink { code } = tablet.wait(|e| matches!(e, Event::NeedsLink { .. })).await
+    else {
+        unreachable!()
+    };
+    laptop.wait(|e| *e == Event::LinkRequested).await;
+    laptop.send(Command::LinkDevice(code));
+    tablet
+        .wait(|e| matches!(e, Event::Lists { channels, contacts } if channels.iter().any(|c| c.name == "Lobby") && contacts.iter().any(|c| c.name == "Sam")))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_verified_contact_whose_keys_change_is_held_until_accepted() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    befriend(&mut kim, &mut sam).await;
+
+    // Verifying is optional: here Kim compares the words and marks Sam.
+    kim.send(Command::SafetyWords("Sam".into()));
+    let Event::SafetyWords { words, .. } =
+        kim.wait(|e| matches!(e, Event::SafetyWords { .. })).await
+    else {
+        unreachable!()
+    };
+    sam.send(Command::SafetyWords("Kim".into()));
+    let Event::SafetyWords { words: sams, .. } =
+        sam.wait(|e| matches!(e, Event::SafetyWords { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(words, sams, "both see the same words");
+    assert_eq!(words.len(), 12);
+    kim.send(Command::SetVerified("Sam".into(), true));
+    kim.wait(|e| matches!(e, Event::Lists { contacts, .. } if contacts.iter().any(|c| c.name == "Sam" && c.verified)))
+        .await;
+
+    // Sam loses his device and starts over on a new one.
+    let mut new_phone = Client::start(&server, "Sam", PASSWORD);
+    new_phone
+        .wait(|e| matches!(e, Event::NeedsLink { .. }))
+        .await;
+    new_phone.send(Command::StartOver);
+    new_phone.wait(|e| *e == Event::Linked).await;
+    sam.wait(|e| matches!(e, Event::Closed(_))).await;
+
+    assert_eq!(
+        kim.wait(|e| matches!(e, Event::KeysChanged { .. })).await,
+        Event::KeysChanged {
+            contact: "Sam".into(),
+            verified: true
+        }
+    );
+    kim.send(Command::AcceptKeys("Sam".into()));
+    kim.wait(|e| matches!(e, Event::Lists { contacts, .. } if contacts.iter().any(|c| c.name == "Sam" && !c.verified)))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unverified_contact_whose_keys_change_gets_a_gentle_notice() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    befriend(&mut kim, &mut sam).await;
+
+    let mut new_phone = Client::start(&server, "Sam", PASSWORD);
+    new_phone
+        .wait(|e| matches!(e, Event::NeedsLink { .. }))
+        .await;
+    new_phone.send(Command::StartOver);
+    assert_eq!(
+        kim.wait(|e| matches!(e, Event::KeysChanged { .. })).await,
+        Event::KeysChanged {
+            contact: "Sam".into(),
+            verified: false
+        }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keys_carry_over_and_logging_out_deletes_them() {
+    let server = start_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("kim.db");
+    let kim_login = || Login {
+        server: server.to_string(),
+        username: "Kim".into(),
+        secret: Secret::Password(PASSWORD.into()),
+        remember_as: None,
+        key_store: Some(store.clone()),
+    };
+    let mut kim = Client::start_with(kim_login());
+    kim.wait(|e| matches!(e, Event::Lists { .. })).await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    let lobby = share_channel(&mut kim, &mut sam, "Lobby").await;
+    kim.send(Command::Quit);
+    kim.wait(|e| matches!(e, Event::Closed(_))).await;
+    assert!(store.exists());
+
+    // Next session: the same device catches up with the group it is in,
+    // without joining again, and is heard.
+    let mut kim = Client::start_with(kim_login());
+    kim.wait(|e| *e == Event::Secured(lobby.clone())).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    kim.send(Command::TalkStart(lobby.clone()));
+    sam.wait_say("Kim talking in Lobby").await;
+    kim.send(Command::TalkStop);
+    sam.wait_say("Kim done").await;
+    assert!(
+        sam.played().iter().any(|p| p == "frame 1"),
+        "{:?}",
+        sam.played()
+    );
+
+    // Logging out for good deletes this device's keys.
+    kim.send(Command::Send(ClientMessage::ForgetDevice));
+    kim.wait_say("This device is logged out").await;
+    kim.send(Command::Quit);
+    kim.wait(|e| matches!(e, Event::Closed(_))).await;
+    assert!(!store.exists(), "keys deleted");
+}

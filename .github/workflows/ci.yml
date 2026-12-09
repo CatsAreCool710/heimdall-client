@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+  workflow_dispatch:
+
+# A newer push to the same branch or pull request cancels the older run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Format, lint and test (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/heimdall-server
+          ref: dev
+          path: heimdall-server
+          submodules: recursive
+      - run: sudo apt-get update && scripts/install-deps.sh
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            heimdall-server
+      - run: cargo build --locked --manifest-path heimdall-server/Cargo.toml -p heimdall-server
+      - run: scripts/check.sh
+        env:
+          HEIMDALL_SERVER: ${{ github.workspace }}/heimdall-server/target/debug/heimdall-server
+
+  windows:
+    name: Format, lint and test (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/heimdall-server
+          ref: dev
+          path: heimdall-server
+          submodules: recursive
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            heimdall-server
+      - run: cargo build --locked --manifest-path heimdall-server/Cargo.toml -p heimdall-server
+      - run: scripts/check.ps1
+        shell: pwsh
+        env:
+          HEIMDALL_SERVER: ${{ github.workspace }}\heimdall-server\target\debug\heimdall-server.exe
+
+  msrv:
+    name: Oldest supported Rust (1.91)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - run: rustup toolchain install 1.91 --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && scripts/install-deps.sh
+      - run: cargo +1.91 check --locked --workspace --all-targets
+
+  commits:
+    name: Commit messages
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: scripts/commit-lint.sh "origin/${{ github.base_ref }}..HEAD"
+
+  deny:
+    name: Dependencies (advisories, licenses, sources)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: EmbarkStudios/cargo-deny-action@v2
