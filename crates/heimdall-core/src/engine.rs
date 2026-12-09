@@ -703,6 +703,9 @@ struct Session<'a, M: Mic, S: Speaker> {
     channel_asks: HashMap<String, bool>,
     /// Admin keys of channels asked to be made, until the server answers.
     creating: HashMap<String, heimdall_e2ee::ChannelAdmin>,
+    /// Channel rule changes this device made that the server has not
+    /// taken yet, by room.
+    pending_rules: HashMap<String, moderation::PendingRules>,
     /// Only this conversation is heard, while set.
     solo: Option<Target>,
     inbox: Vec<InboxItem>,
@@ -864,6 +867,7 @@ async fn session<M: Mic, S: Speaker>(
         adding: HashSet::new(),
         channel_asks: HashMap::new(),
         creating: HashMap::new(),
+        pending_rules: HashMap::new(),
         solo: None,
         inbox: Vec::new(),
         invites: Vec::new(),
@@ -3144,7 +3148,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 room: id,
                 state,
                 talk_limit,
-            } => out.extend(self.channel_state(&id, Some(state), talk_limit)),
+            } => out.extend(self.rules_changed(&id, state, talk_limit)),
+            RoomEvent::RulesOutdated {
+                room: id,
+                state,
+                talk_limit,
+            } => out.extend(self.rules_outdated(&id, state, talk_limit)),
             RoomEvent::Kicked { room: id } => out.extend(self.kicked(&id)),
             RoomEvent::Joined { room: id, sub } => {
                 if let Some(r) = self.rooms.get_mut(&id) {

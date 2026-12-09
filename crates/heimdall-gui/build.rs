@@ -1,13 +1,25 @@
-//! On Windows, puts the screen reader helper DLLs next to the executable,
-//! where Tolk looks for them at run time.
+//! Platform fix-ups for the desktop app's build:
+//! - On Windows, puts the screen reader helper DLLs next to the executable,
+//!   where Tolk looks for them at run time.
+//! - On Linux, links SDL3 when it is installed: wxWidgets 3.3 builds its
+//!   sound support against SDL3 if it finds it, but wxdragon-sys only adds
+//!   SDL2 to the link. The linker drops it again if nothing uses it.
 
 use std::path::{Path, PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-changed=windows");
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
-        return;
+    match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("windows") => copy_screen_reader_dlls(),
+        Ok("linux") => {
+            // Only the link flags are wanted; a missing SDL3 is fine.
+            let _ = pkg_config::Config::new().probe("sdl3");
+        }
+        _ => {}
     }
+}
+
+fn copy_screen_reader_dlls() {
     // OUT_DIR sits somewhere under target/<profile>; walk up to it.
     let profile = std::env::var("PROFILE").unwrap();
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());

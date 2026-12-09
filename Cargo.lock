@@ -1643,6 +1643,7 @@ dependencies = [
  "anyhow",
  "heimdall-core",
  "heimdall-proto",
+ "pkg-config",
  "tracing",
  "tts",
  "webbrowser",

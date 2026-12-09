@@ -5,12 +5,12 @@
 # The first build compiles wxWidgets and takes a while.
 
 pkgname=heimdall-client
-pkgver=0.1.0
+pkgver=0.1.0.r1.g428ad6e
 pkgrel=1
 pkgdesc="Privacy-first push-to-talk app: channels and contacts, end-to-end encrypted, screen reader friendly"
 arch=('x86_64' 'aarch64')
 license=('unknown')
-depends=('gtk3' 'alsa-lib' 'speech-dispatcher' 'openssl' 'mesa' 'glu' 'libsm' 'libice'
+depends=('gtk3' 'alsa-lib' 'speech-dispatcher' 'openssl' 'sdl3' 'mesa' 'glu' 'libsm' 'libice'
          'gcc-libs' 'glibc')
 makedepends=('cargo' 'git' 'clang' 'cmake' 'ninja' 'pkgconf')
 optdepends=('orca: screen reader'

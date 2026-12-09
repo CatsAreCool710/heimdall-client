@@ -10,6 +10,7 @@ use std::time::Duration;
 use heimdall_core::audio::Tone;
 use heimdall_core::engine::{self, Command, Event, Login, Mic, Moderate, Secret, Speaker};
 use heimdall_e2ee::RoomKey;
+use heimdall_proto::moderation::Domains;
 use heimdall_proto::{Availability, ClientMessage, Status, Target};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -551,6 +552,57 @@ async fn channel_admin_rights_are_handed_on_and_taken() {
     // Kim's new key works.
     kim.send(moderate(Moderate::TalkLimit(11)));
     sam.wait_say("can now be up to 11 seconds").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn admins_changing_the_rules_at_once_both_count() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    share_channel(&mut kim, &mut sam, "General").await;
+    let moderate = |what| Command::Moderate {
+        channel: "General".into(),
+        what,
+    };
+    kim.send(moderate(Moderate::MakeAdmin("Sam".into())));
+    let said = kim
+        .wait(|e| matches!(e, Event::Say(t) if t.contains("Made Sam") || t.contains("Looking up")))
+        .await;
+    if matches!(&said, Event::Say(t) if t.contains("Looking up")) {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        kim.send(moderate(Moderate::MakeAdmin("Sam".into())));
+        kim.wait_say("Made Sam").await;
+    }
+    sam.wait_say("made you an admin of General").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Both change the rules at the same moment, from the same version: one
+    // of them is refused as outdated, and makes its change again on top.
+    kim.send(moderate(Moderate::TalkLimit(20)));
+    sam.send(moderate(Moderate::Servers(Domains::Block(vec![
+        "spam.example".into(),
+    ]))));
+
+    for client in [&mut kim, &mut sam] {
+        let mut last = String::new();
+        let mut both = false;
+        for _ in 0..20 {
+            client.send(moderate(Moderate::Show));
+            if let Event::Say(text) = client
+                .wait(|e| matches!(e, Event::Say(t) if t.starts_with("General:")))
+                .await
+            {
+                both = text.contains("Turns up to 20 seconds")
+                    && text.contains("Not accounts of spam.example");
+                last = text;
+            }
+            if both {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert!(both, "both admins' changes should stand: {last}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

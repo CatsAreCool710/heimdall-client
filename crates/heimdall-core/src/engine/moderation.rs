@@ -24,6 +24,58 @@ pub(super) struct ChannelInfo {
     pub talk_limit: u32,
 }
 
+/// A change to a channel's rules. Kept until the server takes it, so
+/// that if another admin changed the rules first it can be made again on
+/// top of theirs. Each one gives the same result when made twice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RuleChange {
+    TalkLimit(u32),
+    Ban(String),
+    Unban(String),
+    AddAdmin(String),
+    RemoveAdmin(String),
+    Domains(Domains),
+}
+
+impl RuleChange {
+    fn apply(&self, p: &mut Policy) {
+        match self {
+            RuleChange::TalkLimit(seconds) => p.talk_limit = *seconds,
+            RuleChange::Ban(address) => {
+                if !p.banned.iter().any(|b| b.eq_ignore_ascii_case(address)) {
+                    p.banned.push(address.clone());
+                }
+                p.admins.retain(|a| !a.eq_ignore_ascii_case(address));
+            }
+            RuleChange::Unban(address) => p.banned.retain(|b| !b.eq_ignore_ascii_case(address)),
+            RuleChange::AddAdmin(address) => {
+                if !p.is_admin(address) {
+                    p.admins.push(address.clone());
+                }
+            }
+            RuleChange::RemoveAdmin(address) => {
+                p.admins.retain(|a| !a.eq_ignore_ascii_case(address))
+            }
+            RuleChange::Domains(domains) => p.domains = domains.clone(),
+        }
+    }
+}
+
+/// How often changes are made again on top of other admins' newer rules
+/// before giving up.
+const MAX_RULE_RETRIES: u32 = 5;
+
+/// This device's rule changes for one channel that the server has not
+/// taken yet. Only one set is in flight at a time, so a change is never
+/// built on rules another admin has already replaced.
+#[derive(Debug, Default)]
+pub(super) struct PendingRules {
+    changes: Vec<RuleChange>,
+    /// The rules sent, and how many of `changes` they carry.
+    sent: Option<(Vec<u8>, usize)>,
+    retries: u32,
+}
+
 /// A moderation command, for the channel named.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Moderate {
@@ -199,33 +251,52 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             && let Some(mine) = self.admin_of(&name)
             && admin_key.as_ref() == Some(&mine.public())
         {
-            out.extend(self.publish(id, |p| {
-                if !p.is_admin(&me) {
-                    p.admins.push(me.clone());
-                }
-            }));
+            out.extend(self.publish(id, RuleChange::AddAdmin(me.clone())));
         }
         // New rules may rule members out.
         out.extend(self.tidy(id));
         out
     }
 
-    /// Signs and sends new rules for a channel this device is an admin
-    /// of, made by `change` from the current ones.
-    fn publish(&mut self, id: &str, change: impl FnOnce(&mut Policy)) -> Vec<Out> {
-        let Some(Target::Channel(name)) = self.rooms.get(id).map(|r| r.conversation.clone()) else {
-            return Vec::new();
+    /// Changes the rules of a channel this device is an admin of: sends
+    /// them now, or once the change before it is taken.
+    fn publish(&mut self, id: &str, change: RuleChange) -> Vec<Out> {
+        self.pending_rules
+            .entry(id.to_string())
+            .or_default()
+            .changes
+            .push(change);
+        self.send_rules(id)
+    }
+
+    /// Signs and sends the channel's newest known rules with this device's
+    /// waiting changes made on top, unless some are on their way already.
+    fn send_rules(&mut self, id: &str) -> Vec<Out> {
+        let admin = match self.rooms.get(id).map(|r| r.conversation.clone()) {
+            Some(Target::Channel(name)) => self.admin_of(&name),
+            _ => None,
         };
-        let Some(admin) = self.admin_of(&name) else {
+        let Some(admin) = admin else {
+            // No longer an admin, or no longer in the channel.
+            self.pending_rules.remove(id);
             return Vec::new();
         };
         let mut rules = self.channel_rules(id).unwrap_or_else(|| Policy {
             room: id.to_string(),
             ..Policy::default()
         });
+        let Some(pending) = self.pending_rules.get_mut(id) else {
+            return Vec::new();
+        };
+        if pending.sent.is_some() || pending.changes.is_empty() {
+            return Vec::new();
+        }
         rules.version += 1;
-        change(&mut rules);
+        for change in &pending.changes {
+            change.apply(&mut rules);
+        }
         let policy = admin.sign_policy(&rules);
+        pending.sent = Some((policy.policy.clone(), pending.changes.len()));
         if let Some(info) = self.rooms.get_mut(id).and_then(|r| r.channel.as_mut()) {
             info.rules = Some(rules);
         }
@@ -235,12 +306,79 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         })]
     }
 
+    /// A channel's rules or admin key changed: take them in, and if they
+    /// are the ones this device sent, send any changes waiting behind them.
+    pub(super) fn rules_changed(
+        &mut self,
+        id: &str,
+        state: ChannelState,
+        talk_limit: u32,
+    ) -> Vec<Out> {
+        let taken = state.policy.as_ref().map(|p| p.policy.clone());
+        let mut out = self.channel_state(id, Some(state), talk_limit);
+        let Some(pending) = self.pending_rules.get_mut(id) else {
+            return out;
+        };
+        let Some((sent, count)) = &pending.sent else {
+            return out;
+        };
+        if taken.as_ref() != Some(sent) {
+            return out;
+        }
+        let count = *count;
+        pending.changes.drain(..count);
+        pending.sent = None;
+        pending.retries = 0;
+        if pending.changes.is_empty() {
+            self.pending_rules.remove(id);
+        } else {
+            out.extend(self.send_rules(id));
+        }
+        out
+    }
+
+    /// The rules this device sent were not newer than the channel's:
+    /// another admin changed them first. Take theirs and make this
+    /// device's changes again on top.
+    pub(super) fn rules_outdated(
+        &mut self,
+        id: &str,
+        state: ChannelState,
+        talk_limit: u32,
+    ) -> Vec<Out> {
+        // What this device sent never happened: forget it, so the
+        // channel's rules are taken even if their version is no higher.
+        if let Some(info) = self.rooms.get_mut(id).and_then(|r| r.channel.as_mut()) {
+            info.rules = None;
+        }
+        let mut out = self.channel_state(id, Some(state), talk_limit);
+        let Some(pending) = self.pending_rules.get_mut(id) else {
+            return out;
+        };
+        pending.sent = None;
+        pending.retries += 1;
+        if pending.retries > MAX_RULE_RETRIES {
+            self.pending_rules.remove(id);
+            if let Some(Target::Channel(name)) = self.rooms.get(id).map(|r| r.conversation.clone())
+            {
+                self.say(format!(
+                    "Could not change the rules of {name}: other admins kept changing them at the same time. Try again."
+                ));
+            }
+            return out;
+        }
+        tracing::debug!("another admin changed the rules first; making ours again on top");
+        out.extend(self.send_rules(id));
+        out
+    }
+
     /// The server put this connection out of a channel.
     pub(super) fn kicked(&mut self, id: &str) -> Vec<Out> {
         let Some(r) = self.rooms.remove(id) else {
             return Vec::new();
         };
         self.keys.forget(id);
+        self.pending_rules.remove(id);
         let Target::Channel(name) = r.conversation else {
             return Vec::new();
         };
@@ -340,7 +478,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 } else {
                     format!("Turns in {channel} can be up to {seconds} seconds.")
                 });
-                self.publish(&id, |p| p.talk_limit = seconds)
+                self.publish(&id, RuleChange::TalkLimit(seconds))
             }
             Moderate::Kick(name) | Moderate::Ban(name) if self.contact_address(&name) == me => {
                 self.say("You cannot put yourself out.");
@@ -359,12 +497,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             }
             Moderate::Ban(name) => {
                 let address = self.contact_address(&name);
-                let mut out = self.publish(&id, |p| {
-                    if !p.banned.iter().any(|b| b.eq_ignore_ascii_case(&address)) {
-                        p.banned.push(address.clone());
-                    }
-                    p.admins.retain(|a| !a.eq_ignore_ascii_case(&address));
-                });
+                let mut out = self.publish(&id, RuleChange::Ban(address.clone()));
                 out.extend(self.put_out(&id, &address, &admin, &challenge));
                 out.extend(self.tidy(&id));
                 self.say(format!("Banned {name} from {channel}."));
@@ -373,9 +506,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             Moderate::Unban(name) => {
                 let address = self.contact_address(&name);
                 self.say(format!("{name} may join {channel} again."));
-                self.publish(&id, |p| {
-                    p.banned.retain(|b| !b.eq_ignore_ascii_case(&address))
-                })
+                self.publish(&id, RuleChange::Unban(address))
             }
             Moderate::MakeAdmin(name) => {
                 let address = self.contact_address(&name);
@@ -384,11 +515,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     return self.lookup(&address, true).into_iter().collect();
                 }
                 let mut out = self.grant_admin(channel, &address, &admin);
-                out.extend(self.publish(&id, |p| {
-                    if !p.is_admin(&address) {
-                        p.admins.push(address.clone());
-                    }
-                }));
+                out.extend(self.publish(&id, RuleChange::AddAdmin(address.clone())));
                 self.say(format!("Made {name} an admin of {channel}."));
                 out
             }
@@ -425,9 +552,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 for other in &others {
                     out.extend(self.grant_admin(channel, other, &next));
                 }
-                out.extend(self.publish(&id, |p| {
-                    p.admins.retain(|a| !a.eq_ignore_ascii_case(&address));
-                }));
+                out.extend(self.publish(&id, RuleChange::RemoveAdmin(address.clone())));
                 self.say(format!(
                     "{name} is no longer an admin of {channel}. The other admins got the new admin key."
                 ));
@@ -443,7 +568,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                         format!("Accounts of {} may not join {channel}.", list.join(", "))
                     }
                 });
-                let mut out = self.publish(&id, |p| p.domains = domains);
+                let mut out = self.publish(&id, RuleChange::Domains(domains));
                 out.extend(self.tidy(&id));
                 out
             }
