@@ -515,9 +515,12 @@ async fn channel_admins_take_over_set_limits_and_ban() {
 
     // A ban puts Sam out and keeps him out.
     kim.send(moderate(Moderate::Ban("Sam".into())));
-    sam.wait_say("An admin put you out of General").await;
+    sam.wait_say("You are not allowed in General").await;
     kim.send(moderate(Moderate::Show));
     kim.wait_say("Banned: Sam").await;
+    // The server keeps him out: adding it again does not let him in.
+    sam.send(Command::AddChannel("General".into()));
+    sam.wait_say("You are not allowed in General").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -683,7 +686,6 @@ async fn eavesdropper(
     room: &RoomKey,
 ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
     use futures_util::{SinkExt, StreamExt};
-    use heimdall_proto::passes::PassRequest;
     use heimdall_proto::{RoomEvent, RoomRequest, ServerMessage};
     use tokio_tungstenite::tungstenite::Message;
     let url = format!("ws://{server}/ws");
@@ -697,7 +699,7 @@ async fn eavesdropper(
             }
         }
     }
-    // A pass, from an account connection.
+    // Signed in, on an account connection.
     let (mut account, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
     let login = ClientMessage::Login {
         username: "Root".into(),
@@ -707,39 +709,18 @@ async fn eavesdropper(
         key_device: None,
     };
     account.send(text(login.to_json())).await.unwrap();
-    let keys = loop {
-        if let Ok(ServerMessage::Welcome { pass_keys, .. }) =
-            ServerMessage::from_json(&next(&mut account).await)
-        {
-            break pass_keys;
-        }
-    };
-    let request = PassRequest::new(1);
+    // Channels open on a signed-in connection: a ticket for one.
     account
-        .send(text(
-            ClientMessage::PassRequest {
-                blinded: request.blinded.clone(),
-            }
-            .to_json(),
-        ))
+        .send(text(ClientMessage::RoomTicket.to_json()))
         .await
         .unwrap();
-    let pass = loop {
-        if let Ok(ServerMessage::Passes {
-            day,
-            evaluated,
-            proof,
-            ..
-        }) = ServerMessage::from_json(&next(&mut account).await)
+    let ticket = loop {
+        if let Ok(ServerMessage::RoomTicket { ticket }) =
+            ServerMessage::from_json(&next(&mut account).await)
         {
-            let key = keys.iter().find(|k| k.day == day).unwrap();
-            break request
-                .finish(day, &key.key, &evaluated, &proof)
-                .unwrap()
-                .remove(0);
+            break ticket;
         }
     };
-    // The room connection.
     let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
     ws.send(text(
         RoomRequest::Hello {
@@ -750,7 +731,7 @@ async fn eavesdropper(
     .await
     .unwrap();
     next(&mut ws).await;
-    ws.send(text(RoomRequest::Pass { pass }.to_json()))
+    ws.send(text(RoomRequest::Ticket { ticket }.to_json()))
         .await
         .unwrap();
     let RoomEvent::Ready { challenge } = RoomEvent::from_json(&next(&mut ws).await).unwrap() else {

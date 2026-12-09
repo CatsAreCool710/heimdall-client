@@ -125,7 +125,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             return None;
         };
         let admin = self.admin_of(name)?;
-        let challenge = self.challenge.as_ref()?;
+        let challenge = self.channel_challenge.as_ref()?;
         // Only if the server knows this key as the channel's.
         let info = self.rooms.get(id)?.channel.as_ref()?;
         (info.admin_key.as_ref() == Some(&admin.public()))
@@ -240,12 +240,6 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             }));
         }
         let me = self.address.clone();
-        if let Some(r) = &rules
-            && !r.allows(&me)
-            && before.rules.as_ref().is_none_or(|b| b.allows(&me))
-        {
-            self.say(format!("You are not allowed in {name} any more."));
-        }
         // A channel we made, with no rules yet: we are its admin.
         if rules.is_none()
             && let Some(mine) = self.admin_of(&name)
@@ -388,6 +382,23 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         self.edit(move |v| v.channels.retain(|c| !c.eq_ignore_ascii_case(&name)))
     }
 
+    /// The channel's rules do not allow this account: the server closed
+    /// its room for us, and it comes off our channels.
+    pub(super) fn banned(&mut self, id: &str) -> Vec<Out> {
+        let Some(r) = self.rooms.remove(id) else {
+            return Vec::new();
+        };
+        self.keys.forget(id);
+        self.pending_rules.remove(id);
+        let Target::Channel(name) = r.conversation else {
+            return Vec::new();
+        };
+        self.say(format!(
+            "You are not allowed in {name}: banned, or your server is not allowed there. It was taken off your channels."
+        ));
+        self.edit(move |v| v.channels.retain(|c| !c.eq_ignore_ascii_case(&name)))
+    }
+
     /// An invitation that hands us a channel's admin key.
     pub(super) fn admin_granted(&mut self, from: &str, invite: &Invite) -> Vec<Out> {
         let (Some(grant), Some(seed), Some(room_key)) =
@@ -465,7 +476,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             self.say(format!("Only admins of {channel} can do that."));
             return Vec::new();
         };
-        let Some(challenge) = self.challenge.clone() else {
+        let Some(challenge) = self.channel_challenge.clone() else {
             self.say("Still connecting for conversations. Try again in a moment.");
             return Vec::new();
         };
