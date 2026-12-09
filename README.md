@@ -2,7 +2,7 @@
 
 The apps for Heimdall, a privacy-first push-to-talk app: channels and
 contacts, live voice with talk tones, end-to-end encrypted, on a server you
-can host yourself that does not know who talks to whom. Early version.
+can host yourself that cannot hear what is said. Early version.
 
 ## Layout
 

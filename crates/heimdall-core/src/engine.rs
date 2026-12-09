@@ -5,15 +5,13 @@
 //! Audio goes through the [`Mic`] and [`Speaker`] traits so tests can run
 //! the engine without sound devices.
 //!
-//! The engine keeps two connections (see `docs/privacy.md`). The account
-//! connection logs in and carries what is the account's own: its keys and
-//! devices, its vault (the lists, sealed so only its devices can read them),
-//! its inbox of sealed invitations, and linking new devices. The room
-//! connection is anonymous: it shows a pass and opens each conversation's
-//! room by proving it knows the room's key. There the engine keeps each
-//! room's MLS group up to date (see `heimdall-e2ee`), says it is here with
-//! sealed notes, and seals every audio frame, so the server passes on only
-//! what it cannot open and cannot tell whose connection it is.
+//! The engine keeps one connection, logged in (see `docs/privacy.md`). It
+//! carries the account's keys and devices, its vault (the lists, sealed so
+//! only its devices can read them), its inbox of sealed invitations,
+//! linking new devices, and conversations: the engine opens each room by
+//! proving it knows the room's key, keeps the room's MLS group up to date
+//! (see `heimdall-e2ee`), says it is here with sealed notes, and seals every
+//! audio frame, so the server passes on only what it cannot open.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -26,10 +24,9 @@ use heimdall_e2ee::{
     AccountSecret, Applied, Device, Invite, Link, LocalKey, Member, RoomKey, link_code,
     safety_words,
 };
-use heimdall_proto::passes::PassRequest;
 use heimdall_proto::{
     AccountInfo, AudioDown, AudioUp, Availability, ChannelInfo, ClientMessage, ContactInfo,
-    DEFAULT_PORT, DeviceCert, ECHO, IdentityInfo, InboxItem, PROTOCOL_VERSION, Pass, PassKey,
+    DEFAULT_PORT, DeviceCert, ECHO, ECHO_STREAM, IdentityInfo, InboxItem, PROTOCOL_VERSION,
     PendingSignup, RoomCommit, RoomEvent, RoomRequest, ServerMessage, SignupMode, Status, Target,
     address_key, is_echo,
 };
@@ -382,60 +379,38 @@ enum Talk {
 
 /// Where a message goes, or what the connection loop should do.
 enum Out {
-    /// On the logged-in account connection.
+    /// On the connection now.
     Account(Message),
-    /// On the anonymous room connection, once it is admitted: held until
-    /// then.
+    /// A room request: held until the server sends the challenge that
+    /// opens rooms, right after login.
     Room(Message),
-    /// On the signed-in room connection, for channels, once it is
-    /// admitted: held until then.
-    Channel(Message),
-    /// A room request: goes on the channel connection if it is about a
-    /// channel's room, and on the anonymous one otherwise.
-    Request(RoomRequest),
-    /// On the room connection at once: showing the pass.
-    Handshake(Message),
-    /// On the channel connection at once: showing the ticket.
-    ChannelHandshake(Message),
-    /// Open the room connection; the pass is waiting.
-    ConnectRoom,
-    /// Open the channel connection; the ticket is waiting.
-    ConnectChannel,
-}
-
-/// The room a request is about, if any.
-fn request_room(request: &RoomRequest) -> Option<&str> {
-    match request {
-        RoomRequest::Open { room, .. }
-        | RoomRequest::Leave { room }
-        | RoomRequest::Close { room }
-        | RoomRequest::Fetch { room, .. }
-        | RoomRequest::Create { room, .. }
-        | RoomRequest::Commit { room, .. }
-        | RoomRequest::Post { room, .. }
-        | RoomRequest::TalkStart { room, .. }
-        | RoomRequest::SetPolicy { room, .. }
-        | RoomRequest::SetAdminKey { room, .. }
-        | RoomRequest::Kick { room, .. }
-        | RoomRequest::Watch { room, .. }
-        | RoomRequest::Unwatch { room, .. } => Some(room),
-        _ => None,
-    }
 }
 
 fn account(msg: ClientMessage) -> Out {
     Out::Account(Message::Text(msg.to_json().into()))
 }
 
-fn room(msg: RoomRequest) -> Out {
-    Out::Request(msg)
+fn room(request: RoomRequest) -> Out {
+    Out::Room(Message::Text(
+        ClientMessage::Room { request }.to_json().into(),
+    ))
 }
 
-/// Which connection something came on.
+/// Whose a stream is: Echo's, or a room's. The server numbers them apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Conn {
     Account,
     Room,
+}
+
+impl Conn {
+    fn of_stream(stream: u32) -> Conn {
+        if stream & ECHO_STREAM != 0 {
+            Conn::Account
+        } else {
+            Conn::Room
+        }
+    }
 }
 
 /// Whose keys seal our turn's audio.
@@ -492,9 +467,6 @@ struct Stamped {
     #[serde(flatten)]
     note: Note,
 }
-
-/// Passes kept on the device for later room connections.
-const PASS_STOCK: usize = 8;
 
 /// How long the server keeps invitations, in days.
 const INVITE_DAYS: u64 = 30;
@@ -624,10 +596,6 @@ const LOOKUP_EVERY: Duration = Duration::from_secs(30);
 /// device the directory did not list.
 const RECHECK_AFTER: Duration = Duration::from_secs(3);
 
-/// Echo's streams are numbered by the account connection, rooms' by the
-/// room connection; this bit keeps them apart for the speaker.
-const ECHO_STREAM: u32 = 0x8000_0000;
-
 /// Who is allowed in a room's group.
 struct Policy {
     me: String,
@@ -702,21 +670,8 @@ struct Session<'a, M: Mic, S: Speaker> {
     /// The account's published keys and devices.
     identity: Option<IdentityInfo>,
     devices: Vec<DeviceCert>,
-    pass_keys: Vec<PassKey>,
-    pass_request: Option<PassRequest>,
-    pass: Option<Pass>,
-    /// Passes kept for later connections ([`PASS_STOCK`]).
-    spare: Vec<Pass>,
-    /// The room connection's challenge, once it is in.
+    /// The challenge that opens rooms, sent right after login.
     challenge: Option<Vec<u8>>,
-    /// The channel connection's challenge, once it is in. Channels open
-    /// on a connection signed in as this account, so the server can keep
-    /// banned accounts out; contacts' rooms stay on the anonymous one.
-    channel_challenge: Option<Vec<u8>>,
-    /// The ticket that opens the channel connection, until it is shown.
-    channel_ticket: Option<Vec<u8>>,
-    /// Room ids that are channels', which go on the channel connection.
-    channel_ids: HashSet<String>,
     /// Waiting to be linked: our side, with the code shown.
     link: Option<Link>,
     /// Linking another device: the code typed.
@@ -758,7 +713,7 @@ struct Session<'a, M: Mic, S: Speaker> {
     recovering: Option<String>,
     /// See [`Policy::refreshing`].
     refreshing: HashSet<String>,
-    /// Told the user a request waits for the room connection.
+    /// Told the user a request waits for the server's challenge.
     waiting_said: bool,
     /// Logged out for good: delete the keys when the session ends.
     wipe: bool,
@@ -786,9 +741,6 @@ pub async fn run<M: Mic, S: Speaker>(
     events(Event::Closed(reason));
 }
 
-type WsStream =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
 /// How long to wait for the server to give us the floor.
 const FLOOR_WAIT: Duration = Duration::from_secs(5);
 
@@ -796,16 +748,6 @@ const FLOOR_WAIT: Duration = Duration::from_secs(5);
 async fn sleep_until(at: Option<tokio::time::Instant>) {
     match at {
         Some(at) => tokio::time::sleep_until(at).await,
-        None => std::future::pending().await,
-    }
-}
-
-/// The next message on the room connection, or never if there is none.
-async fn next_room(
-    rx: &mut Option<futures_util::stream::SplitStream<WsStream>>,
-) -> Option<Result<Message, tokio_tungstenite::tungstenite::Error>> {
-    match rx {
-        Some(rx) => rx.next().await,
         None => std::future::pending().await,
     }
 }
@@ -820,7 +762,7 @@ async fn session<M: Mic, S: Speaker>(
 ) -> anyhow::Result<String> {
     let url = connect_url(&login, events).await?;
     tracing::info!(key_store = ?login.key_store, username = %login.username, "opening keys");
-    let mut keys = Device::open(login.key_store.as_deref())
+    let keys = Device::open(login.key_store.as_deref())
         .await
         .context("Could not open this device's encryption keys")?;
     tracing::info!(
@@ -829,26 +771,14 @@ async fn session<M: Mic, S: Speaker>(
         has_secret = keys.secret().is_some(),
         "keys opened"
     );
-    // Passes left over from earlier: one of them opens the room
-    // connection, so the pass shown was not handed out just before.
-    let spare: Vec<Pass> = keys
-        .recall("passes")
-        .await?
-        .and_then(|j| serde_json::from_str(&j).ok())
-        .unwrap_or_default();
     let echo = LocalKey::new()?;
     tracing::info!("connecting to {url}");
     let (ws, _) = tokio_tungstenite::connect_async(&url)
         .await
         .with_context(|| format!("Could not connect to {url}"))?;
     let (mut acc_tx, mut acc_rx) = ws.split();
-    let mut room_tx: Option<futures_util::stream::SplitSink<WsStream, Message>> = None;
-    let mut room_rx = None;
-    // Room requests made before the room connection is admitted.
+    // Room requests made before the challenge came.
     let mut room_queue: Vec<Message> = Vec::new();
-    let mut chan_tx: Option<futures_util::stream::SplitSink<WsStream, Message>> = None;
-    let mut chan_rx = None;
-    let mut chan_queue: Vec<Message> = Vec::new();
 
     let device = login.remember_as.clone();
     let key_device = Some(keys.id().to_string());
@@ -888,14 +818,7 @@ async fn session<M: Mic, S: Speaker>(
         echo,
         identity: None,
         devices: Vec::new(),
-        pass_keys: Vec::new(),
-        pass_request: None,
-        pass: None,
-        spare,
         challenge: None,
-        channel_challenge: None,
-        channel_ticket: None,
-        channel_ids: HashSet::new(),
         link: None,
         linking: None,
         vault: Vault::default(),
@@ -954,58 +877,10 @@ async fn session<M: Mic, S: Speaker>(
                         s.server_message(event).await?
                     }
                     Message::Binary(bytes) => {
-                        s.audio_in(Conn::Account, &bytes);
+                        s.audio_in(&bytes);
                         Vec::new()
                     }
                     Message::Close(_) => return Ok("The server closed the connection.".into()),
-                    _ => Vec::new(),
-                }
-            }
-
-            msg = next_room(&mut room_rx) => {
-                let msg = match msg {
-                    Some(Ok(m)) => m,
-                    Some(Err(e)) => return Ok(format!("Connection lost: {e}")),
-                    None => return Ok("The server closed the connection for conversations.".into()),
-                };
-                match msg {
-                    Message::Text(t) => match RoomEvent::from_json(t.as_str()) {
-                        Ok(event) => s.room_event(event),
-                        Err(_) => {
-                            s.say("Got a message from the server that this version does not understand.");
-                            Vec::new()
-                        }
-                    },
-                    Message::Binary(bytes) => {
-                        s.audio_in(Conn::Room, &bytes);
-                        Vec::new()
-                    }
-                    Message::Close(_) => return Ok("The server closed the connection for conversations.".into()),
-                    _ => Vec::new(),
-                }
-            }
-
-            msg = next_room(&mut chan_rx) => {
-                let msg = match msg {
-                    Some(Ok(m)) => m,
-                    Some(Err(e)) => return Ok(format!("Connection lost: {e}")),
-                    None => return Ok("The server closed the connection for channels.".into()),
-                };
-                match msg {
-                    Message::Text(t) => match RoomEvent::from_json(t.as_str()) {
-                        Ok(event) => s.channel_event(event),
-                        Err(_) => {
-                            s.say("Got a message from the server that this version does not understand.");
-                            Vec::new()
-                        }
-                    },
-                    // Stream numbers are the server's for both room
-                    // connections, so they never clash.
-                    Message::Binary(bytes) => {
-                        s.audio_in(Conn::Room, &bytes);
-                        Vec::new()
-                    }
-                    Message::Close(_) => return Ok("The server closed the connection for channels.".into()),
                     _ => Vec::new(),
                 }
             }
@@ -1023,95 +898,15 @@ async fn session<M: Mic, S: Speaker>(
             }
         };
         for o in out {
-            let o = match o {
-                Out::Request(request) => {
-                    let channel = request_room(&request).is_some_and(|r| s.channel_ids.contains(r));
-                    let m = Message::Text(request.to_json().into());
-                    if channel {
-                        Out::Channel(m)
-                    } else {
-                        Out::Room(m)
-                    }
-                }
-                o => o,
-            };
             match o {
-                Out::Request(_) => unreachable!("routed above"),
                 Out::Account(m) => acc_tx.send(m).await?,
-                Out::Channel(m) => match &mut chan_tx {
-                    Some(tx) if s.channel_challenge.is_some() => tx.send(m).await?,
-                    _ => chan_queue.push(m),
-                },
-                Out::ChannelHandshake(m) => {
-                    if let Some(tx) = &mut chan_tx {
-                        tx.send(m).await?;
-                    }
-                }
-                Out::ConnectChannel => {
-                    if chan_tx.is_some() {
-                        continue;
-                    }
-                    let (ws, _) = tokio::time::timeout(
-                        Duration::from_secs(15),
-                        tokio_tungstenite::connect_async(&url),
-                    )
-                    .await
-                    .map_err(|_| anyhow::anyhow!("timed out"))
-                    .and_then(|r| r.map_err(Into::into))
-                    .with_context(|| format!("Could not connect to {url} for channels"))?;
-                    let (mut tx, rx) = ws.split();
-                    let hello = RoomRequest::Hello {
-                        protocol: PROTOCOL_VERSION,
-                    };
-                    tx.send(Message::Text(hello.to_json().into())).await?;
-                    tracing::info!("channel connection opened");
-                    chan_tx = Some(tx);
-                    chan_rx = Some(rx);
-                }
-                Out::Room(m) => match &mut room_tx {
-                    Some(tx) if s.challenge.is_some() => tx.send(m).await?,
-                    _ => room_queue.push(m),
-                },
-                Out::Handshake(m) => {
-                    if let Some(tx) = &mut room_tx {
-                        tx.send(m).await?;
-                    }
-                }
-                Out::ConnectRoom => {
-                    if room_tx.is_some() {
-                        continue;
-                    }
-                    let (ws, _) = tokio::time::timeout(
-                        Duration::from_secs(15),
-                        tokio_tungstenite::connect_async(&url),
-                    )
-                    .await
-                    .map_err(|_| anyhow::anyhow!("timed out"))
-                    .and_then(|r| r.map_err(Into::into))
-                    .with_context(|| format!("Could not connect to {url} for conversations"))?;
-                    let (mut tx, rx) = ws.split();
-                    let hello = RoomRequest::Hello {
-                        protocol: PROTOCOL_VERSION,
-                    };
-                    tx.send(Message::Text(hello.to_json().into())).await?;
-                    tracing::info!("room connection opened");
-                    room_tx = Some(tx);
-                    room_rx = Some(rx);
-                }
+                Out::Room(m) if s.challenge.is_some() => acc_tx.send(m).await?,
+                Out::Room(m) => room_queue.push(m),
             }
         }
-        if s.challenge.is_some()
-            && let Some(tx) = &mut room_tx
-        {
+        if s.challenge.is_some() {
             for m in room_queue.drain(..) {
-                tx.send(m).await?;
-            }
-        }
-        if s.channel_challenge.is_some()
-            && let Some(tx) = &mut chan_tx
-        {
-            for m in chan_queue.drain(..) {
-                tx.send(m).await?;
+                acc_tx.send(m).await?;
             }
         }
         if let Some(reason) = s.end.take() {
@@ -1120,12 +915,6 @@ async fn session<M: Mic, S: Speaker>(
     }
 
     let _ = acc_tx.send(Message::Close(None)).await;
-    if let Some(tx) = &mut room_tx {
-        let _ = tx.send(Message::Close(None)).await;
-    }
-    if let Some(tx) = &mut chan_tx {
-        let _ = tx.send(Message::Close(None)).await;
-    }
     if s.wipe {
         // Logged out for good: this install's keys go too.
         s.keys
@@ -1428,9 +1217,6 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 r.conversation = conversation;
                 continue;
             }
-            if matches!(conversation, Target::Channel(_)) {
-                self.channel_ids.insert(id.clone());
-            }
             self.rooms.insert(
                 id.clone(),
                 Room {
@@ -1453,11 +1239,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     }
 
     fn open_room(&self, id: &str) -> Option<Out> {
-        let challenge = if self.channel_ids.contains(id) {
-            self.channel_challenge.as_ref()?
-        } else {
-            self.challenge.as_ref()?
-        };
+        let challenge = self.challenge.as_ref()?;
         let r = self.rooms.get(id)?;
         Some(room(RoomRequest::Open {
             room: id.to_string(),
@@ -2221,12 +2003,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     /// Seals a frame from the encoder for where our turn goes. `None`
     /// drops it: audio never leaves unencrypted.
     fn audio(&mut self, payload: Vec<u8>) -> Option<Out> {
-        let (sealed, conn) = match &self.talk_to {
-            Some(Source::Echo) => (self.echo.encrypt(&payload), Conn::Account),
+        let sealed = match &self.talk_to {
+            Some(Source::Echo) => self.echo.encrypt(&payload),
             // Someone who should not be there turned up mid-turn: nothing
             // more goes out until they are taken out.
             Some(Source::Room(id)) if !self.room_clean(id) => return None,
-            Some(Source::Room(id)) => (self.keys.encrypt(id, &payload), Conn::Room),
+            Some(Source::Room(id)) => self.keys.encrypt(id, &payload),
             None => return None,
         };
         let frame = AudioUp {
@@ -2235,38 +2017,23 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
         .encode();
         self.seq += 1;
-        let msg = Message::Binary(frame.into());
-        Some(match &self.talk_to {
-            Some(Source::Room(id)) if conn == Conn::Room => self.via(id, msg),
-            _ => Out::Account(msg),
-        })
-    }
-
-    /// `msg` on the room connection `id` is on.
-    fn via(&self, id: &str, msg: Message) -> Out {
-        if self.channel_ids.contains(id) {
-            Out::Channel(msg)
-        } else {
-            Out::Room(msg)
-        }
+        Some(Out::Account(Message::Binary(frame.into())))
     }
 
     /// The message that ends our turn.
     fn turn_end(&self) -> Option<Out> {
         match self.talk_to.as_ref()? {
             Source::Echo => Some(account(ClientMessage::EchoEnd)),
-            // Ends the turn on the connection it was taken on.
-            Source::Room(id) => {
-                Some(self.via(id, Message::Text(RoomRequest::TalkEnd.to_json().into())))
-            }
+            Source::Room(_) => Some(room(RoomRequest::TalkEnd)),
         }
     }
 
     /// Opens an incoming frame and plays it.
-    fn audio_in(&mut self, conn: Conn, bytes: &[u8]) {
+    fn audio_in(&mut self, bytes: &[u8]) {
         let Ok(frame) = AudioDown::decode(bytes) else {
             return;
         };
+        let conn = Conn::of_stream(frame.stream);
         let Some(incoming) = self.streams.get_mut(&(conn, frame.stream)) else {
             return;
         };
@@ -2562,8 +2329,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
 
     // --- linking ------------------------------------------------------------
 
-    /// This device has the account secret: certify it, then get the vault
-    /// and a pass for the room connection.
+    /// This device has the account secret: certify it, then get the vault.
     fn device_ready(&mut self) -> Vec<Out> {
         let mut out = Vec::new();
         if let Some(cert) = self.keys.cert()
@@ -2572,22 +2338,6 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             out.push(account(ClientMessage::SetDevice { cert }));
         }
         out.push(account(ClientMessage::VaultGet));
-        // Topped up to the stock; at least one, which also brings the
-        // server's current pass keys.
-        let want = PASS_STOCK.saturating_sub(self.spare.len()).max(1);
-        let request = PassRequest::new(want);
-        tracing::info!(
-            want,
-            spare = self.spare.len(),
-            "device ready; asking for passes"
-        );
-        out.push(account(ClientMessage::PassRequest {
-            blinded: request.blinded.clone(),
-        }));
-        if self.channel_challenge.is_none() {
-            out.push(account(ClientMessage::RoomTicket));
-        }
-        self.pass_request = Some(request);
         out
     }
 
@@ -2613,7 +2363,6 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         domain: String,
         identity: Option<IdentityInfo>,
         devices: Vec<DeviceCert>,
-        pass_keys: Vec<PassKey>,
     ) -> anyhow::Result<Vec<Out>> {
         self.address = address_key(&name, &domain);
         self.keys
@@ -2623,8 +2372,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         self.me = name;
         self.domain = domain.to_lowercase();
         self.devices = devices;
-        self.pass_keys = pass_keys;
-        self.lists_changed();
+        // The lists come once the vault is in; by then the account's keys
+        // are published, so others can add it.
         let mut out = Vec::new();
         match (&identity, self.keys.secret().cloned()) {
             (None, secret) => {
@@ -2648,6 +2397,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             (Some(_), had) => {
                 tracing::info!(had_secret = had.is_some(), "this device needs linking");
                 self.identity = identity;
+                // No vault until linked: show Echo meanwhile.
+                self.lists_changed();
                 if had.is_some() {
                     self.keys.clear_secret().await?;
                     self.say(
@@ -3001,7 +2752,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         })
     }
 
-    /// Handles a message on the account connection; returns what to send.
+    /// Handles a message from the server; returns what to send.
     async fn server_message(&mut self, event: ServerMessage) -> anyhow::Result<Vec<Out>> {
         let mut out = Vec::new();
         match event {
@@ -3014,7 +2765,6 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 device_token,
                 identity,
                 devices,
-                pass_keys,
                 ..
             } => {
                 self.say(format!("Logged in to {server} as {address}."));
@@ -3027,10 +2777,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     server: self.url.clone(),
                     admin,
                 });
-                out.extend(
-                    self.welcome(name, domain, identity, devices, pass_keys)
-                        .await?,
-                );
+                out.extend(self.welcome(name, domain, identity, devices).await?);
             }
             ServerMessage::IdentityChanged { identity } => {
                 let ours = self.keys.secret().map(AccountSecret::identity_info);
@@ -3117,49 +2864,6 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             ServerMessage::LinkAnswered { message, sealed } => {
                 out.extend(self.link_answered(message, sealed).await?)
             }
-            ServerMessage::Passes {
-                day,
-                evaluated,
-                proof,
-                pass_keys,
-            } => {
-                tracing::info!(day, "got passes");
-                let Some(request) = self.pass_request.take() else {
-                    tracing::warn!("passes that were not asked for");
-                    return Ok(out);
-                };
-                // Days new since login. A day already known keeps its key:
-                // a server changing it is caught on the room connection.
-                for key in pass_keys {
-                    if !self.pass_keys.iter().any(|k| k.day == key.day) {
-                        self.pass_keys.push(key);
-                    }
-                }
-                let newest = self.pass_keys.iter().map(|k| k.day).max().unwrap_or(0);
-                self.pass_keys.retain(|k| k.day + 2 > newest);
-                let Some(key) = self.pass_keys.iter().find(|k| k.day == day) else {
-                    self.end =
-                        Some("The server signed passes with a key it did not publish.".into());
-                    return Ok(out);
-                };
-                match request.finish(day, &key.key, &evaluated, &proof) {
-                    Ok(passes) => {
-                        // New ones go to the back; the oldest still good
-                        // is shown first, so it was handed out earlier.
-                        self.spare.extend(passes);
-                        let keys = &self.pass_keys;
-                        self.spare.retain(|p| keys.iter().any(|k| k.day == p.day));
-                        self.spare.sort_by_key(|p| p.day);
-                        if !self.spare.is_empty() {
-                            self.pass = Some(self.spare.remove(0));
-                            out.push(Out::ConnectRoom);
-                        }
-                        let kept = serde_json::to_string(&self.spare)?;
-                        self.keys.remember("passes", &kept).await?;
-                    }
-                    Err(e) => self.end = Some(format!("Could not use the server's passes: {e}")),
-                }
-            }
             ServerMessage::EchoGranted { stream } => out.extend(self.granted(stream)),
             ServerMessage::EchoStarted { stream } => {
                 // No announcement: speech here would talk over the start
@@ -3185,10 +2889,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 });
             }
             ServerMessage::Notice { message } => self.say(message),
-            ServerMessage::RoomTicket { ticket } => {
-                self.channel_ticket = Some(ticket);
-                out.push(Out::ConnectChannel);
-            }
+            ServerMessage::Room { event } => out.extend(self.room_event(event)),
             ServerMessage::Error { message } => {
                 tracing::warn!("server error: {message}");
                 if self.talk_to == Some(Source::Echo) {
@@ -3201,74 +2902,13 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         Ok(out)
     }
 
-    /// Handles a message on the room connection; returns what to send.
-    /// An event on the channel connection: its handshake here, the rest
-    /// as on the anonymous one.
-    fn channel_event(&mut self, event: RoomEvent) -> Vec<Out> {
-        match event {
-            RoomEvent::Keys { .. } => match self.channel_ticket.take() {
-                Some(ticket) => {
-                    let msg = RoomRequest::Ticket { ticket };
-                    vec![Out::ChannelHandshake(Message::Text(msg.to_json().into()))]
-                }
-                None => {
-                    self.end = Some("Could not connect for channels: no ticket.".into());
-                    Vec::new()
-                }
-            },
-            RoomEvent::Ready { challenge } => {
-                self.channel_challenge = Some(challenge);
-                let ids: Vec<String> = self
-                    .rooms
-                    .keys()
-                    .filter(|id| self.channel_ids.contains(*id))
-                    .cloned()
-                    .collect();
-                ids.iter().filter_map(|id| self.open_room(id)).collect()
-            }
-            event => self.room_event(event),
-        }
-    }
-
+    /// Handles a room event; returns what to send.
     fn room_event(&mut self, event: RoomEvent) -> Vec<Out> {
         let mut out = Vec::new();
         match event {
-            RoomEvent::Keys { pass_keys } => {
-                // The same keys everyone gets, or the server could tell
-                // whose passes these are.
-                // Every day both sides know must have the same key, and
-                // the pass's own day must be among them.
-                let agree = pass_keys.iter().all(|k| {
-                    self.pass_keys
-                        .iter()
-                        .find(|m| m.day == k.day)
-                        .is_none_or(|m| m == k)
-                });
-                let pass_day = self.pass.as_ref().map(|p| p.day);
-                let same = agree
-                    && pass_keys.iter().any(|k| Some(k.day) == pass_day)
-                    && self.pass_keys.iter().any(|k| Some(k.day) == pass_day);
-                match self.pass.take() {
-                    Some(pass) if same => {
-                        let msg = RoomRequest::Pass { pass };
-                        out.push(Out::Handshake(Message::Text(msg.to_json().into())));
-                    }
-                    _ => {
-                        self.end = Some(
-                            "The server gave this device's conversations different keys than its account, which would let it tell whose they are. Not connecting."
-                                .into(),
-                        )
-                    }
-                }
-            }
             RoomEvent::Ready { challenge } => {
                 self.challenge = Some(challenge);
-                let ids: Vec<String> = self
-                    .rooms
-                    .keys()
-                    .filter(|id| !self.channel_ids.contains(*id))
-                    .cloned()
-                    .collect();
+                let ids: Vec<String> = self.rooms.keys().cloned().collect();
                 out.extend(ids.iter().filter_map(|id| self.open_room(id)));
                 out.extend(self.process_inbox());
                 out.extend(self.lookup_contacts());
@@ -3435,7 +3075,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 }
             }
             RoomEvent::Error { message } => {
-                tracing::warn!("room connection error: {message}");
+                tracing::warn!("room error: {message}");
                 if matches!(self.talk_to, Some(Source::Room(_))) {
                     self.refused(message)
                 } else {

@@ -679,8 +679,8 @@ async fn removing_a_contact_closes_it_for_both() {
         .await;
 }
 
-/// A room connection that is not an encrypting device: what the server,
-/// or anyone who learned the room's key, would see.
+/// A connection that is not an encrypting device: what the server, or
+/// anyone who learned the room's key, would see.
 async fn eavesdropper(
     server: &str,
     room: &RoomKey,
@@ -699,8 +699,8 @@ async fn eavesdropper(
             }
         }
     }
-    // Signed in, on an account connection.
-    let (mut account, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    // Logged in as anyone; the server sends the challenge after login.
+    let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
     let login = ClientMessage::Login {
         username: "Root".into(),
         password: PASSWORD.into(),
@@ -708,44 +708,24 @@ async fn eavesdropper(
         device: None,
         key_device: None,
     };
-    account.send(text(login.to_json())).await.unwrap();
-    // Channels open on a signed-in connection: a ticket for one.
-    account
-        .send(text(ClientMessage::RoomTicket.to_json()))
-        .await
-        .unwrap();
-    let ticket = loop {
-        if let Ok(ServerMessage::RoomTicket { ticket }) =
-            ServerMessage::from_json(&next(&mut account).await)
+    ws.send(text(login.to_json())).await.unwrap();
+    let challenge = loop {
+        if let Ok(ServerMessage::Room {
+            event: RoomEvent::Ready { challenge },
+        }) = ServerMessage::from_json(&next(&mut ws).await)
         {
-            break ticket;
+            break challenge;
         }
     };
-    let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-    ws.send(text(
-        RoomRequest::Hello {
-            protocol: heimdall_proto::PROTOCOL_VERSION,
-        }
-        .to_json(),
-    ))
-    .await
-    .unwrap();
-    next(&mut ws).await;
-    ws.send(text(RoomRequest::Ticket { ticket }.to_json()))
-        .await
-        .unwrap();
-    let RoomEvent::Ready { challenge } = RoomEvent::from_json(&next(&mut ws).await).unwrap() else {
-        panic!("not admitted")
-    };
-    let open = RoomRequest::Open {
-        room: room.id(),
-        auth_key: room.auth_key(),
-        proof: room.prove(&challenge),
-        watch: None,
+    let open = ClientMessage::Room {
+        request: RoomRequest::Open {
+            room: room.id(),
+            auth_key: room.auth_key(),
+            proof: room.prove(&challenge),
+            watch: None,
+        },
     };
     ws.send(text(open.to_json())).await.unwrap();
-    // Keep the account connection open with the room one.
-    std::mem::forget(account);
     ws
 }
 

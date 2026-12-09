@@ -13,7 +13,7 @@ The first version of the apps:
   announcements through them.
 - Channels and contacts, Echo to test with, talk tones, solo mode, status,
   safety words to verify contacts, linking devices, recovery keys, and the
-  Channel menu for channel admins. Public channels use their own signed-in
+  Channel menu for channel admins. Everything goes over one logged-in
   connection, so bans hold: a banned account is told and the channel comes
   off its list.
 - A Windows build script that finds the build tools, a Linux script for

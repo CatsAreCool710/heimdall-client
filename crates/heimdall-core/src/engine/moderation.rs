@@ -125,7 +125,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             return None;
         };
         let admin = self.admin_of(name)?;
-        let challenge = self.channel_challenge.as_ref()?;
+        let challenge = self.challenge.as_ref()?;
         // Only if the server knows this key as the channel's.
         let info = self.rooms.get(id)?.channel.as_ref()?;
         (info.admin_key.as_ref() == Some(&admin.public()))
@@ -476,7 +476,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             self.say(format!("Only admins of {channel} can do that."));
             return Vec::new();
         };
-        let Some(challenge) = self.channel_challenge.clone() else {
+        let Some(challenge) = self.challenge.clone() else {
             self.say("Still connecting for conversations. Try again in a moment.");
             return Vec::new();
         };
