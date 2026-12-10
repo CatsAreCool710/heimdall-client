@@ -18,5 +18,8 @@ The first version of the apps:
   off its list.
 - heimdall-cli, a terminal client for Linux in the spirit of barnard:
   plain lines for console screen readers, F1 to talk, F10 to quit.
+  `--browser` logs in by allowing it on the server's web page instead of
+  typing the password into the terminal (OAuth with PKCE, in
+  heimdall-core for every front end).
 - A Windows build script that finds the build tools, a Linux script for
   the build dependencies, and an Arch package.

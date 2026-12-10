@@ -75,11 +75,18 @@ Fenrir or Orca read it as it comes, and takes commands on one input line.
 heimdall-cli kim@example.org
 heimdall-cli --server 127.0.0.1:7373 kim@heimdall.test
 heimdall-cli 'heimdall://login?...'
+heimdall-cli --browser kim@example.org
 ```
 
 It asks for the password, then stays logged in through the system
 keyring unless `--no-remember` is given (with no keyring, as on a plain
 console, it says so and asks for the password next time).
+
+With `--browser` it never sees the password: it prints a web address to
+open in any browser, on a phone if you like. Log in there and allow the
+app; the page shows a code to type back. The app then shows on your
+account page, where you can log it out. With `--no-remember` too, it gives
+its login back when you quit.
 
 - **F1**, or Enter on an empty line, starts talking to the chosen
   conversation; press again to stop. **F10** or Control+D quits.

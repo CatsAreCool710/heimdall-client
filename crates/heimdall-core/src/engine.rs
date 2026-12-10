@@ -112,6 +112,12 @@ pub fn parse_login_link(link: &str) -> Option<LoginLink> {
 /// The web page for an account, on the host the app connects to:
 /// wss://heimdall.example.org/ws gives https://heimdall.example.org/account.
 pub fn account_page(websocket: &str) -> Option<String> {
+    web_base(websocket).map(|base| format!("{base}/account"))
+}
+
+/// The server's web pages and API, on the host the app connects to:
+/// wss://heimdall.example.org/ws gives https://heimdall.example.org.
+pub fn web_base(websocket: &str) -> Option<String> {
     let url = reqwest::Url::parse(websocket).ok()?;
     let scheme = match url.scheme() {
         "wss" => "https",
@@ -125,8 +131,8 @@ pub fn account_page(websocket: &str) -> Option<String> {
         host.to_string()
     };
     Some(match url.port() {
-        Some(port) => format!("{scheme}://{host}:{port}/account"),
-        None => format!("{scheme}://{host}/account"),
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
     })
 }
 
@@ -181,10 +187,19 @@ async fn connect_url(
     login: &Login,
     events: &mut (dyn FnMut(Event) + Send),
 ) -> anyhow::Result<String> {
-    if !login.server.trim().is_empty() {
-        return Ok(server_url(&login.server));
+    find_server(&login.server, &login.username, events).await
+}
+
+/// The WebSocket for `server` as typed, or else for the address's domain.
+pub(crate) async fn find_server(
+    server: &str,
+    address: &str,
+    events: &mut (dyn FnMut(Event) + Send),
+) -> anyhow::Result<String> {
+    if !server.trim().is_empty() {
+        return Ok(server_url(server));
     }
-    let (_, domain) = heimdall_proto::split_address(login.username.trim());
+    let (_, domain) = heimdall_proto::split_address(address.trim());
     let Some(domain) = domain.filter(|d| !d.is_empty()) else {
         anyhow::bail!("Type your full address, like kim@example.org, or fill in the server.");
     };

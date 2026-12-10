@@ -8,3 +8,4 @@ pub mod audio;
 pub mod engine;
 pub mod links;
 pub mod logs;
+pub mod oauth;

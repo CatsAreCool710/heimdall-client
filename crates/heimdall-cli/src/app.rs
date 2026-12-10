@@ -35,6 +35,10 @@ struct Args {
     /// Do not stay logged in on this computer.
     #[arg(long)]
     no_remember: bool,
+    /// Log in by allowing this app on the server's web page, in any
+    /// browser, instead of typing your password here.
+    #[arg(long, short)]
+    browser: bool,
 }
 
 /// What is kept between runs, in the data folder. No secrets: the login
@@ -221,6 +225,9 @@ fn run(args: Args, saved: &mut Saved) -> anyhow::Result<()> {
             .or_else(|| link.as_ref().map(|l| l.server.clone()))
             .or_else(|| saved.servers.get(&address.to_lowercase()).cloned())
             .unwrap_or_default();
+        // A token from the web page is kept like a device token, when
+        // remembering; otherwise it is given back on leaving.
+        let mut from_browser = None;
         let (secret, saved_login) = if let Some(l) = link.take() {
             (Secret::Token(l.token), None)
         } else if let Some(token) = (!refused && remember)
@@ -228,6 +235,17 @@ fn run(args: Args, saved: &mut Saved) -> anyhow::Result<()> {
             .flatten()
         {
             (Secret::Token(token), Some(address.clone()))
+        } else if args.browser {
+            match browser_login(&mut rl, &server, &address) {
+                Some(token) => {
+                    from_browser = Some(token.clone());
+                    (Secret::Token(token), Some(address.clone()))
+                }
+                None => match rl.readline("Press Enter to try again, or Control+D to quit. ") {
+                    Ok(_) => continue,
+                    Err(_) => return Ok(()),
+                },
+            }
         } else {
             match rpassword::prompt_password(format!("Password for {address}: ")) {
                 Ok(p) if !p.is_empty() => (Secret::Password(p), None),
@@ -242,11 +260,13 @@ fn run(args: Args, saved: &mut Saved) -> anyhow::Result<()> {
             }
         };
         let uses_password = matches!(secret, Secret::Password(_));
+        let temporary = from_browser.is_some() && !remember;
         {
             let mut s = state.lock().unwrap();
             *s = State {
                 remember,
-                saved_login,
+                saved_login: saved_login.filter(|_| remember),
+                new_token: from_browser,
                 ..State::default()
             };
         }
@@ -348,7 +368,12 @@ fn run(args: Args, saved: &mut Saved) -> anyhow::Result<()> {
                         break true;
                     }
                 }
-                Input::Quit => break false,
+                Input::Quit => {
+                    if temporary {
+                        send(&engine, Command::Send(ClientMessage::ForgetDevice));
+                    }
+                    break false;
+                }
             }
         };
 
@@ -382,6 +407,35 @@ fn list(s: &State) {
             ""
         };
         println!("{}. {}{chosen}", i + 1, item.label());
+    }
+}
+
+/// Logs in through the server's web page: shows the address to open and
+/// reads back the code it gives. The token, or None after saying why not.
+fn browser_login(rl: &mut DefaultEditor, server: &str, address: &str) -> Option<String> {
+    println!("Finding the server for {address}...");
+    let name = format!("{} (terminal)", links::device_label());
+    let login = match heimdall_core::oauth::BrowserLogin::start(server, address, &name) {
+        Ok(login) => login,
+        Err(e) => {
+            println!("Could not log in through the web page: {e:#}.");
+            return None;
+        }
+    };
+    println!(
+        "Open this address in a browser, on this or any other device. Log in there as {address} and allow the app:"
+    );
+    println!("{}", login.url);
+    let code = match rl.readline("Then type the code the page shows: ") {
+        Ok(code) if !code.trim().is_empty() => code,
+        _ => return None,
+    };
+    match login.finish(&code) {
+        Ok(token) => Some(token),
+        Err(e) => {
+            println!("{e:#}.");
+            None
+        }
     }
 }
 

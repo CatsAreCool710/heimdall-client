@@ -414,6 +414,84 @@ async fn staying_logged_in_uses_a_device_token() {
     third.wait(|e| matches!(e, Event::LoginRefused)).await;
 }
 
+/// What a person does in their browser: log in on the server's page and
+/// allow the app. Returns the code the page shows.
+async fn approve_in_browser(server: &str, url: &str, name: &str) -> String {
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let res = http
+        .post(format!("http://{server}/login"))
+        .form(&[("username", name), ("password", PASSWORD)])
+        .send()
+        .await
+        .unwrap();
+    // The session cookie is Secure, so it is carried by hand over plain HTTP.
+    let cookie = res.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let page = http
+        .get(url)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let at = page
+        .find("name=\"csrf\" value=\"")
+        .expect("an approval form")
+        + 19;
+    let csrf = &page[at..at + page[at..].find('"').unwrap()];
+    let page = http
+        .post(url)
+        .header("cookie", &cookie)
+        .form(&[("csrf", csrf), ("decision", "allow")])
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let at = page.find("<code>").expect("a code to copy") + 6;
+    page[at..at + page[at..].find("</code>").unwrap()].to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn logging_in_through_the_web_page() {
+    use heimdall_core::oauth::BrowserLogin;
+    let server = start_server().await;
+    let addr = server.to_string();
+    let login = tokio::task::spawn_blocking(move || {
+        BrowserLogin::start(&addr, "kim@example.org", "Test terminal")
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(login.url.contains("/oauth/authorize?"), "{}", login.url);
+    let code = approve_in_browser(&server, &login.url, "Kim").await;
+    let token = tokio::task::spawn_blocking(move || login.finish(&code))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mut c = Client::start_with(Login {
+        server: server.to_string(),
+        username: String::new(),
+        secret: Secret::Token(token),
+        remember_as: None,
+        key_store: None,
+    });
+    let connected = c.wait(|e| matches!(e, Event::Connected { .. })).await;
+    assert!(matches!(&connected, Event::Connected { name, .. } if name == "Kim"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn admins_get_the_admin_state_and_status_is_echoed() {
     let server = start_server().await;
