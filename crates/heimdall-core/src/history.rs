@@ -41,6 +41,8 @@ pub struct HistoryItem {
     pub room: String,
     /// The server's number for it, 0 if it has none.
     pub seq: u64,
+    /// The message's or turn's own id.
+    pub uid: String,
     /// When it was sent, in seconds since 1970, by the sender's clock.
     pub at: i64,
     /// Who sent it: their address.
@@ -385,6 +387,7 @@ impl History {
             id: row.get("id"),
             room,
             seq: row.get::<i64, _>("seq") as u64,
+            uid: row.get("uid"),
             at: row.get("at"),
             name: from.clone(),
             from,
@@ -393,7 +396,7 @@ impl History {
         }
     }
 
-    const COLUMNS: &str = "id, room, seq, at, kind, own, who, body, millis, heard";
+    const COLUMNS: &str = "id, room, seq, uid, at, kind, own, who, body, millis, heard";
 
     pub fn item(&mut self, id: i64) -> anyhow::Result<Option<HistoryItem>> {
         let row = block(

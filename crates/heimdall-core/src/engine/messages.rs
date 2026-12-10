@@ -147,6 +147,26 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         Some((checked.member, turn, checked.at))
     }
 
+    /// The token that deletes an item this device sent from the server's
+    /// store. Only this device can make it, so the server need not know
+    /// who sent what.
+    pub(super) fn deletion_token(&self, id: &str, uid: &str) -> Vec<u8> {
+        use hmac::Mac;
+        let mut mac =
+            <hmac::Hmac<sha2::Sha256> as hmac::KeyInit>::new_from_slice(&*self.removal_key)
+                .expect("HMAC takes any key");
+        mac.update(id.as_bytes());
+        mac.update(&[0]);
+        mac.update(uid.as_bytes());
+        mac.finalize().into_bytes().to_vec()
+    }
+
+    /// What the server keeps instead: the token's hash.
+    pub(super) fn owner(&self, id: &str, uid: &str) -> Vec<u8> {
+        use sha2::Digest;
+        sha2::Sha256::digest(self.deletion_token(id, uid)).to_vec()
+    }
+
     /// An item with its sender's name as the user knows them.
     fn named(&self, mut item: HistoryItem) -> HistoryItem {
         item.name = if item.own {
@@ -569,7 +589,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             true,
         );
         self.speaker.tone(Tone::MessageSent);
-        vec![room(RoomRequest::Message { room: id, data })]
+        let owner = Some(self.owner(&id, &uid));
+        vec![room(RoomRequest::Message {
+            room: id,
+            data,
+            owner,
+        })]
     }
 
     pub(super) fn nudge(&mut self, to: Target) -> Vec<Out> {
@@ -688,6 +713,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
         let mut out = Vec::new();
         if everywhere && found.seq > 0 {
+            let token = found.own.then(|| self.deletion_token(&id, &found.uid));
             let admin = if found.own {
                 None
             } else {
@@ -705,6 +731,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 room: id.clone(),
                 seq: found.seq,
                 admin,
+                token,
             }));
         }
         let _ = self.history.remove(item);

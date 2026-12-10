@@ -1241,6 +1241,24 @@ async fn messages_and_nudges_between_contacts_and_catching_up() {
         })
         .collect();
     assert_eq!(texts, ["on my way", "where are you"]);
+
+    // Kim deletes the second for everyone: Sam's device drops it too.
+    kim.send(Command::History(to_sam.clone()));
+    let Event::History { items, .. } = kim.wait(|e| matches!(e, Event::History { .. })).await
+    else {
+        unreachable!()
+    };
+    let mine = items
+        .iter()
+        .find(|i| i.own && i.seq > 0 && i.line().ends_with("where are you"))
+        .expect("Kim's own, numbered by the server");
+    kim.send(Command::DeleteItem {
+        conversation: to_sam,
+        id: mine.id,
+        everywhere: true,
+    });
+    sam.wait(|e| matches!(e, Event::ItemRemoved { conversation, .. } if *conversation == to_kim))
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

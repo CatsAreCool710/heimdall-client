@@ -1876,6 +1876,7 @@ dependencies = [
  "heimdall-e2ee",
  "heimdall-proto",
  "hex",
+ "hmac 0.13.0",
  "hound",
  "http",
  "jiff 1.1.1",

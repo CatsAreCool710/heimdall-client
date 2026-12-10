@@ -1036,6 +1036,9 @@ struct Session<'a, M: Mic, S: Speaker> {
     end: Option<String>,
     /// This device's own history.
     history: History,
+    /// Makes the tokens that delete what this device sent from the
+    /// server's store.
+    removal_key: zeroize::Zeroizing<[u8; 32]>,
     /// How many items of a conversation's history to show.
     history_shown: u32,
     /// How long the server keeps history at most.
@@ -1129,7 +1132,7 @@ async fn session<M: Mic, S: Speaker>(
         "keys opened"
     );
     let echo = LocalKey::new()?;
-    let history = open_history(
+    let (history, removal_key) = open_history(
         &mut keys,
         key_store.as_ref().map(|k| crate::history::path_for(k)),
     )
@@ -1213,6 +1216,7 @@ async fn session<M: Mic, S: Speaker>(
         seen_turns: HashMap::new(),
         end: None,
         history,
+        removal_key,
         history_shown: 500,
         server_retention: Retention::NONE,
         nudges: HashMap::new(),
@@ -1323,7 +1327,10 @@ async fn session<M: Mic, S: Speaker>(
 
 /// Opens this device's history, next to its keys, sealed with a key of
 /// its own that the key store keeps.
-async fn open_history(keys: &mut Device, path: Option<PathBuf>) -> anyhow::Result<History> {
+async fn open_history(
+    keys: &mut Device,
+    path: Option<PathBuf>,
+) -> anyhow::Result<(History, zeroize::Zeroizing<[u8; 32]>)> {
     use chacha20poly1305::KeyInit;
     let key = match keys
         .recall("history key")
@@ -1342,7 +1349,16 @@ async fn open_history(keys: &mut Device, path: Option<PathBuf>) -> anyhow::Resul
             zeroize::Zeroizing::new(key)
         }
     };
-    History::open(path, *key).await
+    let history = History::open(path, *key).await?;
+    // Deletion tokens come from their own key, made from the history key.
+    let removal = {
+        use hmac::Mac;
+        let mut mac = <hmac::Hmac<sha2::Sha256> as hmac::KeyInit>::new_from_slice(&*key)
+            .expect("HMAC takes any key");
+        mac.update(b"heimdall deletion tokens v1");
+        zeroize::Zeroizing::new(<[u8; 32]>::from(mac.finalize().into_bytes()))
+    };
+    Ok((history, removal))
 }
 
 /// The local part of an address, for when nothing better is known.
@@ -2742,6 +2758,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     Source::Room(id.clone()),
                     room(RoomRequest::TalkStart {
                         admin: self.takeover(&id),
+                        owner: Some(self.owner(&id, &heimdall_proto::to_b64(&turn))),
                         room: id,
                         note,
                     }),
