@@ -88,6 +88,13 @@ pub(super) struct PendingRules {
     retries: u32,
 }
 
+impl PendingRules {
+    /// Changes are waiting or on their way.
+    pub(super) fn is_busy(&self) -> bool {
+        self.sent.is_some() || !self.changes.is_empty()
+    }
+}
+
 /// A moderation command, for the channel named.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Moderate {
@@ -109,6 +116,11 @@ pub enum Moderate {
     History(heimdall_proto::Retention),
     /// What people joining are told; empty for nothing.
     Welcome(String),
+    /// Make the channel invite-only: it moves to a new key, and only those
+    /// its members invite can join.
+    MakePrivate,
+    /// Make an invite-only channel public: anyone can add it by its name.
+    MakePublic,
     /// Say who the admins are and what the rules are.
     Show,
 }
@@ -619,7 +631,15 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 let mut out = self.publish(&id, RuleChange::Ban(address.clone()));
                 out.extend(self.put_out(&id, &address, &admin, &challenge));
                 out.extend(self.tidy(&id));
-                self.say(format!("Banned {name} from {channel}."));
+                if self.is_private(channel) {
+                    // They may still hold the key: the channel moves on.
+                    self.say(format!(
+                        "Banned {name} from {channel}. It moves to a new key, so they cannot come back with the old one or a link."
+                    ));
+                    out.extend(self.start_move(&id, channel, false));
+                } else {
+                    self.say(format!("Banned {name} from {channel}."));
+                }
                 out
             }
             Moderate::Unban(name) => {
@@ -709,6 +729,26 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 self.publish(&id, RuleChange::History(retention))
             }
             Moderate::Welcome(text) => self.set_welcome(channel, &id, text, &admin, &challenge),
+            Moderate::MakePrivate if self.is_private(channel) => {
+                self.say(format!("{channel} is invite-only already."));
+                Vec::new()
+            }
+            Moderate::MakePrivate => {
+                self.say(format!(
+                    "Making {channel} invite-only: its members move to a new key, and the server forgets its name."
+                ));
+                self.start_move(&id, channel, false)
+            }
+            Moderate::MakePublic if !self.is_private(channel) => {
+                self.say(format!("{channel} is public already."));
+                Vec::new()
+            }
+            Moderate::MakePublic => {
+                self.say(format!(
+                    "Making {channel} public: the server learns its name, and anyone can add it by its name."
+                ));
+                self.start_move(&id, channel, true)
+            }
         }
     }
 

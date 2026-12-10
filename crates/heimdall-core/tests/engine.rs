@@ -112,7 +112,12 @@ async fn start_server_with(domain: &str, advertise: bool, quic: bool) -> Server 
     )
     .unwrap();
     let bin = server_binary();
-    for (name, admin) in [("Kim", false), ("Sam", false), ("Root", true)] {
+    for (name, admin) in [
+        ("Kim", false),
+        ("Sam", false),
+        ("Bo", false),
+        ("Root", true),
+    ] {
         let mut cmd = std::process::Command::new(&bin);
         // CI and containers often run as root.
         cmd.env("HEIMDALL_ALLOW_ROOT", "1")
@@ -537,7 +542,7 @@ async fn admins_get_the_admin_state_and_status_is_echoed() {
     let Event::Admin { accounts, .. } = admin else {
         unreachable!()
     };
-    assert_eq!(accounts.len(), 3);
+    assert_eq!(accounts.len(), 4);
 
     let away = Status {
         availability: Availability::Away,
@@ -669,7 +674,11 @@ async fn invite_only_channels_and_their_sealed_welcome() {
         who: "Sam".into(),
     });
     kim.wait_say("Invited Sam to Book club").await;
-    sam.wait_say("Kim added you to the invite-only channel Book club")
+    // It waits for Sam to choose.
+    sam.wait_say("Kim invites you to the invite-only channel Book club")
+        .await;
+    accept_invitation(&mut sam, "Book club").await;
+    sam.wait_say("Added the invite-only channel Book club")
         .await;
     sam.wait(|e| *e == Event::Secured(club.clone())).await;
     sam.wait_say("Welcome to Book club: One chapter a week, no spoilers.")
@@ -693,6 +702,138 @@ async fn invite_only_channels_and_their_sealed_welcome() {
     });
     sam.wait_say("New welcome message in Book club: Two chapters this week.")
         .await;
+}
+
+/// Joins the waiting invitation to `channel`.
+async fn accept_invitation(client: &mut Client, channel: &str) {
+    let event = client
+        .wait(|e| matches!(e, Event::Invitations { waiting, .. } if waiting.iter().any(|i| i.channel == channel)))
+        .await;
+    let Event::Invitations { waiting, .. } = event else {
+        unreachable!()
+    };
+    let id = waiting
+        .iter()
+        .find(|i| i.channel == channel)
+        .unwrap()
+        .id
+        .clone();
+    client.send(Command::AcceptInvitation(id));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ban_moves_an_invite_only_channel_to_a_new_key() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    let mut bo = Client::logged_in(&server, "Bo").await;
+    kim.send(Command::CreatePrivateChannel("Den".into()));
+    let den = Target::Channel("Den".into());
+    kim.wait(|e| *e == Event::Secured(den.clone())).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Sam and Bo come in by a link.
+    kim.send(Command::ChannelLink("Den".into()));
+    let Event::ChannelLink { link, private, .. } =
+        kim.wait(|e| matches!(e, Event::ChannelLink { .. })).await
+    else {
+        unreachable!()
+    };
+    assert!(private);
+    for client in [&mut sam, &mut bo] {
+        client.send(Command::JoinLink(link.clone()));
+        client.wait(|e| *e == Event::Secured(den.clone())).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    kim.send(Command::Moderate {
+        channel: "Den".into(),
+        what: Moderate::Ban("Bo".into()),
+    });
+    bo.wait_say("You are not allowed in Den").await;
+    sam.wait_say("Den moved to a new key").await;
+    kim.wait_say("Den moved to a new key").await;
+    sam.wait(|e| *e == Event::Secured(den.clone())).await;
+    kim.wait(|e| *e == Event::Secured(den.clone())).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // The two left talk in the new room.
+    sam.send(Command::TalkStart(den.clone()));
+    kim.wait_say("Sam talking in Den").await;
+    sam.send(Command::TalkStop);
+    kim.wait_say("Sam done").await;
+
+    // The old link leads nowhere: Bo was not in the group the new key was
+    // sealed for. Nor would a new account be.
+    bo.send(Command::JoinLink(link));
+    bo.wait_say("Den moved to a new key that you were not given")
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn channels_turn_invite_only_and_public_again() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    let mut bo = Client::logged_in(&server, "Bo").await;
+    let lab = share_channel(&mut kim, &mut sam, "Lab").await;
+    let moderate = |what| Command::Moderate {
+        channel: "Lab".into(),
+        what,
+    };
+
+    kim.send(moderate(Moderate::MakePrivate));
+    sam.wait_say("Lab is invite-only now").await;
+    sam.wait(|e| *e == Event::Secured(lab.clone())).await;
+    bo.send(Command::AddChannel("Lab".into()));
+    bo.wait_say("There is no channel called Lab").await;
+
+    // Its rules came along.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    sam.send(moderate(Moderate::Show));
+    sam.wait_say("Admins: Kim").await;
+
+    kim.send(moderate(Moderate::MakePublic));
+    sam.wait_say("Lab is public now").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    bo.send(Command::AddChannel("Lab".into()));
+    bo.wait(|e| *e == Event::Secured(lab.clone())).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invitations_wait_unless_from_verified_contacts_with_auto_join() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    befriend(&mut kim, &mut sam).await;
+    let lobby = Target::Channel("Lobby".into());
+    kim.send(Command::CreateChannel("Lobby".into()));
+    kim.wait(|e| *e == Event::Secured(lobby.clone())).await;
+
+    // Not verified: it waits, and can be declined.
+    kim.send(Command::InviteToChannel {
+        channel: "Lobby".into(),
+        who: "Sam".into(),
+    });
+    sam.wait_say("Kim invites you to Lobby").await;
+    let Event::Invitations { waiting, .. } = sam
+        .wait(|e| matches!(e, Event::Invitations { waiting, .. } if !waiting.is_empty()))
+        .await
+    else {
+        unreachable!()
+    };
+    sam.send(Command::DeclineInvitation(waiting[0].id.clone()));
+    sam.wait_say("Declined the invitation to Lobby").await;
+
+    // Verified, with joining at once on.
+    sam.send(Command::SetVerified("Kim".into(), true));
+    sam.send(Command::SetAutoJoin(true));
+    sam.wait_say("join you at once").await;
+    kim.send(Command::InviteToChannel {
+        channel: "Lobby".into(),
+        who: "Sam".into(),
+    });
+    sam.wait_say("Kim added you to Lobby").await;
+    sam.wait(|e| *e == Event::Secured(lobby.clone())).await;
 }
 
 /// Waits until `client` has both said `text` and listed `channel` with

@@ -13,7 +13,8 @@ use std::rc::{Rc, Weak};
 use std::sync::mpsc;
 
 use heimdall_core::engine::{
-    self, Command, Event, Handle, Login, LoginLink, Moderate, Secret, describe_status,
+    self, Command, Event, Handle, InvitationInfo, Login, LoginLink, Moderate, Secret,
+    describe_status,
 };
 use heimdall_core::history::{HistoryItem, ItemKind};
 use heimdall_core::links;
@@ -90,6 +91,11 @@ const ID_H_HEARD: i32 = 1059;
 const ID_H_DELETE: i32 = 1060;
 const ID_H_DELETE_ALL: i32 = 1061;
 const ID_CH_INVITE: i32 = 1062;
+const ID_CH_LINK: i32 = 1063;
+const ID_CH_PRIVATE: i32 = 1064;
+const ID_CH_PUBLIC: i32 = 1065;
+const ID_INVITATIONS: i32 = 1066;
+const ID_AUTO_JOIN: i32 = 1067;
 const ID_LOG_OFF: i32 = 1025;
 const ID_LOG_NORMAL: i32 = 1026;
 const ID_LOG_DETAILED: i32 = 1027;
@@ -103,7 +109,7 @@ const IPC_SHOW: &str = "show";
 /// The keys help, after the line about the talk key.
 const KEYS_HELP: &str = "Ctrl+T starts talking, and Ctrl+T again stops, from anywhere in the window.\n\
 Ctrl+E selects Echo, the test contact that plays back what you say.\n\
-Ctrl+N makes a new channel, public or invite-only. Ctrl+Shift+A adds an existing channel. Ctrl+K adds a contact. Ctrl+Shift+I invites a contact to the selected invite-only channel.\n\
+Ctrl+N makes a new channel, public or invite-only. Ctrl+Shift+A adds an existing channel. Ctrl+K adds a contact. Ctrl+Shift+I invites a contact to the selected channel. Ctrl+Shift+J shows invitations waiting.\n\
 Ctrl+D removes the selected conversation. Ctrl+W says who is online in the selected channel.\n\
 Ctrl+Shift+V shows the safety words to compare with the selected contact, to verify them.\n\
 Ctrl+M writes a message to the selected conversation. Ctrl+G nudges the selected contact, or the selected channel for its admins.\n\
@@ -320,8 +326,12 @@ struct App {
     admin: Option<AdminView>,
     /// The Channel menu has its admin commands.
     channel_admin: bool,
-    /// The Channel menu has Invite, for an invite-only channel.
+    /// The selected channel is invite-only: its admins can make it public.
     channel_private: bool,
+    /// Invitations to channels waiting for an answer.
+    invitations: Vec<InvitationInfo>,
+    /// Invitations from verified contacts join at once.
+    auto_join: bool,
     status: Status,
     /// A device token handed over at login, saved once the address is known.
     new_token: Option<String>,
@@ -361,12 +371,15 @@ impl App {
         self.channel_private = self.selected_channel_private();
         build_menus(
             &self.w.frame,
-            self.speech.enabled,
-            self.read_messages,
-            self.admin.is_some(),
-            self.channel_admin,
-            self.channel_private,
-            &self.status,
+            Menus {
+                speak: self.speech.enabled,
+                read_messages: self.read_messages,
+                admin: self.admin.is_some(),
+                channel_admin: self.channel_admin,
+                channel_private: self.channel_private,
+                auto_join: self.auto_join,
+                status: &self.status,
+            },
         );
     }
 
@@ -653,6 +666,29 @@ impl App {
                 }
             }
             Event::Say(text) => self.say(&text),
+            Event::Invitations { waiting, auto_join } => {
+                self.invitations = waiting;
+                if self.auto_join != auto_join {
+                    self.auto_join = auto_join;
+                    if let Some(bar) = self.w.frame.get_menu_bar() {
+                        bar.check_item(ID_AUTO_JOIN, auto_join);
+                    }
+                }
+            }
+            Event::ChannelLink {
+                channel,
+                link,
+                private,
+            } => {
+                Clipboard::get().set_text(&link);
+                self.say(&if private {
+                    format!(
+                        "Copied a link to {channel}. Anyone with it can join, until the channel moves to a new key."
+                    )
+                } else {
+                    format!("Copied a link to {channel}.")
+                });
+            }
             Event::Talking(on) => {
                 self.talking = on;
                 self.show_talking();
@@ -1159,8 +1195,64 @@ fn action(app: &Shared, id: i32) {
             }
         }
         ID_ADD_CHANNEL => {
-            if let Some(name) = ask(&frame, "Name of the channel to add:", "Add channel") {
-                app.borrow().send(Command::AddChannel(name));
+            let question = "Name of the channel to add, or a link to it:";
+            if let Some(text) = ask(&frame, question, "Add channel") {
+                if text.trim().to_lowercase().starts_with("heimdall:") {
+                    app.borrow().send(Command::JoinLink(text));
+                } else {
+                    app.borrow().send(Command::AddChannel(text));
+                }
+            }
+        }
+        ID_INVITATIONS => {
+            let waiting = app.borrow().invitations.clone();
+            if waiting.is_empty() {
+                app.borrow_mut().say("No invitations waiting.");
+                return;
+            }
+            let labels: Vec<String> = waiting
+                .iter()
+                .map(|i| {
+                    let kind = if i.private {
+                        "the invite-only channel "
+                    } else {
+                        ""
+                    };
+                    let stranger = if i.contact {
+                        ""
+                    } else {
+                        ", not in your contacts"
+                    };
+                    format!("{}{stranger}: {kind}{}", i.from, i.channel)
+                })
+                .collect();
+            let Some(n) = choose(&frame, "Invitations waiting:", "Invitations", &labels, 0) else {
+                return;
+            };
+            let Some(invitation) = waiting.get(n) else {
+                return;
+            };
+            let answers = ["Join".to_string(), "Decline".to_string()];
+            let question = format!("Join {}?", invitation.channel);
+            match choose(&frame, &question, "Invitation", &answers, 0) {
+                Some(0) => app
+                    .borrow()
+                    .send(Command::AcceptInvitation(invitation.id.clone())),
+                Some(_) => app
+                    .borrow()
+                    .send(Command::DeclineInvitation(invitation.id.clone())),
+                None => {}
+            }
+        }
+        ID_AUTO_JOIN => {
+            let on = !app.borrow().auto_join;
+            app.borrow().send(Command::SetAutoJoin(on));
+        }
+        ID_CH_LINK => {
+            let selected = app.borrow().selected().cloned();
+            match selected {
+                Some(Item::Channel(c)) => app.borrow().send(Command::ChannelLink(c.name)),
+                _ => app.borrow_mut().say("Select a channel first."),
             }
         }
         ID_ADD_CONTACT => {
@@ -1221,9 +1313,8 @@ fn action(app: &Shared, id: i32) {
             a.send(Command::Solo(target));
         }
         ID_CH_INFO | ID_CH_LIMIT | ID_CH_KICK | ID_CH_BAN | ID_CH_UNBAN | ID_CH_ADMIN
-        | ID_CH_UNADMIN | ID_CH_SERVERS | ID_CH_KEEP | ID_CH_WELCOME => {
-            channel_command(app, &frame, id)
-        }
+        | ID_CH_UNADMIN | ID_CH_SERVERS | ID_CH_KEEP | ID_CH_WELCOME | ID_CH_PRIVATE
+        | ID_CH_PUBLIC => channel_command(app, &frame, id),
         ID_AVAILABLE => app.borrow().set_availability(Availability::Available),
         ID_AWAY => app.borrow().set_availability(Availability::Away),
         ID_BUSY => app.borrow().set_availability(Availability::Busy),
@@ -1523,6 +1614,22 @@ fn channel_command(app: &Shared, frame: &Frame, id: i32) {
             "",
         )
         .map(Moderate::Welcome),
+        ID_CH_PRIVATE => confirm(
+            frame,
+            &format!(
+                "Make {channel} invite-only? Its members move to a new key, the server forgets its name, and others can join only by invitation or link."
+            ),
+            "Make invite-only",
+        )
+        .then_some(Moderate::MakePrivate),
+        ID_CH_PUBLIC => confirm(
+            frame,
+            &format!(
+                "Make {channel} public? The server learns its name, and anyone on it can find and join the channel."
+            ),
+            "Make public",
+        )
+        .then_some(Moderate::MakePublic),
         _ => None,
     };
     if let Some(what) = what {
@@ -2002,19 +2109,35 @@ fn check_log_level(frame: &Frame) {
     }
 }
 
+/// What the menu bar is built for: the options checked, and what this
+/// account may do.
+struct Menus<'a> {
+    speak: bool,
+    read_messages: bool,
+    /// A server admin: the Admin menu.
+    admin: bool,
+    /// The selected channel is one this device administers.
+    channel_admin: bool,
+    /// The selected channel is invite-only.
+    channel_private: bool,
+    auto_join: bool,
+    status: &'a Status,
+}
+
 /// Builds the menu bar. The Admin menu is only there for admins.
 /// The menu bar. Admin items are there only for what this account may do:
 /// the Admin menu for server admins, and the Channel menu's admin commands
 /// when the selected channel is one this device administers.
-fn build_menus(
-    frame: &Frame,
-    speak: bool,
-    read_messages: bool,
-    admin: bool,
-    channel_admin: bool,
-    channel_private: bool,
-    status: &Status,
-) {
+fn build_menus(frame: &Frame, menus: Menus<'_>) {
+    let Menus {
+        speak,
+        read_messages,
+        admin,
+        channel_admin,
+        channel_private,
+        auto_join,
+        status,
+    } = menus;
     let file = Menu::builder()
         .append_item(
             ID_ACCOUNT_PAGE,
@@ -2102,13 +2225,17 @@ fn build_menus(
         "Channel &info\tCtrl+I",
         "Admins, rules and bans of the selected channel",
     );
-    if channel_private {
-        channel = channel.append_item(
+    channel = channel
+        .append_item(
             ID_CH_INVITE,
             "Invite some&one...\tCtrl+Shift+I",
-            "Invite a contact to the selected invite-only channel",
+            "Invite a contact to the selected channel; they choose whether to join",
+        )
+        .append_item(
+            ID_CH_LINK,
+            "Copy invite &link",
+            "Copy a link to the selected channel, to share",
         );
-    }
     if channel_admin {
         channel = channel
             .append_separator()
@@ -2157,6 +2284,19 @@ fn build_menus(
                 "&Welcome message...",
                 "Admins: what people joining are told",
             );
+        channel = if channel_private {
+            channel.append_item(
+                ID_CH_PUBLIC,
+                "Make &public...",
+                "Admins: anyone can add the channel by its name; the server learns it",
+            )
+        } else {
+            channel.append_item(
+                ID_CH_PRIVATE,
+                "Make invite-&only...",
+                "Admins: only those invited can join; members move to a new key",
+            )
+        };
     }
     let channel = channel.build();
     let lists = Menu::builder()
@@ -2170,6 +2310,11 @@ fn build_menus(
             ID_ADD_CONTACT,
             "Add &contact...\tCtrl+K",
             "Add a person to your contacts",
+        )
+        .append_item(
+            ID_INVITATIONS,
+            "&Invitations...\tCtrl+Shift+J",
+            "Join or decline invitations to channels",
         )
         .append_item(
             ID_REMOVE,
@@ -2238,6 +2383,11 @@ fn build_menus(
             ID_READ_MESSAGES,
             "&Read messages out",
             "Read incoming messages through the screen reader",
+        )
+        .append_check_item(
+            ID_AUTO_JOIN,
+            "&Join invitations from verified contacts at once",
+            "Otherwise every invitation waits in Invitations for you to join or decline",
         )
         .append_item(
             ID_CLEAR_ALL_HISTORY,
@@ -2312,6 +2462,7 @@ fn build_menus(
     if let Some(bar) = frame.get_menu_bar() {
         bar.check_item(ID_SPEAK, speak);
         bar.check_item(ID_READ_MESSAGES, read_messages);
+        bar.check_item(ID_AUTO_JOIN, auto_join);
     }
     check_log_level(frame);
     check_status(frame, status);
@@ -2533,12 +2684,15 @@ fn main() {
         let read_messages = config.read_bool("read_messages", true);
         build_menus(
             &frame,
-            speak,
-            read_messages,
-            false,
-            false,
-            false,
-            &Status::default(),
+            Menus {
+                speak,
+                read_messages,
+                admin: false,
+                channel_admin: false,
+                channel_private: false,
+                auto_join: false,
+                status: &Status::default(),
+            },
         );
 
         let book = SimpleBook::builder(&frame).build();
@@ -2670,6 +2824,8 @@ fn main() {
             admin: None,
             channel_admin: false,
             channel_private: false,
+            invitations: Vec::new(),
+            auto_join: false,
             status: Status::default(),
             new_token: None,
             saved_login: None,

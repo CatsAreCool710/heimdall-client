@@ -120,16 +120,26 @@ its login back when you quit.
   conversation; press again to stop. **F10** or Control+D quits.
 - `list` numbers the conversations; `go NAME` or `go NUMBER` chooses one
   (a name can be shortened). It starts on Echo.
-- `msg TEXT` writes to the chosen conversation, `msg NAME: TEXT` to
-  another; incoming messages print as lines. `nudge [NAME]`.
-- `history [NAME]`, `missed`, `play [NAME]`, `play again`, `play stop`,
-  `clear [NAME]` or `clear all`, `keep [NAME] DAYS HOURS`.
-- `create private NAME` makes an invite-only channel; `invite NAME [to
-  CHANNEL]` invites a contact to one.
-- `help` lists the rest: adding channels and contacts, status, safety
-  words, linking devices, recovery keys, channel moderation (`mod`) and
-  server administration (`admin`, `signups`, `approve`, `announce`,
-  `motd`, ...).
+- Everyday commands stand alone: `msg TEXT` writes to the chosen
+  conversation, `msg NAME: TEXT` to another (incoming messages print as
+  lines); `nudge [NAME]`; `play [NAME]`, `play again`, `play stop`,
+  `missed`; `solo [NAME]`; `status away [message]`.
+- The rest come in groups, each acting on the chosen conversation unless
+  you name one:
+  - `channel` (or `ch`): `create NAME`, `create private NAME`, `join NAME`
+    or a link, `leave`, `who`, `info`, `share` (a link to give out),
+    `invite NAME`, `invitations` (`join N`, `decline N`, `auto on` or
+    `off`), and for admins `ban NAME`, `private`, `public`, `welcome
+    TEXT` and more. End with `in CHANNEL` for another channel.
+  - `contact`: `add ADDRESS`, `remove`, `words`, `verify`, `unverify`,
+    `accept`.
+  - `history [NAME]`, `history clear`, `history keep DAYS HOURS`.
+  - `account`: `link CODE`, `recovery`, `recover WORDS`, `startover`,
+    `changekeys`, `login`, `logout`.
+  - `server` for server admins: `signups`, `approve`, `announce`, `motd`
+    and more.
+  - `sounds`.
+- `help` lists them all.
 
 ## Using it
 
@@ -186,8 +196,7 @@ said.
   held talk key's turn stops when a menu opens.
 - Ctrl+E selects Echo. Ctrl+N new channel (public or invite-only),
   Ctrl+Shift+A add a channel, Ctrl+K add a contact, Ctrl+D remove, Ctrl+W
-  who is online. Ctrl+Shift+I invites a contact to the selected
-  invite-only channel.
+  who is online. Ctrl+Shift+I invites a contact to the selected channel.
 - Ctrl+Shift+V shows the safety words for the selected contact, to verify
   them. Ctrl+Shift+L links a new device with the code it shows.
 - Ctrl+1, Ctrl+2 and Ctrl+3 set your status to available, away or busy;
@@ -224,11 +233,18 @@ said.
   servers' accounts may join, how long its history is kept, and its
   welcome message. An admin who talks while someone else is
   talking takes the floor.
-- Invite-only channels: only people their members invite can join, and
-  the server does not know their names. An invitation is taken only from
-  a contact you added. Welcome messages are sealed for members in every
-  channel; you hear one when you first join, and Channel info reads it
-  again.
+- Invite-only channels: only people with an invitation or a link can
+  join, and the server does not know their names. Channel, Copy invite
+  link copies a link to share; pasting one in Add channel joins it.
+  Admins can make a channel invite-only or public; members move to a new
+  key either way. Banning someone from an invite-only channel moves it to
+  a new key too, so the old key and old links stop working.
+- Invitations never add a channel by themselves: they wait in Lists,
+  Invitations (Ctrl+Shift+J) to be joined or declined. Options, "Join
+  invitations from verified contacts at once" skips that for contacts you
+  verified.
+- Welcome messages are sealed for members in every channel; you hear one
+  when you first join, and Channel info reads it again.
 - F1 lists the keys. Ctrl+L logs out, Ctrl+Q quits.
 
 Your address, and the server if you gave one, are remembered for next time.

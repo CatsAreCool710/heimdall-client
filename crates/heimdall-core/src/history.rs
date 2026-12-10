@@ -706,6 +706,48 @@ impl History {
         Ok(())
     }
 
+    /// A channel moved to room `to`: its items go with it, sealed again
+    /// (they are bound to their room), and so does its welcome message.
+    /// Turns not downloaded yet stay behind and go, as the old room's copies
+    /// do; so do the server's numbers and the cursors, as the new room counts
+    /// afresh.
+    pub fn move_room(&mut self, from: &str, to: &str) -> anyhow::Result<()> {
+        // Id, uid, sealed sender and sealed body.
+        type Row = (i64, String, Vec<u8>, Option<Vec<u8>>);
+        let rows: Vec<Row> = block(
+            sqlx::query_as("SELECT id, uid, who, body FROM items WHERE room = ?")
+                .bind(from)
+                .fetch_all(&mut self.conn),
+        )?;
+        let welcome = self.welcome(from)?;
+        for (id, uid, who, body) in rows {
+            let Some(body) = body else { continue };
+            let (Some(who), Some(body)) = (
+                self.open_sealed(&aad(from, &uid, "who"), &who),
+                self.open_sealed(&aad(from, &uid, "body"), &body),
+            ) else {
+                continue;
+            };
+            let who = self.seal(&aad(to, &uid, "who"), &who)?;
+            let body = self.seal(&aad(to, &uid, "body"), &body)?;
+            block(
+                sqlx::query(
+                    "UPDATE OR IGNORE items SET room = ?, seq = 0, epoch = 0, who = ?, body = ? WHERE id = ?",
+                )
+                .bind(to)
+                .bind(who)
+                .bind(body)
+                .bind(id)
+                .execute(&mut self.conn),
+            )?;
+        }
+        self.drop_room(from)?;
+        if let Some(welcome) = welcome {
+            self.set_welcome(to, Some(&welcome))?;
+        }
+        Ok(())
+    }
+
     /// A room is gone from this device: its items, cursors, what was
     /// deleted in it and its welcome message.
     pub fn drop_room(&mut self, room: &str) -> anyhow::Result<()> {
@@ -902,6 +944,20 @@ mod tests {
         }
         let mut other = History::open(Some(path), [2; 32]).await.unwrap();
         assert!(other.items("r", 10).unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_moved_channel_keeps_its_history_and_welcome() {
+        let mut h = open().await;
+        h.add(text("old", "a", 1, "one")).unwrap();
+        h.add(text("old", "b", 2, "two")).unwrap();
+        h.set_welcome("old", Some(b"hi")).unwrap();
+        h.move_room("old", "new").unwrap();
+        assert!(h.items("old", 10).unwrap().is_empty());
+        let items = h.items("new", 10).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(h.welcome("new").unwrap().as_deref(), Some(b"hi".as_slice()));
+        assert!(h.welcome("old").unwrap().is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]

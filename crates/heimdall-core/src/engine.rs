@@ -285,11 +285,22 @@ pub enum Command {
     /// Make a new invite-only channel and add it: only those invited can
     /// join, and the server does not know its name.
     CreatePrivateChannel(String),
-    /// Invite someone to an invite-only channel.
+    /// Invite a contact to a channel.
     InviteToChannel {
         channel: String,
         who: String,
     },
+    /// Join a waiting invitation (by its id in [`Event::Invitations`]).
+    AcceptInvitation(String),
+    /// Decline a waiting invitation.
+    DeclineInvitation(String),
+    /// Join invitations from verified contacts at once, or have every
+    /// invitation wait.
+    SetAutoJoin(bool),
+    /// Add a channel from a link someone shared.
+    JoinLink(String),
+    /// Make a link to a channel, to share: [`Event::ChannelLink`].
+    ChannelLink(String),
     /// Add someone as a contact, or add back someone who added us.
     AddContact(String),
     /// Take a channel or contact off the list. A contact's conversation is
@@ -379,6 +390,19 @@ pub enum Command {
     Quit,
 }
 
+/// An invitation to a channel, waiting for an answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvitationInfo {
+    /// What to answer it by.
+    pub id: String,
+    /// Who sent it.
+    pub from: String,
+    pub channel: String,
+    pub private: bool,
+    /// The sender is in your contacts.
+    pub contact: bool,
+}
+
 /// From the engine to the UI.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
@@ -410,6 +434,19 @@ pub enum Event {
     Lists {
         channels: Vec<ChannelInfo>,
         contacts: Vec<ContactInfo>,
+    },
+    /// Invitations to channels waiting to be joined or declined, and
+    /// whether those from verified contacts join at once.
+    Invitations {
+        waiting: Vec<InvitationInfo>,
+        auto_join: bool,
+    },
+    /// A link to a channel, to copy or show. For an invite-only channel it
+    /// lets whoever holds it join, until the channel moves to a new key.
+    ChannelLink {
+        channel: String,
+        link: String,
+        private: bool,
     },
     /// Something to tell the user, shown in the activity log and spoken.
     Say(String),
@@ -763,6 +800,12 @@ struct Vault {
     /// Invite-only channels' room keys, base64, by channel (lower case).
     #[serde(default)]
     private_channels: std::collections::BTreeMap<String, String>,
+    /// Invitations to channels waiting for an answer.
+    #[serde(default)]
+    invitations: Vec<channels::Invitation>,
+    /// Invitations from verified contacts join at once.
+    #[serde(default)]
+    auto_join: bool,
 }
 
 /// What is kept of a contact taken off the list.
@@ -883,6 +926,9 @@ struct Room {
     /// The server's sealed copy of a channel's welcome message: its epoch
     /// and bytes.
     welcome: Option<(u64, Vec<u8>)>,
+    /// Where the channel moved, as the server said: the new room, and the
+    /// move note's epoch and sealed bytes.
+    moved: Option<(String, u64, Vec<u8>)>,
 }
 
 impl Room {
@@ -1026,6 +1072,8 @@ struct Session<'a, M: Mic, S: Speaker> {
     creating: HashMap<String, heimdall_e2ee::ChannelAdmin>,
     /// Invite-only channels asked for, by room: name, key and admin key.
     creating_private: HashMap<String, (String, RoomKey, heimdall_e2ee::ChannelAdmin)>,
+    /// Channels this device, as an admin, is moving to a new room, by room.
+    moves: HashMap<String, channels::PendingMove>,
     /// Channel rule changes this device made that the server has not
     /// taken yet, by room.
     pending_rules: HashMap<String, moderation::PendingRules>,
@@ -1225,6 +1273,7 @@ async fn session<M: Mic, S: Speaker>(
         channel_asks: HashMap::new(),
         creating: HashMap::new(),
         creating_private: HashMap::new(),
+        moves: HashMap::new(),
         pending_rules: HashMap::new(),
         solo: None,
         inbox: Vec::new(),
@@ -1504,6 +1553,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             });
         }
         self.emit(Event::Lists { channels, contacts });
+        self.emit(Event::Invitations {
+            waiting: self.invitations(),
+            auto_join: self.vault.auto_join,
+        });
     }
 
     /// Says when contacts come online or go.
@@ -1715,6 +1768,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     last: 0,
                     caught_up: false,
                     welcome: None,
+                    moved: None,
                 },
             );
             out.extend(self.open_room(&id));
@@ -1888,8 +1942,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             self.lists_changed();
             out.extend(self.catch_up(id));
         }
-        // The group may have moved on: the welcome message is sealed again.
+        // The group may have moved on: the welcome message is sealed again,
+        // a move waiting for a member to be out goes, and one made can be
+        // read.
         out.extend(self.check_welcome(id));
+        out.extend(self.try_move(id));
+        out.extend(self.check_moved(id));
         let members = self.keys.members(id);
         let unknown: HashSet<String> = members
             .iter()
@@ -2479,11 +2537,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             ));
             return out;
         }
-        if invite.channel.is_some() {
+        if invite.admin.is_none() && invite.channel.is_some() {
             out.extend(self.channel_invitation(&name, &invite));
-            if invite.admin.is_some() && self.is_private(invite.channel.as_deref().unwrap_or("")) {
-                out.extend(self.admin_granted(&name, &invite));
-            }
             return out;
         }
         if invite.admin.is_some() {
@@ -3387,6 +3442,14 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             }
             Command::CreatePrivateChannel(name) => self.create_private_channel(name),
             Command::InviteToChannel { channel, who } => self.invite_to_channel(&channel, &who),
+            Command::AcceptInvitation(id) => self.answer_invitation(&id, true),
+            Command::DeclineInvitation(id) => self.answer_invitation(&id, false),
+            Command::SetAutoJoin(on) => self.set_auto_join(on),
+            Command::JoinLink(text) => self.join_link(&text),
+            Command::ChannelLink(channel) => {
+                self.channel_link(&channel);
+                Vec::new()
+            }
             Command::CreateChannel(name) => {
                 self.channel_asks.insert(name.clone(), true);
                 let admin_key = Some(self.new_channel_admin(&name));
@@ -3954,7 +4017,27 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 epoch,
                 commits,
                 group_info,
-            } => out.extend(self.room_state(id, epoch, commits, group_info)),
+            } => {
+                // A room the channel moved away from, and this device was
+                // never in its group: no joining it; the move is unreadable.
+                if self.rooms.get(&id).is_some_and(|r| r.moved.is_some())
+                    && self.keys.epoch(&id).is_none()
+                {
+                    if let Some(r) = self.rooms.get_mut(&id) {
+                        r.fetching = false;
+                    }
+                    out.extend(self.move_unreadable(&id));
+                } else {
+                    out.extend(self.room_state(id.clone(), epoch, commits, group_info));
+                    out.extend(self.check_moved(&id));
+                }
+            }
+            RoomEvent::Moved {
+                room: id,
+                new_room,
+                epoch,
+                data,
+            } => out.extend(self.moved(&id, new_room, epoch, data)),
             RoomEvent::Accepted { room: id, epoch } => out.extend(self.room_accepted(id, epoch)),
             RoomEvent::Rejected { room: id, reason } => out.extend(self.room_rejected(id, reason)),
             RoomEvent::Committed {
@@ -4054,6 +4137,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 }
             }
             RoomEvent::Error { message } => {
+                self.moves_failed();
                 let message = one_line(&message, MAX_SERVER_TEXT);
                 tracing::warn!("room error: {message}");
                 if matches!(self.talk_to, Some(Source::Room(_))) && self.awaiting_floor() {

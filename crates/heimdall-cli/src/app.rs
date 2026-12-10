@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use heimdall_core::engine::{
-    self, Command, Event, Handle, Login, Secret, describe_status, printable,
+    self, Command, Event, Handle, InvitationInfo, Login, Secret, describe_status, printable,
 };
 use heimdall_core::{links, logs, sounds};
 use heimdall_proto::{AdminRequest, ClientMessage, Target, is_echo};
@@ -102,6 +102,9 @@ struct State {
     admin: bool,
     pending_seen: HashSet<String>,
     lists_seen: bool,
+    /// Invitations to channels waiting for an answer.
+    invitations: Vec<InvitationInfo>,
+    auto_join: bool,
     /// The user is leaving: no hint to log in again.
     quitting: bool,
 }
@@ -163,7 +166,7 @@ fn toggle(state: &Arc<Mutex<State>>, engine: &Arc<Mutex<Option<Handle>>>, printe
     };
     match command {
         Some(command) => send(engine, command),
-        None => print(printer, "Not connected. Type login."),
+        None => print(printer, "Not connected. Type account login."),
     }
 }
 
@@ -351,6 +354,13 @@ fn run(args: Args, saved: &mut Saved) -> anyhow::Result<()> {
                     println!("{}", commands::help(s.admin, channel_admin));
                 }
                 Input::Sounds(arg) => println!("{}", printable(&sounds::command(&arg))),
+                Input::Invitations(arg) => {
+                    let s = state.lock();
+                    match invitations(&arg, &s.invitations, s.auto_join) {
+                        Ok(command) => send(&engine, command),
+                        Err(text) => println!("{}", printable(&text)),
+                    }
+                }
                 Input::Say(text) => println!("{}", printable(&text)),
                 Input::Missed => {
                     let s = state.lock();
@@ -369,7 +379,7 @@ fn run(args: Args, saved: &mut Saved) -> anyhow::Result<()> {
                     if state.lock().connected {
                         send(&engine, command);
                     } else {
-                        println!("Not connected. Type login.");
+                        println!("Not connected. Type account login.");
                     }
                 }
                 Input::Confirm(command, question) => {
@@ -380,7 +390,7 @@ fn run(args: Args, saved: &mut Saved) -> anyhow::Result<()> {
                     }
                 }
                 Input::AdminShow if !state.lock().connected => {
-                    println!("Not connected. Type login.");
+                    println!("Not connected. Type account login.");
                 }
                 Input::AdminShow => {
                     state.lock().show_admin = true;
@@ -620,6 +630,22 @@ fn on_event(
             }
         }
         Event::Say(text) => say(text),
+        Event::Invitations { waiting, auto_join } => {
+            let mut s = state.lock();
+            s.invitations = waiting;
+            s.auto_join = auto_join;
+        }
+        Event::ChannelLink {
+            channel,
+            link,
+            private,
+        } => say(if private {
+            format!(
+                "Link to {channel}: {link} Anyone with it can join, until the channel moves to a new key."
+            )
+        } else {
+            format!("Link to {channel}: {link}")
+        }),
         Event::Secured(_) | Event::Linked => {}
         Event::Item {
             conversation,
@@ -682,25 +708,25 @@ fn on_event(
             }
         }
         Event::NeedsLink { .. } => say(
-            "Here, type startover to start over with new keys, or recover followed by your twelve recovery words.".into(),
+            "Here, type account startover to start over with new keys, or account recover followed by your twelve recovery words.".into(),
         ),
         Event::RecoveryKey { words } => {
             say("Your recovery key. Write these twelve words down and keep them private; they get your account back without another device:".into());
             say(words.join(" "));
         }
         Event::LinkRequested => {
-            say("A new device wants to be linked. Type link followed by the code it shows.".into())
+            say("A new device wants to be linked. Type account link followed by the code it shows.".into())
         }
         Event::SafetyWords { contact, words } => {
             say(format!("Safety words with {contact}: {}.", words.join(" ")));
             say(format!(
-                "Compare them with {contact}. If they match, type verify {contact}."
+                "Compare them with {contact}. If they match, type contact verify {contact}."
             ));
         }
         Event::KeysChanged { contact, verified } => {
             if verified {
                 say(format!(
-                    "{contact}'s audio is held until you type accept {contact}, best after comparing safety words again with words {contact}."
+                    "{contact}'s audio is held until you type contact accept {contact}, best after comparing safety words again with contact words {contact}."
                 ));
             }
         }
@@ -724,11 +750,67 @@ fn on_event(
                 return;
             }
             say(if refused {
-                "Type login to try again with your password, or quit.".into()
+                "Type account login to try again with your password, or quit.".into()
             } else {
-                "Type login to connect again, or quit.".into()
+                "Type account login to connect again, or quit.".into()
             });
             let _ = closed.send(());
         }
+    }
+}
+
+/// The invitations command: lists them, answers one, or sets joining at
+/// once. Gives the command to send, or what to say.
+fn invitations(arg: &str, waiting: &[InvitationInfo], auto_join: bool) -> Result<Command, String> {
+    let words: Vec<&str> = arg.split_whitespace().collect();
+    let pick = |n: Option<&&str>| -> Result<String, String> {
+        n.and_then(|n| n.parse::<usize>().ok())
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|n| waiting.get(n))
+            .map(|i| i.id.clone())
+            .ok_or_else(|| "Give the invitation's number from channel invitations.".to_string())
+    };
+    match words.first().map(|w| w.to_lowercase()).as_deref() {
+        None | Some("list") => {
+            let mut lines: Vec<String> = waiting
+                .iter()
+                .enumerate()
+                .map(|(n, i)| {
+                    let kind = if i.private {
+                        "the invite-only channel "
+                    } else {
+                        ""
+                    };
+                    let stranger = if i.contact {
+                        ""
+                    } else {
+                        " (not in your contacts)"
+                    };
+                    format!(
+                        "{}: {}{stranger} invites you to {kind}{}.",
+                        n + 1,
+                        i.from,
+                        i.channel
+                    )
+                })
+                .collect();
+            if lines.is_empty() {
+                lines.push("No invitations waiting.".into());
+            }
+            lines.push(if auto_join {
+                "Invitations from verified contacts join you at once.".into()
+            } else {
+                "Invitations wait for you to join or decline them.".into()
+            });
+            Err(lines.join("\n"))
+        }
+        Some("join" | "accept") => Ok(Command::AcceptInvitation(pick(words.get(1))?)),
+        Some("decline" | "reject") => Ok(Command::DeclineInvitation(pick(words.get(1))?)),
+        Some("auto") => match words.get(1).map(|w| w.to_lowercase()).as_deref() {
+            Some("on") => Ok(Command::SetAutoJoin(true)),
+            Some("off") => Ok(Command::SetAutoJoin(false)),
+            _ => Err("Type channel invitations auto on, or channel invitations auto off.".into()),
+        },
+        _ => Err("Type channel invitations, then join N, decline N, or auto on or off.".into()),
     }
 }
