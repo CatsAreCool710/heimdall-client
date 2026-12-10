@@ -369,6 +369,9 @@ pub enum Tone {
     Busy,
 }
 
+/// The most tones waiting to play, in seconds.
+const MAX_TONES_SECONDS: usize = 2;
+
 /// One incoming talk turn's audio.
 struct VoiceStream {
     samples: VecDeque<f32>,
@@ -492,7 +495,12 @@ impl Playback {
     /// Plays a tone right away, mixed over any voice.
     pub fn tone(&self, tone: Tone) {
         let samples = make_tone(tone, self.rate);
-        self.shared.lock().tones.extend(samples);
+        let mut p = self.shared.lock();
+        // A flood of turns starting cannot queue tones without end: past
+        // a couple of seconds of them, more are skipped.
+        if p.tones.len() < self.rate as usize * MAX_TONES_SECONDS {
+            p.tones.extend(samples);
+        }
     }
 }
 

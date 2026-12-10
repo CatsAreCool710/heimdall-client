@@ -590,7 +590,9 @@ async fn channel_admins_take_over_set_limits_and_ban() {
 
     // Kim made it, so Kim is its admin; Sam is not.
     sam.send(moderate(Moderate::Show));
-    sam.wait_say("Admins: Kim").await;
+    // "kim" until Sam's app has looked Kim up in the directory.
+    sam.wait(|e| matches!(e, Event::Say(t) if t.to_lowercase().contains("admins: kim")))
+        .await;
     sam.send(moderate(Moderate::TalkLimit(5)));
     sam.wait_say("Only admins of General").await;
 
@@ -1129,4 +1131,116 @@ async fn keys_carry_over_and_logging_out_deletes_them() {
     kim.send(Command::Quit);
     kim.wait(|e| matches!(e, Event::Closed(_))).await;
     assert!(!store.exists(), "keys deleted");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn logging_out_deletes_the_keys_when_the_server_ends_the_session() {
+    let server = start_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("kim.db");
+    // Staying logged in: logging out revokes the saved login, and the
+    // server then ends the session itself, before the app quits.
+    let mut kim = Client::start_with(Login {
+        server: server.to_string(),
+        username: "Kim".into(),
+        secret: Secret::Password(PASSWORD.into()),
+        remember_as: Some("Test desktop".into()),
+        key_store: Some(store.clone()),
+    });
+    kim.wait(|e| matches!(e, Event::Lists { .. })).await;
+    assert!(store.exists());
+    kim.send(Command::Send(ClientMessage::ForgetDevice));
+    kim.wait(|e| matches!(e, Event::Closed(_))).await;
+    assert!(!store.exists(), "keys deleted");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn giving_back_a_temporary_login_keeps_the_keys() {
+    let server = start_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("kim.db");
+    let mut kim = Client::start_with(Login {
+        server: server.to_string(),
+        username: "Kim".into(),
+        secret: Secret::Password(PASSWORD.into()),
+        remember_as: Some("Test terminal".into()),
+        key_store: Some(store.clone()),
+    });
+    let Event::DeviceToken(token) = kim.wait(|e| matches!(e, Event::DeviceToken(_))).await else {
+        unreachable!()
+    };
+    kim.wait(|e| matches!(e, Event::Lists { .. })).await;
+    kim.send(Command::GiveBackLogin);
+    kim.wait_say("This device is logged out").await;
+    // The server ends the session.
+    kim.wait(|e| matches!(e, Event::Closed(_))).await;
+    assert!(store.exists(), "the keys stay");
+
+    // The login itself is gone.
+    let mut again = Client::start_with(Login {
+        server: server.to_string(),
+        username: "Kim".into(),
+        secret: Secret::Token(token),
+        remember_as: None,
+        key_store: None,
+    });
+    again.wait(|e| matches!(e, Event::LoginRefused)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_answered_for_another_account_is_ended() {
+    let server = start_server().await;
+    // The server is for example.org; it is asked for an account elsewhere.
+    let mut c = Client::start(&server, "Kim@example.net", PASSWORD);
+    let event = c
+        .wait(|e| matches!(e, Event::Connected { .. } | Event::Closed(_)))
+        .await;
+    assert!(matches!(event, Event::Closed(_)), "{event:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_contact_back_with_other_keys_is_a_key_change() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    befriend(&mut kim, &mut sam).await;
+    kim.send(Command::SetVerified("Sam".into(), true));
+    kim.wait(|e| matches!(e, Event::Lists { contacts, .. } if contacts.iter().any(|c| c.name == "Sam" && c.verified)))
+        .await;
+
+    // Sam's room is closed (by Sam here; the server could say so of its
+    // own accord), and Kim's list loses him.
+    sam.send(Command::Remove(Target::Contact("Kim".into())));
+    kim.wait_say("Sam removed you as a contact").await;
+    kim.wait(|e| matches!(e, Event::Lists { contacts, .. } if contacts.len() == 1))
+        .await;
+
+    // Then "Sam" comes back with other keys and adds Kim.
+    let mut new_phone = Client::start(&server, "Sam", PASSWORD);
+    new_phone
+        .wait(|e| matches!(e, Event::NeedsLink { .. }))
+        .await;
+    new_phone.send(Command::StartOver);
+    new_phone.wait(|e| *e == Event::Linked).await;
+    sam.wait(|e| matches!(e, Event::Closed(_))).await;
+    new_phone.wait(|e| matches!(e, Event::Lists { .. })).await;
+    new_phone.send(Command::AddContact("Kim".into()));
+
+    // Not taken on trust as someone new: held, as a verified contact's
+    // changed keys are.
+    assert_eq!(
+        kim.wait(|e| matches!(e, Event::KeysChanged { .. })).await,
+        Event::KeysChanged {
+            contact: "Sam".into(),
+            verified: true
+        }
+    );
+    // Added back, Sam is still the verified Sam until Kim accepts the new
+    // keys.
+    kim.send(Command::AddContact("Sam".into()));
+    kim.wait_say("Added Sam").await;
+    kim.wait(|e| matches!(e, Event::Lists { contacts, .. } if contacts.iter().any(|c| c.name == "Sam" && c.verified)))
+        .await;
+    kim.send(Command::AcceptKeys("Sam".into()));
+    kim.wait_say("Accepted Sam's new keys").await;
 }

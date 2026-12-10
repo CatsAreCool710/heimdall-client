@@ -22,6 +22,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
 
@@ -85,7 +86,11 @@ pub(crate) async fn connect(websocket: &str, quic: Option<&QuicDoc>) -> anyhow::
             Err(_) => tracing::info!("no QUIC answer, using the WebSocket (UDP blocked?)"),
         }
     }
-    let (ws, _) = tokio_tungstenite::connect_async(websocket)
+    // Nothing bigger than the protocol allows is taken in.
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_FRAME + 1))
+        .max_frame_size(Some(MAX_FRAME + 1));
+    let (ws, _) = tokio_tungstenite::connect_async_with_config(websocket, Some(config), false)
         .await
         .with_context(|| format!("Could not connect to {websocket}"))?;
     tracing::info!("connected over the WebSocket");
@@ -155,7 +160,10 @@ async fn connect_quic(websocket: &str, doc: &QuicDoc) -> anyhow::Result<Link> {
     let mut transport = quinn::TransportConfig::default();
     transport
         .keep_alive_interval(Some(KEEP_ALIVE))
-        .max_idle_timeout(Some(IDLE.try_into()?));
+        .max_idle_timeout(Some(IDLE.try_into()?))
+        // We open the one stream; the server may not open any.
+        .max_concurrent_bidi_streams(0u32.into())
+        .max_concurrent_uni_streams(0u32.into());
     config.transport_config(Arc::new(transport));
 
     let local: SocketAddr = if addr.is_ipv6() {
@@ -229,6 +237,20 @@ impl Link {
             },
             Link::Quic { conn, inc, .. } => loop {
                 tokio::select! {
+                    // Audio that has arrived goes first: the message ending
+                    // a turn is sent after its audio, and must not be taken
+                    // ahead of it when both are waiting.
+                    biased;
+                    d = conn.read_datagram() => return match d {
+                        Ok(d) => Some(Ok(Frame::Binary(d.to_vec()))),
+                        // The connection is over: closed by the server, or
+                        // broken.
+                        Err(
+                            quinn::ConnectionError::ApplicationClosed(_)
+                            | quinn::ConnectionError::LocallyClosed,
+                        ) => None,
+                        Err(e) => Some(Err(e.to_string())),
+                    },
                     f = inc.next() => return match f? {
                         Ok(f) => match f.split_first() {
                             Some((&FRAME_TEXT, body)) => match std::str::from_utf8(body) {
@@ -239,11 +261,6 @@ impl Link {
                             _ => continue,
                         },
                         Err(e) => Some(Err(e.to_string())),
-                    },
-                    d = conn.read_datagram() => match d {
-                        Ok(d) => return Some(Ok(Frame::Binary(d.to_vec()))),
-                        // The stream reports how it ended.
-                        Err(_) => continue,
                     },
                 }
             },

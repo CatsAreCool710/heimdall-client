@@ -11,7 +11,9 @@ use parking_lot::Mutex;
 use std::time::Duration;
 
 use clap::Parser;
-use heimdall_core::engine::{self, Command, Event, Handle, Login, Secret, describe_status};
+use heimdall_core::engine::{
+    self, Command, Event, Handle, Login, Secret, describe_status, printable,
+};
 use heimdall_core::{links, logs};
 use heimdall_proto::{AdminRequest, ClientMessage, Target, is_echo};
 use rustyline::error::ReadlineError;
@@ -105,8 +107,11 @@ struct State {
 
 type Printer = Arc<Mutex<Box<dyn ExternalPrinter + Send>>>;
 
+/// Prints a line. Text from the server or other people may hold control
+/// characters that would move the cursor or recolour the terminal: they
+/// are taken out.
 fn print(printer: &Printer, text: impl Into<String>) {
-    let text = text.into();
+    let text = printable(&text.into());
     let mut p = printer.lock();
     if p.print(format!("{text}\n")).is_err() {
         println!("{text}");
@@ -285,8 +290,11 @@ fn run(args: Args, saved: &mut Saved) -> anyhow::Result<()> {
         let handle = {
             let state = state.clone();
             let printer = printer.clone();
+            // What is kept goes under the address typed, not the one the
+            // server answers with (the engine checks they agree anyway).
+            let typed = address.clone();
             engine::start(login, move |event| {
-                on_event(event, &state, &printer, &closed_tx);
+                on_event(event, &typed, &state, &printer, &closed_tx);
             })
         };
         *engine.lock() = Some(handle);
@@ -323,7 +331,7 @@ fn run(args: Args, saved: &mut Saved) -> anyhow::Result<()> {
                 }
                 Input::List => list(&state.lock()),
                 Input::Help => println!("{HELP}"),
-                Input::Say(text) => println!("{text}"),
+                Input::Say(text) => println!("{}", printable(&text)),
                 Input::Engine(command) => {
                     if state.lock().connected {
                         send(&engine, command);
@@ -357,6 +365,17 @@ fn run(args: Args, saved: &mut Saved) -> anyhow::Result<()> {
                 Input::Logout => {
                     let address = state.lock().address.clone();
                     if !address.is_empty() && links::saved_token(&address).is_some() {
+                        // This deletes the account's keys on this computer.
+                        match rl.readline(
+                            "Log out for good? This computer's encryption keys for the account are deleted too, so using it here again needs another of your devices or your recovery key. Type yes to go ahead: ",
+                        ) {
+                            Ok(a) if a.trim().eq_ignore_ascii_case("yes") => {}
+                            Ok(_) => {
+                                println!("Still logged in.");
+                                continue;
+                            }
+                            Err(_) => break false,
+                        }
                         send(&engine, Command::Send(ClientMessage::ForgetDevice));
                         links::forget_token(&address);
                     }
@@ -370,18 +389,19 @@ fn run(args: Args, saved: &mut Saved) -> anyhow::Result<()> {
                         break true;
                     }
                 }
-                Input::Quit => {
-                    if temporary {
-                        send(&engine, Command::Send(ClientMessage::ForgetDevice));
-                    }
-                    break false;
-                }
+                Input::Quit => break false,
             }
         };
 
         // --- end of the session -----------------------------------------------
         state.lock().quitting = !again;
         let connected = state.lock().connected;
+        if temporary && connected {
+            // Not to be remembered: the login goes back, however the
+            // session ends. The keys stay, as other logins of the account
+            // on this computer share them.
+            send(&engine, Command::GiveBackLogin);
+        }
         let got_in = state.lock().address.clone();
         *engine.lock() = None;
         if connected {
@@ -408,7 +428,7 @@ fn list(s: &State) {
         } else {
             ""
         };
-        println!("{}. {}{chosen}", i + 1, item.label());
+        println!("{}. {}{chosen}", i + 1, printable(&item.label()));
     }
 }
 
@@ -420,14 +440,17 @@ fn browser_login(rl: &mut DefaultEditor, server: &str, address: &str) -> Option<
     let login = match heimdall_core::oauth::BrowserLogin::start(server, address, &name) {
         Ok(login) => login,
         Err(e) => {
-            println!("Could not log in through the web page: {e:#}.");
+            println!(
+                "Could not log in through the web page: {}.",
+                printable(&format!("{e:#}"))
+            );
             return None;
         }
     };
     println!(
         "Open this address in a browser, on this or any other device. Log in there as {address} and allow the app:"
     );
-    println!("{}", login.url);
+    println!("{}", printable(&login.url));
     let code = match rl.readline("Then type the code the page shows: ") {
         Ok(code) if !code.trim().is_empty() => code,
         _ => return None,
@@ -435,18 +458,26 @@ fn browser_login(rl: &mut DefaultEditor, server: &str, address: &str) -> Option<
     match login.finish(&code) {
         Ok(token) => Some(token),
         Err(e) => {
-            println!("{e:#}.");
+            println!("{}.", printable(&format!("{e:#}")));
             None
         }
     }
 }
 
-/// An event from the engine, on its thread.
-fn on_event(event: Event, state: &Mutex<State>, printer: &Printer, closed: &mpsc::Sender<()>) {
+/// An event from the engine, on its thread. `typed` is the address the
+/// login was for.
+fn on_event(
+    event: Event,
+    typed: &str,
+    state: &Mutex<State>,
+    printer: &Printer,
+    closed: &mpsc::Sender<()>,
+) {
     let say = |text: String| print(printer, text);
     match event {
         Event::DeviceToken(token) => state.lock().new_token = Some(token),
-        Event::Connected { address, server, admin, .. } => {
+        Event::Connected { server, admin, .. } => {
+            let address = typed.to_string();
             let mut s = state.lock();
             s.connected = true;
             s.address = address.clone();
