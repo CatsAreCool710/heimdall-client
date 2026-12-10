@@ -354,6 +354,8 @@ pub enum Event {
     DeviceToken(String),
     /// Our own status, as set from this or another of our devices.
     OwnStatus(Status),
+    /// Server admin rights were given or taken while logged in.
+    AdminChanged(bool),
     /// For admins: sign-up setting, waiting sign-ups and accounts.
     Admin {
         signups: SignupMode,
@@ -1283,6 +1285,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 ChannelInfo {
                     name: name.clone(),
                     online: others as u32 + 1,
+                    admin: self.is_admin_of(name),
                 }
             })
             .collect();
@@ -3473,6 +3476,14 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 });
             }
             ServerMessage::Notice { message } => self.say(one_line(&message, MAX_SERVER_TEXT)),
+            ServerMessage::AdminChanged { admin } => {
+                self.say(if admin {
+                    "You are now a server admin."
+                } else {
+                    "You are no longer a server admin."
+                });
+                self.emit(Event::AdminChanged(admin));
+            }
             ServerMessage::Room { event } => out.extend(self.room_event(event)),
             ServerMessage::Error { message } => {
                 let message = one_line(&message, MAX_SERVER_TEXT);

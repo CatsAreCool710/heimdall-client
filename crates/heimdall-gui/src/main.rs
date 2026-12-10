@@ -286,6 +286,8 @@ struct App {
     /// The WebSocket we are connected to, for the account web page.
     server_url: String,
     admin: Option<AdminView>,
+    /// The Channel menu has its admin commands.
+    channel_admin: bool,
     status: Status,
     /// A device token handed over at login, saved once the address is known.
     new_token: Option<String>,
@@ -303,6 +305,30 @@ impl App {
     fn say(&mut self, text: &str) {
         self.w.activity.append_text(&format!("{text}\n"));
         self.speech.say(text);
+    }
+
+    /// Builds the menu bar for what this account may do now.
+    fn refresh_menus(&mut self) {
+        self.channel_admin = self.selected_channel_admin();
+        build_menus(
+            &self.w.frame,
+            self.speech.enabled,
+            self.admin.is_some(),
+            self.channel_admin,
+            &self.status,
+        );
+    }
+
+    fn selected_channel_admin(&self) -> bool {
+        self.logged_in() && matches!(self.selected(), Some(Item::Channel(c)) if c.admin)
+    }
+
+    /// The selection moved, or the lists changed: the Channel menu offers
+    /// admin commands only for a channel this device administers.
+    fn selection_changed(&mut self) {
+        if self.selected_channel_admin() != self.channel_admin {
+            self.refresh_menus();
+        }
     }
 
     fn logged_in(&self) -> bool {
@@ -520,7 +546,7 @@ impl App {
                 }
                 self.admin = admin.then(AdminView::default);
                 self.status = Status::default();
-                build_menus(&self.w.frame, self.speech.enabled, admin, &self.status);
+                self.refresh_menus();
                 self.w
                     .frame
                     .set_title(&format!("Heimdall - {}", self.address));
@@ -556,7 +582,16 @@ impl App {
                     accounts,
                 });
             }
-            Event::Lists { channels, contacts } => self.set_lists(channels, contacts),
+            Event::Lists { channels, contacts } => {
+                self.set_lists(channels, contacts);
+                self.selection_changed();
+            }
+            Event::AdminChanged(admin) => {
+                if admin != self.admin.is_some() {
+                    self.admin = admin.then(AdminView::default);
+                    self.refresh_menus();
+                }
+            }
             Event::Say(text) => self.say(&text),
             Event::Talking(on) => {
                 self.talking = on;
@@ -599,12 +634,8 @@ impl App {
         self.show_talking();
         self.items.clear();
         self.w.list.clear();
-        build_menus(
-            &self.w.frame,
-            self.speech.enabled,
-            false,
-            &Status::default(),
-        );
+        self.status = Status::default();
+        self.refresh_menus();
         self.w.frame.set_title("Heimdall");
         self.w.book.set_selection(0);
         self.w.login_button.enable(true);
@@ -1465,7 +1496,10 @@ fn check_log_level(frame: &Frame) {
 }
 
 /// Builds the menu bar. The Admin menu is only there for admins.
-fn build_menus(frame: &Frame, speak: bool, admin: bool, status: &Status) {
+/// The menu bar. Admin items are there only for what this account may do:
+/// the Admin menu for server admins, and the Channel menu's admin commands
+/// when the selected channel is one this device administers.
+fn build_menus(frame: &Frame, speak: bool, admin: bool, channel_admin: bool, status: &Status) {
     let file = Menu::builder()
         .append_item(
             ID_ACCOUNT_PAGE,
@@ -1517,49 +1551,51 @@ fn build_menus(frame: &Frame, speak: bool, admin: bool, status: &Status) {
             "Hear only the selected conversation; again to hear them all",
         )
         .build();
-    let channel = Menu::builder()
-        .append_item(
-            ID_CH_INFO,
-            "Channel &info\tCtrl+I",
-            "Admins, rules and bans of the selected channel",
-        )
-        .append_separator()
-        .append_item(
-            ID_CH_LIMIT,
-            "Longest &turn...",
-            "Admins: how long a turn may last in the selected channel",
-        )
-        .append_item(
-            ID_CH_KICK,
-            "&Kick someone...",
-            "Admins: put someone out of the selected channel; they can come back",
-        )
-        .append_item(
-            ID_CH_BAN,
-            "&Ban someone...",
-            "Admins: put someone out of the selected channel and keep them out",
-        )
-        .append_item(
-            ID_CH_UNBAN,
-            "&Unban someone...",
-            "Admins: let someone back in",
-        )
-        .append_item(
-            ID_CH_ADMIN,
-            "Make someone an &admin...",
-            "Admins: give someone admin rights in the selected channel",
-        )
-        .append_item(
-            ID_CH_UNADMIN,
-            "&Remove an admin...",
-            "Admins: take someone's admin rights; the admin key changes",
-        )
-        .append_item(
-            ID_CH_SERVERS,
-            "Which &servers may join...",
-            "Admins: anyone, only some servers' accounts, or all but some",
-        )
-        .build();
+    let mut channel = Menu::builder().append_item(
+        ID_CH_INFO,
+        "Channel &info\tCtrl+I",
+        "Admins, rules and bans of the selected channel",
+    );
+    if channel_admin {
+        channel = channel
+            .append_separator()
+            .append_item(
+                ID_CH_LIMIT,
+                "Longest &turn...",
+                "Admins: how long a turn may last in the selected channel",
+            )
+            .append_item(
+                ID_CH_KICK,
+                "&Kick someone...",
+                "Admins: put someone out of the selected channel; they can come back",
+            )
+            .append_item(
+                ID_CH_BAN,
+                "&Ban someone...",
+                "Admins: put someone out of the selected channel and keep them out",
+            )
+            .append_item(
+                ID_CH_UNBAN,
+                "&Unban someone...",
+                "Admins: let someone back in",
+            )
+            .append_item(
+                ID_CH_ADMIN,
+                "Make someone an &admin...",
+                "Admins: give someone admin rights in the selected channel",
+            )
+            .append_item(
+                ID_CH_UNADMIN,
+                "&Remove an admin...",
+                "Admins: take someone's admin rights; the admin key changes",
+            )
+            .append_item(
+                ID_CH_SERVERS,
+                "Which &servers may join...",
+                "Admins: anyone, only some servers' accounts, or all but some",
+            );
+    }
+    let channel = channel.build();
     let lists = Menu::builder()
         .append_item(ID_NEW_CHANNEL, "&New channel...\tCtrl+N", "Make a channel")
         .append_item(
@@ -1900,7 +1936,7 @@ fn main() {
             .with_size(Size::new(560, 640))
             .build();
         wxdragon::app::set_top_window(&frame);
-        build_menus(&frame, speak, false, &Status::default());
+        build_menus(&frame, speak, false, false, &Status::default());
 
         let book = SimpleBook::builder(&frame).build();
 
@@ -2021,6 +2057,7 @@ fn main() {
             address: String::new(),
             server_url: String::new(),
             admin: None,
+            channel_admin: false,
             status: Status::default(),
             new_token: None,
             saved_login: None,
@@ -2086,6 +2123,17 @@ fn main() {
         });
         if ipc.create(&service) {
             Box::leak(Box::new(ipc));
+        }
+
+        // The Channel menu follows the selection: admin commands only for
+        // a channel this device administers.
+        {
+            let app = app.clone();
+            list.on_selection_changed(move |_| {
+                if let Ok(mut a) = app.try_borrow_mut() {
+                    a.selection_changed();
+                }
+            });
         }
 
         // Logging in.

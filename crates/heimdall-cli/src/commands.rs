@@ -106,6 +106,16 @@ Server admins: admin shows sign-ups and accounts. signups closed, approval or op
 Sounds: sounds lists the sound packs. sounds NAME uses one; sounds built-in goes back to the built-in sounds. sounds new NAME makes a pack from the built-in sounds, to change. sounds play plays them all.
 Other: log off, normal or detailed. login after a disconnect. logout forgets this computer's login and its keys for the account, after asking. quit, or F10.";
 
+/// The help, with the admin commands only for those who may use them: the
+/// server's for its admins, channels' for admins of at least one.
+pub fn help(server_admin: bool, channel_admin: bool) -> String {
+    HELP.lines()
+        .filter(|l| channel_admin || !l.starts_with("Channel admins:"))
+        .filter(|l| server_admin || !l.starts_with("Server admins:"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Reads one line.
 pub fn parse(line: &str, ctx: &Context) -> Input {
     let line = line.trim();
@@ -377,15 +387,27 @@ fn or_list<'a>(names: impl Iterator<Item = &'a str>) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn help_shows_admin_commands_only_to_admins() {
+        let plain = help(false, false);
+        assert!(!plain.contains("Server admins:") && !plain.contains("Channel admins:"));
+        assert!(plain.contains("Talking:") && plain.contains("Other:"));
+        assert!(help(false, true).contains("Channel admins:"));
+        assert!(!help(false, true).contains("Server admins:"));
+        assert!(help(true, false).contains("Server admins:"));
+    }
+
     fn items() -> Vec<Item> {
         vec![
             Item::Channel(ChannelInfo {
                 name: "Lobby".into(),
                 online: 2,
+                admin: false,
             }),
             Item::Channel(ChannelInfo {
                 name: "Lab".into(),
                 online: 0,
+                admin: false,
             }),
             Item::Contact(ContactInfo {
                 name: "Echo".into(),

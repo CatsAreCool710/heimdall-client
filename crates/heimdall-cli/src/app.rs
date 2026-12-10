@@ -23,7 +23,7 @@ use rustyline::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::commands::{self, Context, HELP, Input, Item};
+use crate::commands::{self, Context, Input, Item};
 
 /// Heimdall push-to-talk in a terminal.
 #[derive(Parser, Debug)]
@@ -99,6 +99,8 @@ struct State {
     refused: bool,
     /// Show the admin state when it comes, as it was asked for.
     show_admin: bool,
+    /// A server admin, as of the last word from the server.
+    admin: bool,
     pending_seen: HashSet<String>,
     lists_seen: bool,
     /// The user is leaving: no hint to log in again.
@@ -341,7 +343,14 @@ fn run(args: Args, saved: &mut Saved) -> anyhow::Result<()> {
                     state.lock().current = Some(target);
                 }
                 Input::List => list(&state.lock()),
-                Input::Help => println!("{HELP}"),
+                Input::Help => {
+                    let s = state.lock();
+                    let channel_admin = s
+                        .items
+                        .iter()
+                        .any(|i| matches!(i, Item::Channel(c) if c.admin));
+                    println!("{}", commands::help(s.admin, channel_admin));
+                }
                 Input::Sounds(arg) => println!("{}", printable(&sounds::command(&arg))),
                 Input::Say(text) => println!("{}", printable(&text)),
                 Input::Engine(command) => {
@@ -492,6 +501,7 @@ fn on_event(
             let address = typed.to_string();
             let mut s = state.lock();
             s.connected = true;
+            s.admin = admin;
             s.address = address.clone();
             if let Some(token) = s.new_token.take()
                 && s.remember
@@ -512,6 +522,13 @@ fn on_event(
             }
         }
         Event::OwnStatus(status) => say(format!("Your status: {}.", describe_status(&status))),
+        // The engine has said it; help lists the commands from now on.
+        Event::AdminChanged(admin) => {
+            state.lock().admin = admin;
+            if admin {
+                say("Type admin for server administration.".into());
+            }
+        }
         Event::Admin {
             signups,
             pending,

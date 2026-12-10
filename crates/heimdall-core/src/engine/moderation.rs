@@ -120,6 +120,20 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         Some(ChannelAdmin::from_bytes(&bytes))
     }
 
+    /// Whether this device is an admin of `channel`: it holds an admin key,
+    /// and it is the channel's current one (or the channel's state has
+    /// not come yet).
+    pub(super) fn is_admin_of(&self, channel: &str) -> bool {
+        let Some(mine) = self.admin_of(channel) else {
+            return false;
+        };
+        let id = self.channel_id(channel);
+        match self.rooms.get(&id).and_then(|r| r.channel.as_ref()) {
+            Some(c) => c.admin_key.as_ref().is_none_or(|k| *k == mine.public()),
+            None => true,
+        }
+    }
+
     /// The rules this device trusts for the room, if it is a channel's.
     pub(super) fn channel_rules(&self, id: &str) -> Option<Policy> {
         self.rooms.get(id)?.channel.as_ref()?.rules.clone()
@@ -261,6 +275,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 *at = (*at).max(version);
             }));
         }
+        let was_admin = self.is_admin_of(&name);
         if let Some(r) = self.rooms.get_mut(id) {
             r.channel = Some(super::moderation::ChannelInfo {
                 admin_key: admin_key.clone(),
@@ -296,6 +311,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
         // New rules may rule members out.
         out.extend(self.tidy(id));
+        // The lists say which channels we admin.
+        if self.is_admin_of(&name) != was_admin {
+            self.lists_changed();
+        }
         out
     }
 

@@ -636,6 +636,28 @@ async fn channel_admins_take_over_set_limits_and_ban() {
     sam.wait_say("You are not allowed in General").await;
 }
 
+/// Waits until `client` has both said `text` and listed `channel` with
+/// `admin` as its admin flag, in either order.
+async fn wait_say_and_admin(client: &mut Client, text: &str, channel: &str, admin: bool) {
+    let text = text.to_lowercase();
+    let (mut said, mut listed) = (false, false);
+    while !(said && listed) {
+        let event = client
+            .wait(|e| match e {
+                Event::Say(t) => t.to_lowercase().contains(&text),
+                Event::Lists { channels, .. } => channels
+                    .iter()
+                    .any(|c| c.name == channel && c.admin == admin),
+                _ => false,
+            })
+            .await;
+        match event {
+            Event::Say(_) => said = true,
+            _ => listed = true,
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn channel_admin_rights_are_handed_on_and_taken() {
     let server = start_server().await;
@@ -656,13 +678,14 @@ async fn channel_admin_rights_are_handed_on_and_taken() {
         kim.send(moderate(Moderate::MakeAdmin("Sam".into())));
         kim.wait_say("Made Sam").await;
     }
-    sam.wait_say("made you an admin of General").await;
+    // The lists say Sam is an admin now, for the app's admin commands.
+    wait_say_and_admin(&mut sam, "made you an admin of General", "General", true).await;
     sam.send(moderate(Moderate::TalkLimit(7)));
     kim.wait_say("can now be up to 7 seconds").await;
 
     // Taken back: the admin key changes, and Sam's stops working.
     kim.send(moderate(Moderate::RemoveAdmin("Sam".into())));
-    sam.wait_say("no longer an admin of General").await;
+    wait_say_and_admin(&mut sam, "no longer an admin of General", "General", false).await;
     sam.send(moderate(Moderate::TalkLimit(9)));
     sam.wait_say("Only admins of General").await;
     // Kim's new key works.
