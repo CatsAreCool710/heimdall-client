@@ -7,7 +7,7 @@
 //! here, by every member: anyone they rule out is taken out of the
 //! encrypted group.
 
-use heimdall_e2ee::{ChannelAdmin, Invite, RoomKey};
+use heimdall_e2ee::{ChannelAdmin, Invite};
 use heimdall_proto::moderation::{ChannelState, Domains, Policy};
 use heimdall_proto::{RoomRequest, from_b64, to_b64};
 
@@ -43,7 +43,8 @@ pub(super) enum RuleChange {
     RemoveAdmin(String),
     Domains(Domains),
     History(heimdall_proto::Retention),
-    Welcome(String),
+    /// The hash of the sealed welcome message, or none.
+    Welcome(Option<Vec<u8>>),
 }
 
 impl RuleChange {
@@ -67,7 +68,7 @@ impl RuleChange {
             }
             RuleChange::Domains(domains) => p.domains = domains.clone(),
             RuleChange::History(r) => p.history = Some(*r),
-            RuleChange::Welcome(text) => p.welcome = text.clone(),
+            RuleChange::Welcome(hash) => p.welcome = hash.clone(),
         }
     }
 }
@@ -114,7 +115,7 @@ pub enum Moderate {
 
 impl<M: Mic, S: Speaker> Session<'_, M, S> {
     pub(super) fn channel_id(&self, channel: &str) -> String {
-        RoomKey::for_channel(channel, &self.domain).id()
+        self.channel_room(channel).id()
     }
 
     fn channel_key(channel: &str) -> String {
@@ -340,12 +341,14 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         if self.is_admin_of(&name) != was_admin {
             self.lists_changed();
         }
+        // The rules may pin a new welcome message, or none.
+        out.extend(self.check_welcome(id));
         out
     }
 
     /// Changes the rules of a channel this device is an admin of: sends
     /// them now, or once the change before it is taken.
-    fn publish(&mut self, id: &str, change: RuleChange) -> Vec<Out> {
+    pub(super) fn publish(&mut self, id: &str, change: RuleChange) -> Vec<Out> {
         self.pending_rules
             .entry(id.to_string())
             .or_default()
@@ -377,6 +380,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             return Vec::new();
         }
         rules.version += 1;
+        // Made invite-only or not, and it stays so.
+        let private = self.private_room(id);
+        let Some(pending) = self.pending_rules.get_mut(id) else {
+            return Vec::new();
+        };
+        rules.private = private;
         for change in &pending.changes {
             change.apply(&mut rules);
         }
@@ -489,7 +498,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         self.say(format!(
             "You are not allowed in {name}: banned, or your server is not allowed there. It was taken off your channels."
         ));
-        self.edit(move |v| v.channels.retain(|c| !c.eq_ignore_ascii_case(&name)))
+        self.edit(move |v| {
+            v.channels.retain(|c| !c.eq_ignore_ascii_case(&name));
+            v.private_channels.remove(&heimdall_proto::name_key(&name));
+        })
     }
 
     /// An invitation that hands us a channel's admin key.
@@ -500,7 +512,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             return Vec::new();
         };
         let channel = grant.channel.clone();
-        if RoomKey::for_channel(&channel, &self.domain).to_bytes() != room_key {
+        if self.channel_room(&channel).to_bytes() != room_key {
             tracing::warn!("an admin key for a channel that does not match its name");
             return Vec::new();
         }
@@ -536,13 +548,16 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         let Some(secret) = self.keys.secret() else {
             return Vec::new();
         };
-        let room_key = RoomKey::for_channel(channel, &self.domain).to_bytes();
+        let room_key = self.channel_room(channel).to_bytes();
+        // For an invite-only channel the name goes too, so they can join.
+        let private = self.is_private(channel).then_some(channel);
         match secret.invite(
             &self.address,
             address,
             &identity,
             &room_key,
             Some((channel, &admin.to_bytes())),
+            private,
         ) {
             Ok(data) => vec![room(RoomRequest::Deliver {
                 to: address.to_string(),
@@ -693,15 +708,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 ));
                 self.publish(&id, RuleChange::History(retention))
             }
-            Moderate::Welcome(text) => {
-                let text = super::one_line(&text, heimdall_proto::MAX_ANNOUNCEMENT_CHARS);
-                self.say(if text.is_empty() {
-                    format!("{channel} has no welcome message now.")
-                } else {
-                    format!("People joining {channel} are now told: {text}")
-                });
-                self.publish(&id, RuleChange::Welcome(text))
-            }
+            Moderate::Welcome(text) => self.set_welcome(channel, &id, text, &admin, &challenge),
         }
     }
 
@@ -787,12 +794,14 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 Domains::Allow(l) => parts.push(format!("Only accounts of {}.", l.join(", "))),
                 Domains::Block(l) => parts.push(format!("Not accounts of {}.", l.join(", "))),
             }
-            if !r.welcome.is_empty() {
-                parts.push(format!(
-                    "Welcome message: {}",
-                    super::one_line(&r.welcome, heimdall_proto::MAX_ANNOUNCEMENT_CHARS)
-                ));
-            }
+        }
+        if let Some(text) = self.welcome_text(id) {
+            parts.push(format!("Welcome message: {text}"));
+        }
+        if self.is_private(channel) {
+            parts.push(
+                "Invite-only: members invite others, and the server does not know its name.".into(),
+            );
         }
         if let Some(r) = self.rooms.get(id) {
             parts.push(format!(

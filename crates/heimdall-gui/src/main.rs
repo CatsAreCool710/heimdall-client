@@ -89,6 +89,7 @@ const ID_H_COPY: i32 = 1058;
 const ID_H_HEARD: i32 = 1059;
 const ID_H_DELETE: i32 = 1060;
 const ID_H_DELETE_ALL: i32 = 1061;
+const ID_CH_INVITE: i32 = 1062;
 const ID_LOG_OFF: i32 = 1025;
 const ID_LOG_NORMAL: i32 = 1026;
 const ID_LOG_DETAILED: i32 = 1027;
@@ -102,7 +103,7 @@ const IPC_SHOW: &str = "show";
 /// The keys help, after the line about the talk key.
 const KEYS_HELP: &str = "Ctrl+T starts talking, and Ctrl+T again stops, from anywhere in the window.\n\
 Ctrl+E selects Echo, the test contact that plays back what you say.\n\
-Ctrl+N makes a new channel. Ctrl+Shift+A adds an existing channel. Ctrl+K adds a contact.\n\
+Ctrl+N makes a new channel, public or invite-only. Ctrl+Shift+A adds an existing channel. Ctrl+K adds a contact. Ctrl+Shift+I invites a contact to the selected invite-only channel.\n\
 Ctrl+D removes the selected conversation. Ctrl+W says who is online in the selected channel.\n\
 Ctrl+Shift+V shows the safety words to compare with the selected contact, to verify them.\n\
 Ctrl+M writes a message to the selected conversation. Ctrl+G nudges the selected contact, or the selected channel for its admins.\n\
@@ -241,7 +242,12 @@ impl Item {
                     1 => "1 online".to_string(),
                     n => format!("{n} online"),
                 };
-                format!("{}: channel, {online}", c.name)
+                let kind = if c.private {
+                    "invite-only channel"
+                } else {
+                    "channel"
+                };
+                format!("{}: {kind}, {online}", c.name)
             }
             Item::Contact(c) if is_echo(&c.name) => {
                 format!("{}: test contact, plays back what you say", c.name)
@@ -314,6 +320,8 @@ struct App {
     admin: Option<AdminView>,
     /// The Channel menu has its admin commands.
     channel_admin: bool,
+    /// The Channel menu has Invite, for an invite-only channel.
+    channel_private: bool,
     status: Status,
     /// A device token handed over at login, saved once the address is known.
     new_token: Option<String>,
@@ -350,12 +358,14 @@ impl App {
     /// Builds the menu bar for what this account may do now.
     fn refresh_menus(&mut self) {
         self.channel_admin = self.selected_channel_admin();
+        self.channel_private = self.selected_channel_private();
         build_menus(
             &self.w.frame,
             self.speech.enabled,
             self.read_messages,
             self.admin.is_some(),
             self.channel_admin,
+            self.channel_private,
             &self.status,
         );
     }
@@ -364,10 +374,16 @@ impl App {
         self.logged_in() && matches!(self.selected(), Some(Item::Channel(c)) if c.admin)
     }
 
+    fn selected_channel_private(&self) -> bool {
+        self.logged_in() && matches!(self.selected(), Some(Item::Channel(c)) if c.private)
+    }
+
     /// The selection moved, or the lists changed: the Channel menu offers
     /// admin commands only for a channel this device administers.
     fn selection_changed(&mut self) {
-        if self.selected_channel_admin() != self.channel_admin {
+        if self.selected_channel_admin() != self.channel_admin
+            || self.selected_channel_private() != self.channel_private
+        {
             self.refresh_menus();
         }
         if self.logged_in() {
@@ -1112,8 +1128,34 @@ fn action(app: &Shared, id: i32) {
         }
         ID_ECHO => app.borrow_mut().select_echo(),
         ID_NEW_CHANNEL => {
-            if let Some(name) = ask(&frame, "Name of the new channel:", "New channel") {
-                app.borrow().send(Command::CreateChannel(name));
+            let Some(name) = ask(&frame, "Name of the new channel:", "New channel") else {
+                return;
+            };
+            let kinds = [
+                "Public: anyone on the server can find it by its name and join".to_string(),
+                "Invite only: only people its members invite can join, and the server does not know its name".to_string(),
+            ];
+            match choose(&frame, "Who can join it?", "New channel", &kinds, 0) {
+                Some(0) => app.borrow().send(Command::CreateChannel(name)),
+                Some(_) => app.borrow().send(Command::CreatePrivateChannel(name)),
+                None => {}
+            }
+        }
+        ID_CH_INVITE => {
+            let selected = app.borrow().selected().cloned();
+            let Some(Item::Channel(c)) = selected else {
+                app.borrow_mut().say("Select a channel first.");
+                return;
+            };
+            let question = format!(
+                "Who to invite to {}? A contact's name, or name@server.",
+                c.name
+            );
+            if let Some(who) = ask(&frame, &question, "Invite") {
+                app.borrow().send(Command::InviteToChannel {
+                    channel: c.name,
+                    who,
+                });
             }
         }
         ID_ADD_CHANNEL => {
@@ -1970,6 +2012,7 @@ fn build_menus(
     read_messages: bool,
     admin: bool,
     channel_admin: bool,
+    channel_private: bool,
     status: &Status,
 ) {
     let file = Menu::builder()
@@ -2059,6 +2102,13 @@ fn build_menus(
         "Channel &info\tCtrl+I",
         "Admins, rules and bans of the selected channel",
     );
+    if channel_private {
+        channel = channel.append_item(
+            ID_CH_INVITE,
+            "Invite some&one...\tCtrl+Shift+I",
+            "Invite a contact to the selected invite-only channel",
+        );
+    }
     if channel_admin {
         channel = channel
             .append_separator()
@@ -2487,6 +2537,7 @@ fn main() {
             read_messages,
             false,
             false,
+            false,
             &Status::default(),
         );
 
@@ -2618,6 +2669,7 @@ fn main() {
             server_url: String::new(),
             admin: None,
             channel_admin: false,
+            channel_private: false,
             status: Status::default(),
             new_token: None,
             saved_login: None,

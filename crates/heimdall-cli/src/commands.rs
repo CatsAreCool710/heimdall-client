@@ -39,7 +39,12 @@ impl Item {
                     1 => "1 online".to_string(),
                     n => format!("{n} online"),
                 };
-                format!("{}: channel, {online}", c.name)
+                let kind = if c.private {
+                    "invite-only channel"
+                } else {
+                    "channel"
+                };
+                format!("{}: {kind}, {online}", c.name)
             }
             Item::Contact(c) if is_echo(&c.name) => {
                 format!("{}: test contact, plays back what you say", c.name)
@@ -99,6 +104,7 @@ pub const HELP: &str = "\
 Talking: F1, or Enter on an empty line, starts talking to the chosen conversation; press again to stop. stop also stops.
 Conversations: list (or l) numbers them. go NAME or go NUMBER chooses one; a name can be shortened.
   join CHANNEL, create CHANNEL, add CONTACT, remove [NAME], who [CHANNEL].
+  create private CHANNEL makes an invite-only channel. invite NAME [to CHANNEL] invites a contact to one.
   solo [NAME] hears only that conversation; solo off hears them all.
 Messages: msg TEXT writes to the chosen conversation; msg NAME: TEXT to another. nudge [NAME] gets a contact's attention, or a channel's for its admins.
 History: history [NAME] shows what this device kept. missed says where turns wait. play [NAME] plays the missed turns; play again repeats the last; play stop stops.
@@ -144,7 +150,24 @@ pub fn parse(line: &str, ctx: &Context) -> Input {
             Err(e) => Input::Say(e),
         },
         "join" if !rest.is_empty() => Input::Engine(Command::AddChannel(rest.to_string())),
+        "create" if rest.to_lowercase().starts_with("private ") => Input::Engine(
+            Command::CreatePrivateChannel(rest["private ".len()..].trim().to_string()),
+        ),
         "create" if !rest.is_empty() => Input::Engine(Command::CreateChannel(rest.to_string())),
+        "invite" if !rest.is_empty() => {
+            let (who, to) = match rest.to_lowercase().rfind(" to ") {
+                Some(at) => (rest[..at].trim(), rest[at + 4..].trim()),
+                None => (rest, ""),
+            };
+            match channel(to, ctx) {
+                Ok(channel) => Input::Engine(Command::InviteToChannel {
+                    channel,
+                    who: who.to_string(),
+                }),
+                Err(e) => Input::Say(e),
+            }
+        }
+        "invite" => need("a contact's name, and to CHANNEL unless a channel is chosen"),
         "add" if !rest.is_empty() => Input::Engine(Command::AddContact(rest.to_string())),
         "join" | "create" => need("the channel's name"),
         "add" => need("their address"),
@@ -516,11 +539,13 @@ mod tests {
                 name: "Lobby".into(),
                 online: 2,
                 admin: false,
+                private: false,
             }),
             Item::Channel(ChannelInfo {
                 name: "Lab".into(),
                 online: 0,
                 admin: false,
+                private: true,
             }),
             Item::Contact(ContactInfo {
                 name: "Echo".into(),
@@ -734,7 +759,7 @@ mod tests {
     fn labels_read_like_the_desktop_app() {
         let items = items();
         assert_eq!(items[0].label(), "Lobby: channel, 2 online");
-        assert_eq!(items[1].label(), "Lab: channel, nobody online");
+        assert_eq!(items[1].label(), "Lab: invite-only channel, nobody online");
         assert_eq!(
             items[2].label(),
             "Echo: test contact, plays back what you say"

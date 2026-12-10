@@ -636,6 +636,65 @@ async fn channel_admins_take_over_set_limits_and_ban() {
     sam.wait_say("You are not allowed in General").await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn invite_only_channels_and_their_sealed_welcome() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    befriend(&mut kim, &mut sam).await;
+
+    kim.send(Command::CreatePrivateChannel("Book club".into()));
+    kim.wait_say("Created the invite-only channel Book club")
+        .await;
+    let club = Target::Channel("Book club".into());
+    kim.wait(|e| *e == Event::Secured(club.clone())).await;
+    kim.wait(|e| matches!(e, Event::Lists { channels, .. } if channels.iter().any(|c| c.name == "Book club" && c.private && c.admin)))
+        .await;
+    // Rules first, then the welcome sealed with them.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    kim.send(Command::Moderate {
+        channel: "Book club".into(),
+        what: Moderate::Welcome("One chapter a week, no spoilers.".into()),
+    });
+    kim.wait_say("People joining Book club are now told").await;
+
+    // Nobody finds it by its name.
+    sam.send(Command::AddChannel("Book club".into()));
+    sam.wait_say("There is no channel called Book club").await;
+
+    // Invited, Sam joins and reads the welcome Kim's device sealed again
+    // for the group with Sam in it.
+    kim.send(Command::InviteToChannel {
+        channel: "Book club".into(),
+        who: "Sam".into(),
+    });
+    kim.wait_say("Invited Sam to Book club").await;
+    sam.wait_say("Kim added you to the invite-only channel Book club")
+        .await;
+    sam.wait(|e| *e == Event::Secured(club.clone())).await;
+    sam.wait_say("Welcome to Book club: One chapter a week, no spoilers.")
+        .await;
+    sam.send(Command::Moderate {
+        channel: "Book club".into(),
+        what: Moderate::Show,
+    });
+    sam.wait_say("Welcome message: One chapter a week").await;
+
+    // A member talks there like in any channel.
+    sam.send(Command::TalkStart(club.clone()));
+    kim.wait_say("Sam talking in Book club").await;
+    sam.send(Command::TalkStop);
+    kim.wait_say("Sam done").await;
+
+    // A changed welcome reaches the members.
+    kim.send(Command::Moderate {
+        channel: "Book club".into(),
+        what: Moderate::Welcome("Two chapters this week.".into()),
+    });
+    sam.wait_say("New welcome message in Book club: Two chapters this week.")
+        .await;
+}
+
 /// Waits until `client` has both said `text` and listed `channel` with
 /// `admin` as its admin flag, in either order.
 async fn wait_say_and_admin(client: &mut Client, text: &str, channel: &str, admin: bool) {

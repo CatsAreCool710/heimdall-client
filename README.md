@@ -124,6 +124,8 @@ its login back when you quit.
   another; incoming messages print as lines. `nudge [NAME]`.
 - `history [NAME]`, `missed`, `play [NAME]`, `play again`, `play stop`,
   `clear [NAME]` or `clear all`, `keep [NAME] DAYS HOURS`.
+- `create private NAME` makes an invite-only channel; `invite NAME [to
+  CHANNEL]` invites a contact to one.
 - `help` lists the rest: adding channels and contacts, status, safety
   words, linking devices, recovery keys, channel moderation (`mod`) and
   server administration (`admin`, `signups`, `approve`, `announce`,
@@ -182,8 +184,10 @@ said.
   F10) are turned down. Talking stops by itself, and says so, when the
   window loses focus (another window, minimising, a dialog opening), and a
   held talk key's turn stops when a menu opens.
-- Ctrl+E selects Echo. Ctrl+N new channel, Ctrl+Shift+A add a channel,
-  Ctrl+K add a contact, Ctrl+D remove, Ctrl+W who is online.
+- Ctrl+E selects Echo. Ctrl+N new channel (public or invite-only),
+  Ctrl+Shift+A add a channel, Ctrl+K add a contact, Ctrl+D remove, Ctrl+W
+  who is online. Ctrl+Shift+I invites a contact to the selected
+  invite-only channel.
 - Ctrl+Shift+V shows the safety words for the selected contact, to verify
   them. Ctrl+Shift+L links a new device with the code it shows.
 - Ctrl+1, Ctrl+2 and Ctrl+3 set your status to available, away or busy;
@@ -220,6 +224,11 @@ said.
   servers' accounts may join, how long its history is kept, and its
   welcome message. An admin who talks while someone else is
   talking takes the floor.
+- Invite-only channels: only people their members invite can join, and
+  the server does not know their names. An invitation is taken only from
+  a contact you added. Welcome messages are sealed for members in every
+  channel; you hear one when you first join, and Channel info reads it
+  again.
 - F1 lists the keys. Ctrl+L logs out, Ctrl+Q quits.
 
 Your address, and the server if you gave one, are remembered for next time.

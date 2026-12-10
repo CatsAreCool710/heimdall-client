@@ -36,6 +36,7 @@ use crate::audio::Tone;
 use crate::history::{History, HistoryItem, Limits};
 use crate::transport::{self, Frame, QuicDoc};
 
+mod channels;
 mod messages;
 mod moderation;
 pub use moderation::Moderate;
@@ -281,6 +282,14 @@ pub enum Command {
     AddChannel(String),
     /// Make a new channel and add it.
     CreateChannel(String),
+    /// Make a new invite-only channel and add it: only those invited can
+    /// join, and the server does not know its name.
+    CreatePrivateChannel(String),
+    /// Invite someone to an invite-only channel.
+    InviteToChannel {
+        channel: String,
+        who: String,
+    },
     /// Add someone as a contact, or add back someone who added us.
     AddContact(String),
     /// Take a channel or contact off the list. A contact's conversation is
@@ -751,6 +760,9 @@ struct Vault {
     /// leave out a ban, on another device or after a restart.
     #[serde(default)]
     rules_versions: std::collections::BTreeMap<String, u64>,
+    /// Invite-only channels' room keys, base64, by channel (lower case).
+    #[serde(default)]
+    private_channels: std::collections::BTreeMap<String, String>,
 }
 
 /// What is kept of a contact taken off the list.
@@ -868,6 +880,9 @@ struct Room {
     /// Asked the server for what was said since this device last caught
     /// up.
     caught_up: bool,
+    /// The server's sealed copy of a channel's welcome message: its epoch
+    /// and bytes.
+    welcome: Option<(u64, Vec<u8>)>,
 }
 
 impl Room {
@@ -1009,6 +1024,8 @@ struct Session<'a, M: Mic, S: Speaker> {
     channel_asks: HashMap<String, bool>,
     /// Admin keys of channels asked to be made, until the server answers.
     creating: HashMap<String, heimdall_e2ee::ChannelAdmin>,
+    /// Invite-only channels asked for, by room: name, key and admin key.
+    creating_private: HashMap<String, (String, RoomKey, heimdall_e2ee::ChannelAdmin)>,
     /// Channel rule changes this device made that the server has not
     /// taken yet, by room.
     pending_rules: HashMap<String, moderation::PendingRules>,
@@ -1207,6 +1224,7 @@ async fn session<M: Mic, S: Speaker>(
         adding: HashSet::new(),
         channel_asks: HashMap::new(),
         creating: HashMap::new(),
+        creating_private: HashMap::new(),
         pending_rules: HashMap::new(),
         solo: None,
         inbox: Vec::new(),
@@ -1447,7 +1465,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             .channels
             .iter()
             .map(|name| {
-                let id = RoomKey::for_channel(name, &self.domain).id();
+                let id = self.channel_room(name).id();
                 let others = self
                     .here(&id)
                     .iter()
@@ -1457,6 +1475,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     name: name.clone(),
                     online: others as u32 + 1,
                     admin: self.is_admin_of(name),
+                    private: self.is_private(name),
                 }
             })
             .collect();
@@ -1636,7 +1655,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             .iter()
             .map(|name| {
                 (
-                    RoomKey::for_channel(name, &self.domain),
+                    self.channel_room(name),
                     Target::Channel(name.clone()),
                     false,
                 )
@@ -1695,6 +1714,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     retention: Retention::NONE,
                     last: 0,
                     caught_up: false,
+                    welcome: None,
                 },
             );
             out.extend(self.open_room(&id));
@@ -1868,6 +1888,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             self.lists_changed();
             out.extend(self.catch_up(id));
         }
+        // The group may have moved on: the welcome message is sealed again.
+        out.extend(self.check_welcome(id));
         let members = self.keys.members(id);
         let unknown: HashSet<String> = members
             .iter()
@@ -2376,6 +2398,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             &identity,
             &room_key.to_bytes(),
             None,
+            None,
         ) {
             Ok(sealed) => sealed,
             Err(e) => {
@@ -2454,6 +2477,13 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             self.say(format!(
                 "An invitation from {name} did not match their published keys, so it was ignored."
             ));
+            return out;
+        }
+        if invite.channel.is_some() {
+            out.extend(self.channel_invitation(&name, &invite));
+            if invite.admin.is_some() && self.is_private(invite.channel.as_deref().unwrap_or("")) {
+                out.extend(self.admin_granted(&name, &invite));
+            }
             return out;
         }
         if invite.admin.is_some() {
@@ -3355,6 +3385,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 self.channel_asks.insert(name.clone(), false);
                 vec![room(RoomRequest::ChannelFind { name })]
             }
+            Command::CreatePrivateChannel(name) => self.create_private_channel(name),
+            Command::InviteToChannel { channel, who } => self.invite_to_channel(&channel, &who),
             Command::CreateChannel(name) => {
                 self.channel_asks.insert(name.clone(), true);
                 let admin_key = Some(self.new_channel_admin(&name));
@@ -3364,8 +3396,16 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             Command::Remove(Target::Channel(name)) => {
                 let id = self.channel_id(&name);
                 self.forget_history(&id);
-                self.say(format!("Removed {name}."));
-                self.edit(move |v| v.channels.retain(|c| !c.eq_ignore_ascii_case(&name)))
+                let private = self.is_private(&name);
+                self.say(if private {
+                    format!("Removed {name}. To come back, you need a new invitation.")
+                } else {
+                    format!("Removed {name}.")
+                });
+                self.edit(move |v| {
+                    v.channels.retain(|c| !c.eq_ignore_ascii_case(&name));
+                    v.private_channels.remove(&heimdall_proto::name_key(&name));
+                })
             }
             Command::Remove(Target::Contact(name)) => {
                 if is_echo(&name) {
@@ -3443,7 +3483,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 Vec::new()
             }
             Command::Who(channel) => {
-                let id = RoomKey::for_channel(&channel, &self.domain).id();
+                let id = self.channel_room(&channel).id();
                 let mut names: Vec<String> = self
                     .here(&id)
                     .iter()
@@ -3858,6 +3898,14 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             } => out.extend(self.turn_fetched(id, seq, epoch, note, frames)),
             RoomEvent::TurnStored { room: id, turn } => self.turn_stored(id, turn),
             RoomEvent::Removed { room: id, seq } => self.removed(id, seq),
+            RoomEvent::PrivateChannel { room: id } => {
+                out.extend(self.private_channel_created(&id));
+            }
+            RoomEvent::Welcome {
+                room: id,
+                epoch,
+                data,
+            } => out.extend(self.welcome_copy(&id, epoch, data)),
             RoomEvent::RetentionChanged {
                 room: id,
                 retention,

@@ -671,10 +671,45 @@ impl History {
         Ok(())
     }
 
-    /// A room is gone from this device: its items, cursors and what was
-    /// deleted in it.
+    /// A channel's welcome message as read here (its JSON), if any.
+    pub fn welcome(&mut self, room: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        let note: Option<Vec<u8>> = block(
+            sqlx::query_scalar("SELECT note FROM welcomes WHERE room = ?")
+                .bind(room)
+                .fetch_optional(&mut self.conn),
+        )?;
+        Ok(note
+            .and_then(|n| self.open_sealed(&aad(room, "", "welcome"), &n))
+            .map(|n| n.to_vec()))
+    }
+
+    /// Keeps a channel's welcome message, or forgets it for `None`.
+    pub fn set_welcome(&mut self, room: &str, note: Option<&[u8]>) -> anyhow::Result<()> {
+        match note {
+            Some(note) => {
+                let sealed = self.seal(&aad(room, "", "welcome"), note)?;
+                block(
+                    sqlx::query("INSERT OR REPLACE INTO welcomes (room, note) VALUES (?, ?)")
+                        .bind(room)
+                        .bind(sealed)
+                        .execute(&mut self.conn),
+                )?;
+            }
+            None => {
+                block(
+                    sqlx::query("DELETE FROM welcomes WHERE room = ?")
+                        .bind(room)
+                        .execute(&mut self.conn),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A room is gone from this device: its items, cursors, what was
+    /// deleted in it and its welcome message.
     pub fn drop_room(&mut self, room: &str) -> anyhow::Result<()> {
-        for table in ["items", "cursors", "removed"] {
+        for table in ["items", "cursors", "removed", "welcomes"] {
             block(
                 sqlx::query(&format!("DELETE FROM {table} WHERE room = ?"))
                     .bind(room)
