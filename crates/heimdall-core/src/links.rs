@@ -63,28 +63,45 @@ fn token_file(data: &Path, address: &str) -> Option<PathBuf> {
     Some(data.join("tokens").join(file_name(address)?))
 }
 
+/// Where a login token is kept as a file: in a portable copy's data
+/// folder, or where there is no credential store to keep it, as on a
+/// computer without a desktop (a server, a Raspberry Pi, over SSH).
+fn token_folder() -> Option<PathBuf> {
+    portable_dir().map(Path::to_path_buf).or_else(data_dir)
+}
+
+fn read_token(data: &Path, address: &str) -> Option<String> {
+    let token = std::fs::read_to_string(token_file(data, address)?).ok()?;
+    Some(token.trim().to_string()).filter(|t| !t.is_empty())
+}
+
 /// The saved login token for an address, if there is one.
 pub fn saved_token(address: &str) -> Option<String> {
     if let Some(data) = portable_dir() {
-        let token = std::fs::read_to_string(token_file(data, address)?).ok()?;
-        return Some(token.trim().to_string()).filter(|t| !t.is_empty());
+        return read_token(data, address);
     }
     keyring::Entry::new(SERVICE, &address.to_lowercase())
-        .ok()?
-        .get_password()
         .ok()
+        .and_then(|e| e.get_password().ok())
+        .or_else(|| read_token(&data_dir()?, address))
 }
 
-/// Saves a device token for an address. Returns why it could not.
+/// Saves a device token for an address: in the credential store, or if
+/// there is none, in a file only this user can read. Returns why it could
+/// not.
 pub fn save_token(address: &str, token: &str) -> Result<(), String> {
-    if let Some(data) = portable_dir() {
-        let file = token_file(data, address).ok_or("no address")?;
-        create_private_dir(data).map_err(|e| e.to_string())?;
-        return write_private(&file, token).map_err(|e| e.to_string());
+    if portable_dir().is_none() {
+        let stored = keyring::Entry::new(SERVICE, &address.to_lowercase())
+            .and_then(|e| e.set_password(token));
+        match stored {
+            Ok(()) => return Ok(()),
+            Err(e) => tracing::info!("no credential store ({e}); keeping the login in a file"),
+        }
     }
-    keyring::Entry::new(SERVICE, &address.to_lowercase())
-        .and_then(|e| e.set_password(token))
-        .map_err(|e| e.to_string())
+    let data = token_folder().ok_or("no data folder")?;
+    let file = token_file(&data, address).ok_or("no address")?;
+    create_private_dir(&data).map_err(|e| e.to_string())?;
+    write_private(&file, token).map_err(|e| e.to_string())
 }
 
 /// Makes a folder, and the folders above it, that only this user can open
@@ -124,10 +141,10 @@ pub fn write_private(file: &Path, contents: &str) -> std::io::Result<()> {
 }
 
 pub fn forget_token(address: &str) {
-    if let Some(data) = portable_dir() {
-        if let Some(file) = token_file(data, address) {
-            let _ = std::fs::remove_file(file);
-        }
+    if let Some(file) = token_folder().and_then(|d| token_file(&d, address)) {
+        let _ = std::fs::remove_file(file);
+    }
+    if portable_dir().is_some() {
         return;
     }
     if let Ok(entry) = keyring::Entry::new(SERVICE, &address.to_lowercase()) {

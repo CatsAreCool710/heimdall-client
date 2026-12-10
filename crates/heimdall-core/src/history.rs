@@ -38,7 +38,7 @@ pub enum Kept {
 }
 
 /// What one item is.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ItemKind {
     Text {
         text: String,
@@ -54,7 +54,7 @@ pub enum ItemKind {
 }
 
 /// One item of a conversation's history.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HistoryItem {
     /// This device's number for it.
     pub id: i64,
@@ -130,7 +130,7 @@ pub fn when(at: i64) -> String {
 }
 
 /// How much a device keeps of each conversation, and in all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Limits {
     pub texts: u32,
     pub turns: u32,

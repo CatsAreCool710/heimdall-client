@@ -10,13 +10,11 @@ description = "Heimdall push-to-talk in a terminal, for Linux and its screen rea
 name = "heimdall-cli"
 path = "src/main.rs"
 
-[dependencies]
+# Linux only: elsewhere the program just says so.
+[target.'cfg(target_os = "linux")'.dependencies]
 heimdall-core = { path = "../heimdall-core" }
 heimdall-proto = { path = "../../protocol/crates/heimdall-proto" }
 parking_lot = "0.12.5"
-
-# Linux only: elsewhere the program just says so.
-[target.'cfg(target_os = "linux")'.dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.5.54", features = ["derive"] }
 rpassword = "7.4.0"

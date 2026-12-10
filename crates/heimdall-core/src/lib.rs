@@ -5,6 +5,8 @@
 //! show or speak its events.
 
 pub mod audio;
+pub mod commands;
+pub mod control;
 pub mod engine;
 pub mod history;
 pub mod links;

@@ -3,9 +3,6 @@
 //! (Orca) reads everything as it comes. F1 or Enter on an empty line
 //! starts and stops talking; F10 quits. Linux only.
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-mod commands;
-
 #[cfg(target_os = "linux")]
 mod app;
 

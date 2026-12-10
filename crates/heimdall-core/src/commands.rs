@@ -1,7 +1,7 @@
-//! What the user types, turned into what to do. Kept apart from the
-//! terminal so it can be tested anywhere.
+//! What the user types in a terminal client, turned into what to do: the
+//! line client, its one-shot commands and the terminal UI share it.
 
-use heimdall_core::engine::{Command, Moderate, describe_status};
+use crate::engine::{Command, Moderate, describe_status};
 use heimdall_proto::moderation::Domains;
 use heimdall_proto::{
     AdminRequest, Availability, ChannelInfo, ClientMessage, ContactInfo, Retention, SignupMode,
@@ -83,7 +83,7 @@ pub enum Input {
     AdminShow,
     /// Say how many turns wait to be played, where.
     Missed,
-    Log(heimdall_core::logs::Level),
+    Log(crate::logs::Level),
     /// The sounds command, with what followed it.
     Sounds(String),
     /// The invitations command, with what followed it.
@@ -292,7 +292,7 @@ fn command(group: &str, word: &str, rest: &str, ctx: &Context) -> Input {
                 Command::ClearHistory(Some(target.clone())),
                 format!(
                     "Delete the history of {} from this computer?",
-                    heimdall_core::engine::target_name(&target)
+                    crate::engine::target_name(&target)
                 ),
             ),
             Err(e) => Input::Say(e),
@@ -322,7 +322,7 @@ fn command(group: &str, word: &str, rest: &str, ctx: &Context) -> Input {
         }
         "approve" | "reject" | "disable" | "enable" => need("the account's name"),
         "log" => {
-            use heimdall_core::logs::Level;
+            use crate::logs::Level;
             match rest.to_lowercase().as_str() {
                 "off" => Input::Log(Level::Off),
                 "normal" => Input::Log(Level::Normal),

@@ -272,7 +272,7 @@ pub(crate) async fn find_server(
 }
 
 /// From the UI to the engine.
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub enum Command {
     /// Start talking to a conversation (key or button pressed).
     TalkStart(Target),
@@ -391,7 +391,7 @@ pub enum Command {
 }
 
 /// An invitation to a channel, waiting for an answer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvitationInfo {
     /// What to answer it by.
     pub id: String,
@@ -404,7 +404,7 @@ pub struct InvitationInfo {
 }
 
 /// From the engine to the UI.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Event {
     /// Logged in. `server` is the WebSocket URL connected to; `admin` says
     /// whether to offer server administration.
@@ -4188,6 +4188,22 @@ pub struct Handle {
 impl Handle {
     pub fn send(&self, command: Command) {
         let _ = self.commands.send(command);
+    }
+
+    /// Another way to send commands, such as from the control socket. Unlike
+    /// the handle, dropping it does not stop the engine.
+    pub fn sender(&self) -> CommandSender {
+        CommandSender(self.commands.clone())
+    }
+}
+
+/// Sends commands to the engine; see [`Handle::sender`].
+#[derive(Clone)]
+pub struct CommandSender(UnboundedSender<Command>);
+
+impl CommandSender {
+    pub fn send(&self, command: Command) {
+        let _ = self.0.send(command);
     }
 }
 

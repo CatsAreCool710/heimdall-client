@@ -23,7 +23,7 @@ use rustyline::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::commands::{self, Context, Input, Item};
+use heimdall_core::commands::{self, Context, Input, Item};
 
 /// Heimdall push-to-talk in a terminal.
 #[derive(Parser, Debug)]

@@ -96,7 +96,7 @@ impl PendingRules {
 }
 
 /// A moderation command, for the channel named.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Moderate {
     /// The longest turn, in seconds; 0 for the server's.
     TalkLimit(u32),
