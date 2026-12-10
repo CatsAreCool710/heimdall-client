@@ -4,6 +4,8 @@
 ; Built by scripts\package-windows.ps1, which passes:
 ;   /DVERSION=0.1.0           the app's version (numbers only)
 ;   /DSOURCE=<folder>         where heimdall.exe and its DLLs are
+;   /DLICENSES=<folder>       where the DLLs' licences are
+;                             (crates\heimdall-gui\windows)
 ;   /DOUTFILE=<file>          the installer to write
 ;
 ; Settings, keys and logs live in %APPDATA%\Heimdall and are kept on
@@ -18,6 +20,9 @@ SetCompressor /SOLID lzma
 !endif
 !ifndef SOURCE
   !error "Pass /DSOURCE=<folder with heimdall.exe>"
+!endif
+!ifndef LICENSES
+  !error "Pass /DLICENSES=<folder with LICENSE-NVDA.txt and LICENSE-Tolk.txt>"
 !endif
 !ifndef OUTFILE
   !define OUTFILE "heimdall-${VERSION}-windows-setup.exe"
@@ -98,6 +103,11 @@ Section "${APP} (required)" SecMain
   ; Speech through NVDA and other screen readers.
   File "${SOURCE}\nvdaControllerClient64.dll"
   File "${SOURCE}\SAAPI64.dll"
+  ; Their licences: NVDA's controller client is LGPL 2.1, Tolk LGPL 3.
+  SetOutPath "$INSTDIR\licenses"
+  File "${LICENSES}\LICENSE-NVDA.txt"
+  File "${LICENSES}\LICENSE-Tolk.txt"
+  SetOutPath "$INSTDIR"
   ; An installed copy is never portable.
   Delete "$INSTDIR\portable.txt"
   WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -125,6 +135,9 @@ Section "Uninstall"
   Delete "$INSTDIR\${EXE}"
   Delete "$INSTDIR\nvdaControllerClient64.dll"
   Delete "$INSTDIR\SAAPI64.dll"
+  Delete "$INSTDIR\licenses\LICENSE-NVDA.txt"
+  Delete "$INSTDIR\licenses\LICENSE-Tolk.txt"
+  RMDir "$INSTDIR\licenses"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\${APP}.lnk"

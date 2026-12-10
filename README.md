@@ -68,8 +68,12 @@ them too, as the `heimdall-windows` artifact):
   run from anywhere, a USB stick say. Its `portable.txt` file makes it
   keep everything, the saved login included, in a `data` folder beside the
   program, and write nothing to the registry, so `heimdall://` login links
-  do not open it. Delete `portable.txt` and it behaves like an installed
-  copy.
+  do not open it. It runs alongside an installed copy, or another
+  portable one, without the two getting in each other's way. Delete
+  `portable.txt` and it behaves like an installed copy.
+
+Both include the licences of the screen reader DLLs they ship, in a
+`licenses` folder: NVDA's controller client (LGPL 2.1) and Tolk (LGPL 3).
 
 ## Building on Linux
 
@@ -146,8 +150,12 @@ also log out any device from your account page.
 You can skip typing altogether: on the account web page, "Make a login link"
 gives a `heimdall://` link that opens the app logged in. The app registers
 itself for these links when it first runs (per user, no admin rights
-needed). If the app is already running, the link goes to it, and it asks
-before switching accounts.
+needed). If the app is already running, the link goes to it. Since any web
+page can open such a link, the app always asks first, naming the address
+and the server's host, and says so if the link would replace the login
+this computer stays logged in with or end the current one. Links that would
+connect without encryption (`ws://`) to anything but this computer are
+refused.
 
 Admins get an Admin menu: sign-up requests, who may sign up, accounts, and a
 shortcut to the admin page.
@@ -160,7 +168,10 @@ said.
   conversation; let go to stop. Ctrl+T starts and stops talking instead.
   Options, Talk key picks another key: press it in the dialog. Keys the
   screen reader or moving around needs (Insert, Caps Lock, Tab, Enter,
-  Space, the arrows, F1, F10) are turned down.
+  Space, the arrows, Home, End, Page Up, Page Down, letters and digits, F1,
+  F10) are turned down. Talking stops by itself, and says so, when the
+  window loses focus (another window, minimising, a dialog opening), and a
+  held talk key's turn stops when a menu opens.
 - Ctrl+E selects Echo. Ctrl+N new channel, Ctrl+Shift+A add a channel,
   Ctrl+K add a contact, Ctrl+D remove, Ctrl+W who is online.
 - Ctrl+Shift+V shows the safety words for the selected contact, to verify

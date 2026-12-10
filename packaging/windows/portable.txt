@@ -9,7 +9,11 @@ Keep the folder private: anyone who copies it can use your account from it.
 
 Login links from the account web page (heimdall://) do not open the
 portable copy. Log in with your address and password instead, or install
-Heimdall.
+Heimdall. This copy runs alongside an installed one; neither takes the
+other's links.
+
+The "licenses" folder has the licences of the screen reader DLLs that come
+with it.
 
 Delete this file to make the copy use your user profile like an installed
 one.

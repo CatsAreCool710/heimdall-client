@@ -79,14 +79,69 @@ pub fn saved_token(address: &str) -> Option<String> {
 pub fn save_token(address: &str, token: &str) -> Result<(), String> {
     if let Some(data) = portable_dir() {
         let file = token_file(data, address).ok_or("no address")?;
-        if let Some(dir) = file.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        return std::fs::write(file, token).map_err(|e| e.to_string());
+        create_private_dir(data).map_err(|e| e.to_string())?;
+        return write_private(&file, token).map_err(|e| e.to_string());
     }
     keyring::Entry::new(SERVICE, &address.to_lowercase())
         .and_then(|e| e.set_password(token))
         .map_err(|e| e.to_string())
+}
+
+/// Makes a folder, and the folders above it, that only this user can open
+/// (mode 0700 on Unix; on Windows the user's profile already is private).
+pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        // One made earlier, or by hand, may be open to others.
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+/// Writes a file only this user can read (mode 0600 on Unix), in a
+/// private folder, all at once: through a temporary file renamed over it,
+/// so a crash never leaves half a token.
+pub fn write_private(file: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = file
+        .parent()
+        .ok_or_else(|| std::io::Error::other("no folder"))?;
+    create_private_dir(dir)?;
+    let mut name = file.file_name().unwrap_or_default().to_os_string();
+    name.push(".new");
+    let temp = dir.join(name);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let result = (|| {
+        let mut out = options.open(&temp)?;
+        #[cfg(unix)]
+        {
+            // Left from before, with wider permissions.
+            use std::os::unix::fs::PermissionsExt;
+            out.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        out.write_all(contents.as_bytes())?;
+        out.sync_all()?;
+        drop(out);
+        std::fs::rename(&temp, file)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 pub fn forget_token(address: &str) {
@@ -190,7 +245,7 @@ mod platform {
             std::env::var("XDG_DATA_HOME").unwrap_or_else(|_| format!("{home}/.local/share"));
         let dir = format!("{data}/applications");
         let file = format!("{dir}/heimdall-links.desktop");
-        let exec = exe.replace('\\', "\\\\").replace(' ', "\\s");
+        let exec = super::desktop_exec(exe);
         let desktop = format!(
             "[Desktop Entry]\nType=Application\nName=Heimdall\nComment=Push-to-talk\nExec={exec} %u\n\
              NoDisplay=true\nMimeType=x-scheme-handler/heimdall;\n"
@@ -219,18 +274,141 @@ mod platform {
     }
 }
 
+/// A program path for the `Exec` line of a desktop entry: quoted, with
+/// the characters the specification reserves escaped, so a path with
+/// spaces or quotes in it still works.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+fn desktop_exec(exe: &str) -> String {
+    let mut out = String::from("\"");
+    for c in exe.chars() {
+        match c {
+            // Escaped for the quoting rule, and that backslash escaped
+            // again for the string rule, which applies first.
+            '"' | '`' | '$' => {
+                out.push_str("\\\\");
+                out.push(c);
+            }
+            '\\' => out.push_str("\\\\\\\\"),
+            '%' => out.push_str("%%"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The name this copy of the app goes by, so a second one started finds
+/// the first. A portable copy adds a short fingerprint of its data folder,
+/// so it and an installed copy, or two portable ones, run side by side
+/// without handing links to each other.
+pub fn instance_name() -> String {
+    instance_name_for(portable_dir())
+}
+
+fn instance_name_for(portable: Option<&Path>) -> String {
+    const BASE: &str = "HeimdallPushToTalk";
+    let Some(dir) = portable else {
+        return BASE.to_string();
+    };
+    use sha2::{Digest, Sha256};
+    let mut path = dir.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        // The same folder, however it is spelled.
+        path = path.to_lowercase();
+    }
+    let digest = Sha256::digest(path.as_bytes());
+    let short: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{BASE}-{short}")
+}
+
 /// Where the running app listens for links opened while it is running.
 pub fn ipc_service() -> String {
+    let name = instance_name();
     if cfg!(windows) {
         // A DDE service name on Windows.
-        "HeimdallPushToTalk".to_string()
+        name
     } else {
         // A Unix socket only this user can reach.
-        let dir = std::env::var("XDG_RUNTIME_DIR")
-            .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
         let user = std::env::var("USER").unwrap_or_default();
-        format!("{dir}/heimdall-{user}.sock")
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|d| d.is_dir())
+            .or_else(|| private_temp_dir(&user))
+            .or_else(data_dir)
+            .unwrap_or_else(std::env::temp_dir);
+        dir.join(format!("{name}.sock"))
+            .to_string_lossy()
+            .into_owned()
     }
+}
+
+/// Without a runtime folder: `heimdall-USER` in the temporary folder, made
+/// only this user can open. `None` if one by that name is someone else's
+/// or open to others.
+#[cfg(unix)]
+fn private_temp_dir(user: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let dir = std::env::temp_dir().join(format!("heimdall-{user}"));
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => return Some(dir),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return None,
+    }
+    // Not a link, ours (the owner of our home folder), and closed to others.
+    let meta = std::fs::symlink_metadata(&dir).ok()?;
+    let home = std::fs::metadata(std::env::var_os("HOME")?).ok()?;
+    let ours = meta.is_dir() && meta.uid() == home.uid() && meta.permissions().mode() & 0o077 == 0;
+    ours.then_some(dir)
+}
+
+#[cfg(not(unix))]
+fn private_temp_dir(_user: &str) -> Option<PathBuf> {
+    None
+}
+
+/// Where a login link would connect, as people know it: the server's host
+/// name, or the domain of the address when the link names no server and it
+/// is found from there. Refuses links that would connect without
+/// encryption to anything but this computer.
+pub fn link_server_host(server: &str, address: &str) -> Result<String, String> {
+    let server = server.trim();
+    if server.is_empty() {
+        let domain = address
+            .rsplit_once('@')
+            .map(|(_, d)| d.trim())
+            .unwrap_or("");
+        return if domain.is_empty() {
+            Err("The link names no server, and its address has no domain.".to_string())
+        } else {
+            Ok(domain.to_lowercase())
+        };
+    }
+    let url =
+        reqwest::Url::parse(server).map_err(|_| "The link's server is not a valid address.")?;
+    let host = url
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or("The link's server has no host name.")?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_lowercase();
+    match url.scheme() {
+        "wss" => Ok(host),
+        "ws" if is_local_host(&host) => Ok(host),
+        "ws" => Err(format!(
+            "The link would connect to {host} without encryption, so it was not used."
+        )),
+        _ => Err("The link's server is not a Heimdall server address.".to_string()),
+    }
+}
+
+/// This computer: localhost, or a loopback address.
+fn is_local_host(host: &str) -> bool {
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 #[cfg(test)]
@@ -247,6 +425,74 @@ mod tests {
         let other = tempfile::tempdir().unwrap();
         std::fs::create_dir(other.path().join(PORTABLE_MARKER)).unwrap();
         assert_eq!(portable_data_in(other.path()), None);
+    }
+
+    #[test]
+    fn portable_copies_have_their_own_instance_name() {
+        assert_eq!(instance_name_for(None), "HeimdallPushToTalk");
+        let a = instance_name_for(Some(Path::new("/media/stick/Heimdall/data")));
+        let b = instance_name_for(Some(Path::new("/home/kim/Heimdall/data")));
+        assert!(a.starts_with("HeimdallPushToTalk-") && a.len() == "HeimdallPushToTalk-".len() + 8);
+        assert_ne!(a, b);
+        assert_eq!(
+            a,
+            instance_name_for(Some(Path::new("/media/stick/Heimdall/data")))
+        );
+    }
+
+    #[test]
+    fn desktop_exec_is_quoted() {
+        assert_eq!(desktop_exec("/usr/bin/heimdall"), "\"/usr/bin/heimdall\"");
+        assert_eq!(
+            desktop_exec("/home/kim/My Apps/heimdall"),
+            "\"/home/kim/My Apps/heimdall\""
+        );
+        assert_eq!(desktop_exec("/a\"b$c`d"), "\"/a\\\\\"b\\\\$c\\\\`d\"");
+        assert_eq!(desktop_exec("/a\\b"), "\"/a\\\\\\\\b\"");
+        assert_eq!(desktop_exec("/100%/x"), "\"/100%%/x\"");
+    }
+
+    #[test]
+    fn link_servers() {
+        let ok = |s: &str, a: &str| link_server_host(s, a).unwrap();
+        assert_eq!(
+            ok("wss://Talk.Example.org/ws", "kim@example.org"),
+            "talk.example.org"
+        );
+        assert_eq!(ok("", "kim@Example.org"), "example.org");
+        assert_eq!(ok("ws://localhost:8080/ws", "kim@example.org"), "localhost");
+        assert_eq!(ok("ws://127.0.0.1:8080/ws", "kim@example.org"), "127.0.0.1");
+        assert_eq!(ok("ws://[::1]:8080/ws", "kim@example.org"), "::1");
+        assert!(link_server_host("ws://example.org/ws", "kim@example.org").is_err());
+        assert!(link_server_host("ws://192.0.2.1/ws", "kim@example.org").is_err());
+        assert!(link_server_host("https://example.org", "kim@example.org").is_err());
+        assert!(link_server_host("", "kim").is_err());
+        assert!(link_server_host("wss://", "kim@example.org").is_err());
+    }
+
+    #[test]
+    fn private_files_are_replaced_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir
+            .path()
+            .join("data")
+            .join("tokens")
+            .join("kim@example.org");
+        write_private(&file, "one").unwrap();
+        write_private(&file, "two").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "two");
+        let names: Vec<_> = std::fs::read_dir(file.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&file), 0o600);
+            assert_eq!(mode(file.parent().unwrap()), 0o700);
+        }
     }
 
     #[test]
