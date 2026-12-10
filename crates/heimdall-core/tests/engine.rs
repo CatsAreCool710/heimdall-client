@@ -269,8 +269,11 @@ impl Client {
         }
     }
 
+    /// Waits to hear `text`, in any case: a name is in lower case until
+    /// the directory has said how its owner writes it.
     async fn wait_say(&mut self, text: &str) {
-        self.wait(|e| matches!(e, Event::Say(t) if t.contains(text)))
+        let text = text.to_lowercase();
+        self.wait(|e| matches!(e, Event::Say(t) if t.to_lowercase().contains(&text)))
             .await;
     }
 
@@ -590,9 +593,7 @@ async fn channel_admins_take_over_set_limits_and_ban() {
 
     // Kim made it, so Kim is its admin; Sam is not.
     sam.send(moderate(Moderate::Show));
-    // "kim" until Sam's app has looked Kim up in the directory.
-    sam.wait(|e| matches!(e, Event::Say(t) if t.to_lowercase().contains("admins: kim")))
-        .await;
+    sam.wait_say("Admins: Kim").await;
     sam.send(moderate(Moderate::TalkLimit(5)));
     sam.wait_say("Only admins of General").await;
 

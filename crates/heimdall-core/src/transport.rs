@@ -26,6 +26,8 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
 
+/// How long a message may wait to be taken by the server.
+const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// How long QUIC gets to answer before the WebSocket is used instead.
 const QUIC_WAIT: Duration = Duration::from_secs(3);
 /// Keep-alives keep NAT mappings open and notice a dead link.
@@ -189,7 +191,17 @@ impl Link {
         matches!(self, Link::Quic { .. })
     }
 
+    /// Sends a message. A server that stops taking them (a full TCP
+    /// window, no QUIC stream credit) would otherwise stop the app from
+    /// doing anything else, logging out included: after a while the
+    /// session ends instead.
     pub(crate) async fn send(&mut self, f: Frame) -> anyhow::Result<()> {
+        tokio::time::timeout(SEND_TIMEOUT, self.send_now(f))
+            .await
+            .map_err(|_| anyhow::anyhow!("the server stopped taking messages"))?
+    }
+
+    async fn send_now(&mut self, f: Frame) -> anyhow::Result<()> {
         match self {
             Link::Ws { tx, .. } => {
                 let msg = match f {

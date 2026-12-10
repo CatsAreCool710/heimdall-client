@@ -327,7 +327,11 @@ impl App {
     }
 
     fn talk_start(&mut self) {
-        if self.engine.is_none() || self.talking {
+        if self.talking {
+            return;
+        }
+        if self.engine.is_none() {
+            self.say("Log in first.");
             return;
         }
         let Some(target) = self.selected().map(Item::target) else {
@@ -467,6 +471,10 @@ impl App {
 
     /// Logs out for good on this computer: the saved login is revoked.
     fn log_out(&mut self) {
+        if self.engine.is_none() {
+            self.say("You are not logged in.");
+            return;
+        }
         if self.logged_in() && links::saved_token(&self.address).is_some() {
             self.send_msg(ClientMessage::ForgetDevice);
             links::forget_token(&self.address);

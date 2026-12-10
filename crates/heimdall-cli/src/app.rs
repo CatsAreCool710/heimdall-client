@@ -208,6 +208,14 @@ fn run(args: Args, saved: &mut Saved) -> anyhow::Result<()> {
     );
 
     let mut link = args.address.as_deref().and_then(engine::parse_login_link);
+    // As in the desktop app: never a link that would send its token in the
+    // clear to another computer.
+    if let Some(l) = &link
+        && let Err(why) = links::link_server_host(&l.server, &l.address)
+    {
+        println!("{}", printable(&why));
+        link = None;
+    }
     let mut address = match (&link, args.address) {
         (Some(l), _) => l.address.clone(),
         (None, Some(a)) => a,

@@ -176,6 +176,21 @@ pub async fn discover_at(url: &str) -> anyhow::Result<Discovery> {
     if !doc.websocket.starts_with("wss://") && !doc.websocket.starts_with("ws://") {
         anyhow::bail!("the discovery document gives no WebSocket address");
     }
+    // The password would go in the clear: only to a test server here.
+    if doc.websocket.starts_with("ws://") {
+        let host = reqwest::Url::parse(&doc.websocket)
+            .ok()
+            .and_then(|u| {
+                u.host_str()
+                    .map(|h| h.trim_matches(['[', ']']).to_lowercase())
+            })
+            .unwrap_or_default();
+        if !is_local_host(&host) {
+            anyhow::bail!(
+                "the server gives an unencrypted address ({host}), so the app will not connect"
+            );
+        }
+    }
     if doc.protocol != PROTOCOL_VERSION {
         anyhow::bail!(
             "the server speaks protocol version {}, and this app speaks version {PROTOCOL_VERSION}. One of them needs updating",
@@ -928,6 +943,8 @@ struct Session<'a, M: Mic, S: Speaker> {
     warn_at: Option<tokio::time::Instant>,
     /// The id of our last Echo turn: only its playback opens.
     echo_turn: Turn,
+    /// An Echo recording was made and its playback is still to come.
+    echo_pending: bool,
     /// Others' turn ids seen lately, so a note sent again is ignored.
     seen_turns: HashMap<Turn, Instant>,
     /// Set to end the session, with the reason.
@@ -1078,6 +1095,7 @@ async fn session<M: Mic, S: Speaker>(
         turn: new_turn(),
         warn_at: None,
         echo_turn: new_turn(),
+        echo_pending: false,
         seen_turns: HashMap::new(),
         end: None,
     };
@@ -1159,7 +1177,8 @@ async fn session<M: Mic, S: Speaker>(
     }
     .await;
 
-    link.close().await;
+    // Not waiting long on a server that has stopped answering.
+    let _ = tokio::time::timeout(Duration::from_secs(3), link.close()).await;
     if s.wipe {
         // Logged out for good: this install's keys go too.
         s.keys
@@ -1857,6 +1876,13 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             tracing::warn!(at = stamped.at, "a stale note, perhaps replayed");
             return None;
         }
+        // Someone still in the group who should not be (banned, not the
+        // contact, keys the directory does not know) is not heard or
+        // listed, even while their removal is being refused.
+        if !self.policy(id).keep(&member) {
+            tracing::warn!("a note from a member who should not be in the room");
+            return None;
+        }
         Some((stamped.note, member))
     }
 
@@ -2470,6 +2496,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         let (source, request) = match &to {
             Target::Contact(c) if is_echo(c) => {
                 self.echo_turn = turn;
+                self.echo_pending = true;
                 (Source::Echo, account(ClientMessage::EchoStart))
             }
             _ => {
@@ -2747,10 +2774,41 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             .retain(|(_, bytes)| AudioDown::decode(bytes).is_ok_and(|f| f.stream != stream));
     }
 
+    /// Solo changed: turns under way from other conversations go quiet.
+    /// Ones already silenced stay so until they end: their audio is gone.
+    fn solo_changed(&mut self) {
+        let Some(solo) = self.solo.clone() else {
+            if self.streams.values().any(|i| i.ignored) {
+                self.say("Turns already under way stay silent until they end.");
+            }
+            return;
+        };
+        let silence: Vec<u32> = self
+            .streams
+            .iter()
+            .filter(|(_, i)| !i.ignored)
+            .filter(|(_, i)| match &i.source {
+                Source::Room(id) => self.rooms.get(id).is_none_or(|r| r.conversation != solo),
+                Source::Echo => true,
+            })
+            .map(|(s, _)| *s)
+            .collect();
+        for stream in silence {
+            if let Some(i) = self.streams.get_mut(&stream) {
+                i.ignored = true;
+                self.speaker.voice_ended(stream);
+            }
+        }
+    }
+
     fn incoming_end(&mut self, stream: u32, reason: Option<String>) {
         let Some(incoming) = self.streams.remove(&stream) else {
             return;
         };
+        if incoming.source == Source::Echo {
+            // Its recording cannot be played again.
+            self.echo_turn = new_turn();
+        }
         if incoming.ignored {
             return;
         }
@@ -3097,6 +3155,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     None => self.say("Solo off: every conversation is heard."),
                 }
                 self.solo = target;
+                self.solo_changed();
                 Vec::new()
             }
             Command::Who(channel) => {
@@ -3355,6 +3414,13 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             ServerMessage::EchoStarted { stream } => {
                 // No announcement: speech here would talk over the start
                 // of the playback. The incoming tone says it.
+                // Only the playback of a recording we just made, once.
+                if !std::mem::take(&mut self.echo_pending)
+                    || (self.streams.len() >= MAX_INCOMING && !self.streams.contains_key(&stream))
+                {
+                    tracing::debug!(stream, "an Echo playback nobody asked for");
+                    return Ok(out);
+                }
                 let turn = self.echo_turn;
                 self.incoming_start(stream, ECHO.into(), Source::Echo, None, turn, false);
             }
@@ -3518,10 +3584,15 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 out.extend(self.granted(stream, Source::Room(id)))
             }
             RoomEvent::Busy { room: id, note } => {
+                // Only an answer to our own request for this room counts.
+                if self.talk_to != Some(Source::Room(id.clone())) || !self.awaiting_floor() {
+                    tracing::debug!("a busy answer for a request we did not make");
+                    return out;
+                }
                 // The talker's note was opened when their turn began, and
                 // will not open twice; their name is known from then.
                 let known = self.streams.values().find_map(|i| match &i.source {
-                    Source::Room(r) if *r == id => Some(i.from.clone()),
+                    Source::Room(r) if *r == id && !i.ignored => Some(i.from.clone()),
                     _ => None,
                 });
                 let who = known
