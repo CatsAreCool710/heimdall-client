@@ -11,11 +11,12 @@ use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::execute;
 use heimdall_core::control::{self, Hub, Remote};
 use heimdall_core::engine::{self, Command, CommandSender, Event, Handle, Login, Refusal, Secret};
+use heimdall_core::oauth::{self, BrowserLogin};
 use heimdall_core::terminal::Saved;
 use heimdall_core::{links, logs, sounds};
 use heimdall_proto::ClientMessage;
 
-use crate::model::{Action, Model, Screen};
+use crate::model::{Action, LoginField, LoginMode, Model, Screen};
 use crate::view;
 
 /// Heimdall push-to-talk as a full-screen terminal app.
@@ -64,6 +65,43 @@ enum Msg {
     Engine(u64, Event),
     /// Time to try the saved login again, for the session that ended.
     Retry(u64),
+    /// Logging in through the web page, for the try numbered: ready for
+    /// its code, or not, saying why.
+    Browser(u64, Box<Result<BrowserLogin, String>>),
+    /// The address and the login token the code was traded for, or why
+    /// not.
+    BrowserToken(u64, Result<(String, String), String>),
+}
+
+/// How a login is made, besides the address and the secret.
+#[derive(Default)]
+struct How {
+    /// Where to connect, from a link: before the saved server.
+    server: Option<String>,
+    /// The secret works like a password (a login link): ask the server
+    /// for a device token to keep.
+    like_password: bool,
+    /// A token from the web page: kept like a device token once in, when
+    /// remembering.
+    new_token: Option<String>,
+    /// Given back on leaving: not remembered.
+    temporary: bool,
+}
+
+/// What a failed start of logging in through the web page says.
+fn browser_error(e: &anyhow::Error) -> String {
+    if e.chain().any(|c| c.to_string() == oauth::NO_WEB_LOGIN) {
+        format!("{}.", oauth::NO_WEB_LOGIN)
+    } else {
+        format!("Could not log in through the web page: {e:#}.")
+    }
+}
+
+/// Whether there is a desktop to open a browser on.
+fn has_display() -> bool {
+    ["DISPLAY", "WAYLAND_DISPLAY"]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some_and(|d| !d.is_empty()))
 }
 
 /// The engine this program runs, and what its login needs kept.
@@ -80,6 +118,9 @@ struct Hosted {
     refusal: Option<Refusal>,
     /// The engine said the session is over.
     closed: bool,
+    /// The login is given back on leaving (from the web page, not
+    /// remembered).
+    temporary: bool,
 }
 
 enum Link {
@@ -108,6 +149,10 @@ struct App {
     /// which address.
     retry: Duration,
     retry_address: Option<String>,
+    /// Logging in through the web page: which try is current, and the one
+    /// waiting for its code, with the address.
+    browser_try: u64,
+    browser: Option<(String, BrowserLogin)>,
     done: bool,
 }
 
@@ -161,6 +206,8 @@ pub fn main() -> ExitCode {
         engine: Arc::default(),
         retry: RETRY_FIRST,
         retry_address: None,
+        browser_try: 0,
+        browser: None,
         done: false,
     };
     app.start();
@@ -212,14 +259,11 @@ impl App {
             .address
             .clone()
             .or_else(|| self.args.address_option.clone());
-        if given
-            .as_deref()
-            .is_some_and(|a| engine::parse_login_link(a.trim()).is_some())
-        {
+        if given.as_deref().is_some_and(links::holds_secret_link) {
             self.model.show_login(
-                "A login link works like a password, so it is not taken on the command line, where the shell's history and other programs can see it. Log in here with your password, or with heimdall-cli login --link.",
+                "A login link or an invitation works like a password, so it is not taken on the command line, where the shell's history and other programs can see it. Paste it at the address here instead, where it is not shown.",
             );
-            self.model.login.on_password = false;
+            self.model.login.field = LoginField::Address;
             return;
         }
         // Asking whether one runs starts it, if systemd keeps its socket.
@@ -241,14 +285,20 @@ impl App {
         self.model.login.address.set(address);
         if address.contains('@') {
             if let Some(token) = self.saved_token(address) {
-                self.start_engine(address, Secret::Token(token), Some(address.into()));
+                self.start_engine(
+                    address,
+                    Secret::Token(token),
+                    Some(address.into()),
+                    How::default(),
+                );
                 return;
             }
             self.model.need_password(address);
         } else {
-            self.model
-                .show_login("Type your address, such as name@example.org.");
-            self.model.login.on_password = false;
+            self.model.show_login(
+                "Type your address, such as name@example.org, or paste a Heimdall link. F2 signs up for a new account.",
+            );
+            self.model.login.field = LoginField::Address;
         }
         self.model.screen = Screen::Login;
     }
@@ -274,15 +324,23 @@ impl App {
 
     /// Runs the engine here. The control socket is served for other
     /// programs once it is logged in.
-    fn start_engine(&mut self, address: &str, secret: Secret, saved_login: Option<String>) {
+    fn start_engine(
+        &mut self,
+        address: &str,
+        secret: Secret,
+        saved_login: Option<String>,
+        how: How,
+    ) {
         self.end_session(Some("Logging in again."));
         let server = self
             .args
             .server
             .clone()
+            .or(how.server.filter(|s| !s.is_empty()))
             .or_else(|| Saved::load().servers.get(&address.to_lowercase()).cloned())
             .unwrap_or_default();
-        let uses_password = matches!(secret, Secret::Password(_));
+        let uses_password =
+            how.like_password || matches!(secret, Secret::Password(_) | Secret::Signup { .. });
         let login = Login {
             server,
             username: address.to_string(),
@@ -298,10 +356,11 @@ impl App {
         self.link = Link::Hosted(Hosted {
             handle,
             typed: address.to_string(),
-            new_token: None,
+            new_token: how.new_token,
             saved_login: saved_login.filter(|_| self.remember()),
             refusal: None,
             closed: false,
+            temporary: how.temporary,
         });
         let refused = self.model.refused;
         self.model.new_session(false);
@@ -356,6 +415,45 @@ impl App {
                 }
                 Vec::new()
             }
+            Msg::Browser(n, result) => {
+                // Not if the user has gone on to something else meanwhile.
+                if n == self.browser_try && self.model.login.mode == LoginMode::Browser {
+                    match *result {
+                        Ok(login) => {
+                            // With a desktop, the browser is opened too;
+                            // the address is always shown, to open on
+                            // another device.
+                            let opened = has_display() && webbrowser::open(&login.url).is_ok();
+                            self.model.browser_ready(&login.url, opened);
+                            let address = self.model.login.address.text.trim().to_string();
+                            self.browser = Some((address, login));
+                        }
+                        Err(why) => self.model.browser_failed(&why),
+                    }
+                }
+                Vec::new()
+            }
+            Msg::BrowserToken(n, result) => {
+                if n == self.browser_try {
+                    match result {
+                        Ok((address, token)) => {
+                            let remember = self.remember();
+                            self.start_engine(
+                                &address,
+                                Secret::Token(token.clone()),
+                                Some(address.clone()),
+                                How {
+                                    new_token: Some(token),
+                                    temporary: !remember,
+                                    ..How::default()
+                                },
+                            );
+                        }
+                        Err(why) => self.model.browser_failed(&why),
+                    }
+                }
+                Vec::new()
+            }
         };
         for action in actions {
             self.act(action);
@@ -368,6 +466,19 @@ impl App {
         if let Link::Hosted(hosted) = &mut self.link {
             match &event {
                 Event::DeviceToken(token) => hosted.new_token = Some(token.clone()),
+                // The new token came first: it replaces the login kept.
+                Event::PasswordChanged => {
+                    if let Some(token) = hosted.new_token.take()
+                        && remember
+                    {
+                        match links::save_token(&hosted.typed, &token) {
+                            Ok(()) => hosted.saved_login = Some(hosted.typed.clone()),
+                            Err(e) => self.model.say(format!(
+                                "Could not keep the new login on this computer, so you will need your new password next time: {e}."
+                            )),
+                        }
+                    }
+                }
                 Event::Connected { server, .. } => {
                     let address = hosted.typed.clone();
                     if let Some(token) = hosted.new_token.take()
@@ -413,6 +524,10 @@ impl App {
         self.model.event(event);
         if connected && matches!(self.link, Link::Hosted(_)) {
             self.serve();
+        }
+        // The channel from a link pasted before logging in.
+        if connected && let Some(link) = self.model.login.join_after.take() {
+            self.send(Command::JoinLink(link));
         }
         if retry {
             self.schedule_retry();
@@ -478,15 +593,85 @@ impl App {
                 address,
                 password: None,
             } => match self.saved_token(&address) {
-                Some(token) => {
-                    self.start_engine(&address, Secret::Token(token), Some(address.clone()))
-                }
+                Some(token) => self.start_engine(
+                    &address,
+                    Secret::Token(token),
+                    Some(address.clone()),
+                    How::default(),
+                ),
                 None => self.model.need_password(&address),
             },
             Action::Login {
                 address,
                 password: Some(password),
-            } => self.start_engine(&address, Secret::Password(password), None),
+            } => self.start_engine(&address, Secret::Password(password), None, How::default()),
+            Action::LoginLink(link) => self.start_engine(
+                &link.address,
+                Secret::Token(link.token),
+                None,
+                How {
+                    server: Some(link.server),
+                    like_password: true,
+                    ..How::default()
+                },
+            ),
+            Action::Signup {
+                address,
+                password,
+                invite,
+                note,
+                server,
+            } => self.start_engine(
+                &address,
+                Secret::Signup {
+                    password,
+                    invite,
+                    note,
+                },
+                None,
+                How {
+                    server,
+                    ..How::default()
+                },
+            ),
+            Action::BrowserStart { address } => {
+                self.browser_try += 1;
+                self.browser = None;
+                let (tx, n) = (self.tx.clone(), self.browser_try);
+                let server = self
+                    .args
+                    .server
+                    .clone()
+                    .or_else(|| Saved::load().servers.get(&address.to_lowercase()).cloned())
+                    .unwrap_or_default();
+                let name = format!("{} (terminal)", links::device_label());
+                // Finding the server takes a moment: not on this thread,
+                // which draws the screen.
+                std::thread::spawn(move || {
+                    let started = BrowserLogin::start(&server, &address, &name)
+                        .map_err(|e| browser_error(&e));
+                    let _ = tx.send(Msg::Browser(n, Box::new(started)));
+                });
+            }
+            Action::BrowserFinish { code } => match self.browser.take() {
+                Some((address, login)) => {
+                    let (tx, n) = (self.tx.clone(), self.browser_try);
+                    std::thread::spawn(move || {
+                        let token = login
+                            .finish(&code)
+                            .map(|token| (address, token))
+                            .map_err(|e| format!("{e:#}."));
+                        let _ = tx.send(Msg::BrowserToken(n, token));
+                    });
+                }
+                None => self
+                    .model
+                    .browser_failed("The web page is not ready yet: wait for its address."),
+            },
+            Action::BrowserCancel => {
+                self.browser_try += 1;
+                self.browser = None;
+            }
             Action::Relogin => {
                 let was_hosted = matches!(self.link, Link::Hosted(_));
                 self.end_session(Some("Logging in again."));
@@ -514,7 +699,7 @@ impl App {
             Action::Logout => {
                 let address = self.model.address.clone();
                 // The engine deletes this computer's keys as the session ends.
-                self.send(Command::Send(ClientMessage::ForgetDevice));
+                self.send(Command::Send(ClientMessage::ForgetDevice { device: None }));
                 links::forget_token(&address);
                 self.logged_out();
             }
@@ -543,7 +728,6 @@ impl App {
         self.end_session(Some("Logged out."));
         self.model.say("Logged out on this computer.");
         self.model.show_login("Logged out on this computer.");
-        self.model.login.on_password = self.model.login.address.text.contains('@');
     }
 
     /// On leaving: lets the engine run here end its session cleanly.
@@ -551,6 +735,12 @@ impl App {
         self.model.quitting = true;
         let connected = self.model.connected;
         let hosted = matches!(self.link, Link::Hosted(_));
+        if connected && matches!(&self.link, Link::Hosted(h) if h.temporary) {
+            // Not to be remembered: the login from the web page goes back.
+            // The keys stay, as other logins of the account on this
+            // computer share them.
+            self.send(Command::GiveBackLogin);
+        }
         let session = self.session;
         // Programs working this one hear it stop as the socket closes.
         self.end_session(None);

@@ -4,8 +4,8 @@
 use crate::engine::{Command, InvitationInfo, Moderate, describe_status};
 use heimdall_proto::moderation::Domains;
 use heimdall_proto::{
-    AdminRequest, Availability, ChannelInfo, ClientMessage, ContactInfo, Retention, SignupMode,
-    Status, Target, is_echo,
+    AdminRequest, Availability, ChannelInfo, ClientMessage, ContactInfo, DeviceInfo, InviteInfo,
+    InviteRequest, Retention, SignupMode, Status, Target, is_echo,
 };
 
 /// A row of the conversation list.
@@ -92,6 +92,14 @@ pub enum Input {
     Invitations(String),
     /// Log out for good on this computer.
     Logout,
+    /// Ask for the current and the new password, unseen, and change it.
+    ChangePassword,
+    /// Forget the device with this number in the last list of devices
+    /// (`account devices`), after asking.
+    ForgetDevice(usize),
+    /// Ask for a link, unseen, and open it: a channel link adds the
+    /// channel; a login link or invitation says what it is for.
+    PasteLink,
     Login,
     Quit,
     /// Something to tell the user instead.
@@ -114,8 +122,9 @@ Channels: channel create NAME, or channel create private NAME for an invite-only
   channel invitations lists invitations waiting; channel invitations join N or decline N answers one; channel invitations auto on joins those from verified contacts at once, auto off has them wait.
 Contacts: contact add ADDRESS, contact remove [NAME], contact words [NAME] shows the safety words, contact verify [NAME], contact unverify [NAME], contact accept [NAME] takes their new keys.
 History: history [NAME] shows what this device kept. history clear [NAME], or history clear all, deletes it from this device. history keep [NAME] DAYS HOURS sets how long the server keeps a conversation's messages and voice; history keep [NAME] off keeps none.
-Account: account link CODE links a new device. account recovery makes a new recovery key. account recover WORDS restores keys on an unlinked device. account startover makes new keys on an unlinked device. account changekeys shuts out every other device. account login after a disconnect. account logout forgets this computer's login and keys, after asking.
+Account: account devices lists the devices that stay logged in as you; account forget-device N logs out number N. account password changes your password and logs out your other devices. account paste asks for a Heimdall link (not shown) and opens it. account link CODE links a new device. account recovery makes a new recovery key. account recover WORDS restores keys on an unlinked device. account startover makes new keys on an unlinked device. account changekeys shuts out every other device. account login after a disconnect. account logout forgets this computer's login and keys, after asking.
 Channel admins: channel limit SECONDS, kick NAME, ban NAME, unban NAME, admin NAME, unadmin NAME, servers open, servers allow DOMAIN..., servers block DOMAIN..., keep DAYS HOURS or keep off, private makes it invite-only, public makes it public; each can end with in CHANNEL. channel welcome TEXT or welcome off sets the chosen channel's welcome message.
+Invitations: server invite create makes a code that lets one person sign up, even when sign-ups are closed; admins may add how many people and how many days, as in server invite create 5 30. server invite list lists those waiting; server invite revoke ID withdraws one. Members may make them only if the server allows it.
 Server admins: server shows sign-ups and accounts. server signups closed, approval or open. server approve NAME, reject NAME, disable NAME, enable NAME. server announce TEXT tells everyone. server motd TEXT sets the message of the day; server motd off clears it.
 Sounds: sounds lists the sound packs. sounds NAME uses one; sounds built-in goes back to the built-in sounds. sounds new NAME makes a pack from the built-in sounds, to change. sounds play plays them all.
 Other: log off, normal or detailed. quit, or F10.";
@@ -176,8 +185,12 @@ pub fn parse(line: &str, ctx: &Context) -> Input {
         ("history", "clear" | "keep") => sub.as_str(),
         (
             "account",
-            "link" | "recovery" | "recover" | "startover" | "changekeys" | "login" | "logout",
+            "link" | "recovery" | "recover" | "startover" | "changekeys" | "login" | "logout"
+            | "password" | "devices" | "forget-device" | "paste",
         ) => sub.as_str(),
+        ("account", "passwd") => "password",
+        ("account", "forget") => "forget-device",
+        ("server", "invite" | "invites") => return server_invite(args),
         ("server", "" | "show" | "info") => "admin",
         (
             "server",
@@ -217,6 +230,13 @@ fn command(group: &str, word: &str, rest: &str, ctx: &Context) -> Input {
         "login" => Input::Login,
         "sounds" | "sound" => Input::Sounds(rest.to_string()),
         "logout" => Input::Logout,
+        "password" => Input::ChangePassword,
+        "devices" => Input::Engine(Command::Send(ClientMessage::ListDevices)),
+        "forget-device" => match rest.trim().parse::<usize>() {
+            Ok(n) if n > 0 => Input::ForgetDevice(n),
+            _ => need("the device's number from account devices"),
+        },
+        "paste" => Input::PasteLink,
         "go" | "g" => match find(rest, ctx.items) {
             Ok(item) => Input::Go(item.target()),
             Err(e) => Input::Say(e),
@@ -338,6 +358,97 @@ fn command(group: &str, word: &str, rest: &str, ctx: &Context) -> Input {
         }
         _ => Input::Say(format!("No command {word}. Type help for the list.")),
     }
+}
+
+/// `server invite create [PEOPLE] [DAYS]`, `list` or `revoke ID`.
+fn server_invite(args: &str) -> Input {
+    let words: Vec<&str> = args.split_whitespace().collect();
+    let number = |w: Option<&&str>| w.map(|w| w.parse::<u32>());
+    let invite = |request| Input::Engine(Command::Send(ClientMessage::Invite { request }));
+    match words.first().map(|w| w.to_lowercase()).as_deref() {
+        Some("create" | "new" | "make") => match (number(words.get(1)), number(words.get(2))) {
+            (Some(Err(_)), _) | (_, Some(Err(_))) => Input::Say(
+                "Type server invite create, then if you like how many people and how many days, as in server invite create 5 30.".into(),
+            ),
+            (uses, days) => invite(InviteRequest::Create {
+                uses: uses.and_then(Result::ok),
+                days: days.and_then(Result::ok),
+            }),
+        },
+        None | Some("list") => invite(InviteRequest::List),
+        Some("revoke" | "withdraw" | "remove") => {
+            match words.get(1).and_then(|w| w.parse::<i64>().ok()) {
+                Some(id) => invite(InviteRequest::Revoke { id }),
+                None => Input::Say(
+                    "Type server invite revoke followed by the invitation's number from server invite list.".into(),
+                ),
+            }
+        }
+        Some(other) => Input::Say(format!(
+            "No server invite command {other}. Type server invite create, list or revoke."
+        )),
+    }
+}
+
+/// The device numbered `n` (from 1) in the last list of devices: the
+/// command that logs it out, and the question to ask first.
+pub fn forget_device(n: usize, devices: &[DeviceInfo]) -> Result<(Command, String), String> {
+    let Some(d) = n.checked_sub(1).and_then(|i| devices.get(i)) else {
+        return Err(if devices.is_empty() {
+            "Type account devices first to list them.".into()
+        } else {
+            format!("There is no device {n}. Type account devices to list them again.")
+        });
+    };
+    if d.this_device {
+        return Err("That is this device. To log it out for good, type account logout.".into());
+    }
+    Ok((
+        Command::Send(ClientMessage::ForgetDevice { device: Some(d.id) }),
+        format!(
+            "Log out {}? It must log in again, and be linked again, to be used.",
+            d.name
+        ),
+    ))
+}
+
+/// The devices, numbered for `account forget-device N`.
+pub fn device_lines(devices: &[DeviceInfo]) -> String {
+    if devices.is_empty() {
+        return "No device stays logged in as you.".into();
+    }
+    devices
+        .iter()
+        .enumerate()
+        .map(|(n, d)| format!("{}: {}.", n + 1, crate::engine::describe_device(d)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The server invitations listed, one a line.
+pub fn invite_lines(invites: &[InviteInfo]) -> String {
+    if invites.is_empty() {
+        return "No invitations are waiting.".into();
+    }
+    invites
+        .iter()
+        .map(|i| format!("{}.", crate::engine::describe_invite(i)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What to say of an invitation just made: how to pass it on.
+pub fn invite_made(invite: &InviteInfo, code: &str, link: &str) -> String {
+    let people = if invite.uses_left == 1 {
+        "one person".to_string()
+    } else {
+        format!("{} people", invite.uses_left)
+    };
+    format!(
+        "Invitation {} lets {people} sign up, until {}. Give them the link, or the code with this server's address. It is shown only now.\nLink: {link}\nCode: {code}",
+        invite.id,
+        crate::engine::describe_time(invite.expires_at)
+    )
 }
 
 fn admin(request: AdminRequest) -> Input {
@@ -1037,6 +1148,84 @@ mod tests {
             matches!(run("contact words sam", None), Input::Engine(Command::SafetyWords(n)) if n == "Sam@example.org")
         );
         assert!(matches!(run("contact verify lobby", None), Input::Say(_)));
+    }
+
+    #[test]
+    fn account_and_invitation_commands() {
+        let ctx = Context {
+            items: &[],
+            current: None,
+        };
+        let parse = |line: &str| parse(line, &ctx);
+        assert!(matches!(parse("account password"), Input::ChangePassword));
+        assert!(matches!(parse("account paste"), Input::PasteLink));
+        assert!(matches!(
+            parse("account devices"),
+            Input::Engine(Command::Send(ClientMessage::ListDevices))
+        ));
+        assert!(matches!(
+            parse("account forget-device 2"),
+            Input::ForgetDevice(2)
+        ));
+        assert!(matches!(parse("account forget-device x"), Input::Say(_)));
+        let invite = |line: &str| match parse(line) {
+            Input::Engine(Command::Send(ClientMessage::Invite { request })) => Some(request),
+            _ => None,
+        };
+        assert_eq!(
+            invite("server invite create"),
+            Some(InviteRequest::Create {
+                uses: None,
+                days: None
+            })
+        );
+        assert_eq!(
+            invite("server invite create 5 30"),
+            Some(InviteRequest::Create {
+                uses: Some(5),
+                days: Some(30)
+            })
+        );
+        assert_eq!(invite("server invite list"), Some(InviteRequest::List));
+        assert_eq!(invite("server invites"), Some(InviteRequest::List));
+        assert_eq!(
+            invite("server invite revoke 3"),
+            Some(InviteRequest::Revoke { id: 3 })
+        );
+        assert_eq!(invite("server invite revoke"), None);
+        assert_eq!(invite("server invite create lots"), None);
+
+        let devices = [
+            DeviceInfo {
+                id: 7,
+                name: "Phone".into(),
+                created_at: 0,
+                last_seen: None,
+                this_device: false,
+            },
+            DeviceInfo {
+                id: 3,
+                name: "Laptop".into(),
+                created_at: 0,
+                last_seen: Some(5),
+                this_device: true,
+            },
+        ];
+        let (command, question) = forget_device(1, &devices).unwrap();
+        assert!(matches!(
+            command,
+            Command::Send(ClientMessage::ForgetDevice { device: Some(7) })
+        ));
+        assert!(question.contains("Phone"));
+        assert!(
+            forget_device(2, &devices)
+                .unwrap_err()
+                .contains("account logout")
+        );
+        assert!(forget_device(3, &devices).is_err());
+        let lines = device_lines(&devices);
+        assert!(lines.starts_with("1: Phone, logged in"), "{lines}");
+        assert!(lines.contains("2: Laptop (this device)"), "{lines}");
     }
 
     #[test]

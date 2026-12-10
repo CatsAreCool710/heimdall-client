@@ -11,7 +11,7 @@ use ratatui::widgets::Paragraph;
 
 use heimdall_core::engine::{self, printable};
 
-use crate::model::{Focus, Model, Pane, Screen};
+use crate::model::{Focus, LoginMode, Model, Pane, Screen};
 
 /// Marks the selected row of the focused list; other lists' selected rows
 /// get [`OTHER_MARK`]. Never colour alone.
@@ -148,46 +148,61 @@ fn draw_login(frame: &mut Frame, model: &mut Model) {
     let area = frame.area();
     let width = usize::from(area.width);
     let form = &model.login;
+    let (heading, keys) = match form.mode {
+        LoginMode::LogIn => (
+            "Heimdall: log in",
+            "Enter logs in. Tab moves between the address and the password. A Heimdall link may be pasted at the address. F2 signs up for a new account. F3 logs in with your browser instead of the password. F10 quits.",
+        ),
+        LoginMode::SignUp => (
+            "Heimdall: sign up for a new account",
+            "Enter goes on to the next line; on the last, it signs up. Tab and Shift+Tab move between the lines. The invitation and the note may stay empty. F2 or Escape goes back to logging in. F10 quits.",
+        ),
+        LoginMode::Browser => (
+            "Heimdall: log in with your browser",
+            "Type the code and press Enter. Escape goes back to logging in with the password. F10 quits.",
+        ),
+    };
     let mut lines = vec![
-        Line::styled(bar("Heimdall: log in", width), heading_style(model, true)),
+        Line::styled(bar(heading, width), heading_style(model, true)),
         Line::raw(""),
     ];
-    let address = format!("Address: {}", form.address.text);
-    let password = format!(
-        "Password: {}",
-        "*".repeat(form.password.text.chars().count())
-    );
-    lines.push(Line::raw(address));
-    lines.push(Line::raw(password));
+    if form.mode == LoginMode::Browser {
+        lines.push(Line::raw(format!(
+            "Address: {}",
+            printable(&form.address.text)
+        )));
+    }
+    let first_row = lines.len();
+    let mut cursor_row = first_row;
+    let mut cursor_x = 0;
+    for (i, &field) in form.fields().iter().enumerate() {
+        let typed = form.text(field);
+        let hidden = form.shown_hidden(field);
+        let shown = |text: &str| {
+            if hidden {
+                "*".repeat(text.chars().count())
+            } else {
+                text.to_string()
+            }
+        };
+        lines.push(Line::raw(format!(
+            "{}{}",
+            field.label(),
+            shown(&typed.text)
+        )));
+        if field == form.field {
+            cursor_row = first_row + i;
+            cursor_x = text_width(field.label()) + text_width(&shown(typed.before_cursor()));
+        }
+    }
     lines.push(Line::raw(""));
     for message in &form.message {
         lines.extend(wrap(message, width).into_iter().map(Line::raw));
     }
     lines.push(Line::raw(""));
-    lines.extend(
-        wrap(
-            "Enter goes on. Tab moves between the address and the password. F10 quits.",
-            width,
-        )
-        .into_iter()
-        .map(Line::raw),
-    );
+    lines.extend(wrap(keys, width).into_iter().map(Line::raw));
     frame.render_widget(Paragraph::new(lines), area);
-    let (row, prefix, field) = if form.on_password {
-        (
-            3,
-            "Password: ".to_string(),
-            "*".repeat(form.password.cursor),
-        )
-    } else {
-        (
-            2,
-            "Address: ".to_string(),
-            form.address.before_cursor().to_string(),
-        )
-    };
-    let x = text_width(&prefix) + text_width(&field);
-    set_cursor(frame, area, x, row);
+    set_cursor(frame, area, cursor_x, cursor_row);
 }
 
 fn set_cursor(frame: &mut Frame, area: Rect, x: usize, y: usize) {
@@ -299,8 +314,21 @@ fn draw_main(frame: &mut Frame, model: &mut Model) {
     // The command line, scrolled sideways to keep the cursor in sight.
     let prompt = model.prompt();
     let width = usize::from(command.width);
-    let before = text_width(prompt) + text_width(model.input.before_cursor());
-    let line = format!("{prompt}{}", model.input.text);
+    // A hidden answer, or a link that works like a password, shows as
+    // stars.
+    let (text, before_cursor) = if model.hides_input() {
+        (
+            "*".repeat(model.input.text.chars().count()),
+            "*".repeat(model.input.cursor),
+        )
+    } else {
+        (
+            model.input.text.clone(),
+            model.input.before_cursor().to_string(),
+        )
+    };
+    let before = text_width(prompt) + text_width(&before_cursor);
+    let line = format!("{prompt}{text}");
     let skip = before.saturating_sub(width.saturating_sub(1));
     let shown: String = {
         let mut skipped = 0;
@@ -457,6 +485,7 @@ mod tests {
             server: "wss://heimdall.example.org/ws".into(),
             admin: false,
             quic: true,
+            web: true,
         });
         m.event(Event::Lists {
             channels: vec![ChannelInfo {
@@ -498,5 +527,54 @@ mod tests {
         assert_eq!(rows[2], "Address: kim@example.org");
         assert_eq!(rows[3], "Password: ******");
         assert_eq!(cursor, Position::new(16, 3));
+    }
+
+    #[test]
+    fn the_sign_up_screen_hides_passwords_and_the_invitation() {
+        let mut m = Model::new(true);
+        m.paste("heimdall://invite?domain=example.org&code=abcdefghijklmnop");
+        m.paste("kim");
+        m.login.password.set("pw");
+        m.login.again.set("pw");
+        let (rows, cursor) = screen(&mut m);
+        assert_eq!(rows[0], "Heimdall: sign up for a new account");
+        assert_eq!(rows[2], "Address: kim");
+        assert_eq!(rows[3], "Password: **");
+        assert_eq!(rows[4], "Password again: **");
+        assert_eq!(
+            rows[5],
+            format!("Invitation, if you have one: {}", "*".repeat(16))
+        );
+        assert_eq!(rows[6], "Note for the admins, if you like:");
+        assert_eq!(cursor, Position::new(12, 2));
+        assert!(!rows.iter().any(|r| r.contains("abcdefgh")));
+    }
+
+    #[test]
+    fn hidden_answers_and_secret_links_show_as_stars() {
+        let mut m = Model::new(true);
+        m.new_session(false);
+        m.event(Event::Connected {
+            name: "kim".into(),
+            address: "kim@example.org".into(),
+            server: "wss://heimdall.example.org/ws".into(),
+            admin: false,
+            quic: true,
+            web: true,
+        });
+        m.submit("account password");
+        m.paste("old");
+        let (rows, cursor) = screen(&mut m);
+        assert_eq!(rows[19], "Current password, not shown: ***");
+        assert_eq!(cursor, Position::new(32, 19));
+        m.key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        m.paste("heimdall://login?address=kim%40example.org&token=abc");
+        let (rows, _) = screen(&mut m);
+        // Scrolled sideways, as it is longer than the row.
+        assert!(rows[19].ends_with("********"), "{}", rows[19]);
+        assert!(!rows[19].contains("heimdall") && !rows[19].contains("abc"));
     }
 }

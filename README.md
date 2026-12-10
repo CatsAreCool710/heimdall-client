@@ -120,6 +120,8 @@ heimdall-cli login kim@example.org
 heimdall-cli --server 127.0.0.1:7373 login kim@heimdall.test
 heimdall-cli login --link
 heimdall-cli --browser login kim@example.org
+heimdall-cli account signup kim@example.org
+heimdall-cli account signup --invite
 heimdall-cli
 ```
 
@@ -142,7 +144,27 @@ With `--browser` it never sees the password: it prints a web address to
 open in any browser, on a phone if you like. Log in there and allow the
 app; the page shows a code to type back. The app then shows on your
 account page, where you can log it out. With `--no-remember` too, it gives
-its login back when you quit.
+its login back when you quit. A server whose web pages are off says so,
+and you log in with the password instead.
+
+`heimdall-cli account signup [ADDRESS]` makes a new account, then logs in
+and keeps the login as `heimdall-cli login` does. It asks for the address
+if not given, the password twice (not shown), and a note for the server's
+admins, for servers where they approve new accounts. If the account must
+wait for approval, it says so and ends; log in with `heimdall-cli login`
+once it is approved. With `--invite` it first asks for an invitation from
+the server, its code or link, without showing it: an invitation works
+like a password, so it is never taken on the command line. An invitation
+link also says which server it is for, so a bare name will do for the
+address.
+
+Wherever `heimdall-cli` asks for your address, you may paste a Heimdall
+link instead. A login link logs in as its account, once you say yes to
+what it names; an invitation link starts a sign-up with it; a channel link
+is kept and the channel added once you are logged in. A login link or
+invitation shows as stars while it is on the line, and is never kept in
+the input line's history. `heimdall-cli login --link` takes any of the
+three, pasted where it is not shown.
 
 - **F1**, or Enter on an empty line, starts talking to the chosen
   conversation; press again to stop. **F10** or Control+D quits.
@@ -163,7 +185,16 @@ its login back when you quit.
     `accept`.
   - `history [NAME]`, `history clear`, `history keep DAYS HOURS`.
   - `account`: `link CODE`, `recovery`, `recover WORDS`, `startover`,
-    `changekeys`, `login`, `logout`.
+    `changekeys`, `login`, `logout`; `password` asks for the current and
+    the new password (twice), unseen, and logs out your other devices;
+    `devices` numbers the devices that stay logged in as you, and
+    `forget-device N` logs out number N, after asking; `paste` asks for a
+    Heimdall link, unseen: a channel link adds the channel, and a login
+    link or invitation says what it is for.
+  - `server invite create [PEOPLE] [DAYS]` makes an invitation that lets
+    someone sign up even when sign-ups are closed, and shows its link and
+    code this once; `server invite list` and `server invite revoke ID`.
+    Members may make them for one person each if the server allows it.
   - `server` for server admins: `signups`, `approve`, `announce`, `motd`
     and more.
   - `sounds`.
@@ -189,9 +220,11 @@ heimdall-cli --yes contact remove sam@example.org
 ```
 
 Options go before the command, as `--yes`, which answers yes to a
-command's question. Recovery words and login links are never taken as
-one-shot commands, where the shell's history and other programs would see
-them. Started with no command while Heimdall already runs, `heimdall-cli`
+command's question. Recovery words, login links and invitations are never
+taken as one-shot commands, where the shell's history and other programs
+would see them. `account devices` and `server invite` work as one-shot
+commands; changing the password and logging out a device are only done in
+the program running Heimdall; `account paste` asks for the link unseen. Started with no command while Heimdall already runs, `heimdall-cli`
 is interactive and works that one too, with no login of its own; it opens
 its input line once that Heimdall says it is connected, and throws away
 what was typed before, so a password typed for a prompt that never came
@@ -258,6 +291,30 @@ connects again. A saved login that cannot get through (the server cannot
 be reached, too many attempts) is tried again by itself, waiting longer
 each time; Enter on the address tries it at once.
 
+On the login screen:
+
+- A Heimdall link may be pasted at the address. A login link names its
+  account and server, and Enter logs in with it (Escape leaves it); an
+  invitation link opens the sign-up with the invitation filled in; a
+  channel link is kept, and the channel added once you are logged in. A
+  login link or invitation at the address shows as stars.
+- **F2** signs up for a new account: the address (a bare name will do
+  with an invitation link), the password twice, an invitation's code or
+  link if you have one, and a note for the server's admins. Enter goes on
+  line by line and signs up on the last. The passwords and the invitation
+  show as stars. If the account must wait for an admin's approval, it
+  says so and goes back to logging in. F2 again or Escape goes back.
+- **F3** logs in with your browser instead of the password, as the
+  address typed: with a desktop (`DISPLAY` or `WAYLAND_DISPLAY` set) it
+  opens the browser; it always shows the web address, to open on this or
+  any other device, then asks for the code the page shows. A server whose
+  web pages are off says so. Escape goes back.
+
+In the command line, `account password` and `account paste` ask on the
+command line itself, which shows stars until they are answered (Escape
+leaves them); a login link or invitation typed or pasted there shows as
+stars too, and is never brought back by Up.
+
 The screen, top to bottom, one full-width pane above another and no
 borders: a status line (connected or not, your status, talking or not,
 invitations and missed turns waiting), the conversation list, the chosen
@@ -313,6 +370,51 @@ this computer stays logged in with or end the current one. Links that would
 connect without encryption (`ws://`) to anything but this computer are
 refused.
 
+The app opens every kind of `heimdall://` link, from the system or pasted:
+into the Address box, into Create a new account, or with File, Paste a
+link (Ctrl+Shift+K), which reads the clipboard. A pasted link is taken out
+of the box at once and never shown or logged, as login links and
+invitations work like passwords.
+
+- A login link logs in, after the same question as above.
+- A server invitation (`heimdall://invite?...`) opens Create a new account
+  with the server and the code filled in. While you are logged in, the app
+  says the invitation is for a new account and offers to log out to make
+  one.
+- A channel link adds the channel. Before you are logged in, it is kept
+  and added once you are; one the system opens is added only after asking.
+
+Log in with your browser, on the login page, logs in through the server's
+web page instead of typing the password into the app: type your address,
+choose it, log in on the page that opens (or copy its address to another
+device, such as your phone) and allow Heimdall, then type the code the
+page shows. A server with its web pages off says it does not offer this;
+log in with your password there.
+
+Create a new account, on the login page, asks for the address you want, a
+password typed twice (checked before anything is sent), an invitation code
+or link if you have one, and a note for the server's admins. With an
+invitation link the name alone will do: its domain completes the address.
+Then one of three things happens: you are logged in; the account waits for
+an admin to approve it, and the app says so; or the server says why not
+(sign-ups closed, the name taken, the password too short, the invitation
+used up), and the dialog opens again at the box concerned.
+
+Once logged in, the File menu also has:
+
+- Change password: the current one, then the new one twice, all hidden.
+  This device stays logged in (its saved login is replaced); your other
+  devices and browsers are logged out.
+- Devices: the devices and browsers that stay logged in as you, this one
+  marked. Forget device logs the selected one out, after asking; it is not
+  offered for this device, which File, Log out is for.
+- Invite someone to this server: makes an invitation that lets someone
+  create an account, even when sign-ups are closed. Admins may say how many
+  people and for how many days; others make one for one person, if the
+  server allows it, and hear why not if it does not. The link and the code
+  are shown once, each in a read-only box with a Copy button. The
+  invitations still waiting are listed below, to withdraw one.
+
 Admins get an Admin menu: sign-up requests, who may sign up, accounts,
 announcements to everyone, the message of the day, and a shortcut to the
 admin page.
@@ -338,6 +440,7 @@ said.
   who is online. Ctrl+Shift+I invites a contact to the selected channel.
 - Ctrl+Shift+V shows the safety words for the selected contact, to verify
   them. Ctrl+Shift+L links a new device with the code it shows.
+  Ctrl+Shift+K opens the Heimdall link on the clipboard.
 - Ctrl+1, Ctrl+2 and Ctrl+3 set your status to available, away or busy;
   Ctrl+Shift+M sets a status message.
 - Ctrl+Shift+S turns spoken announcements on or off. They go through your

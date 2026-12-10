@@ -60,8 +60,8 @@ pub const STOPPED: &str = "Heimdall stopped.";
 pub const LINK_WHERE_RUNNING: &str = "This device is not linked to your account yet. Link it, recover the account or start over in the program running Heimdall. For Heimdall running in the background, stop it, then run heimdall-cli on its own.";
 
 /// Whether a program connected through the socket may have the engine do
-/// `command`. Talking, messages, history, lists, moderation and server
-/// administration are allowed; linking devices, new keys, recovery,
+/// `command`. Talking, messages, history, lists, moderation, server
+/// administration, server invitations and listing devices are allowed; linking devices, new keys, recovery,
 /// logging out and other raw account requests are not. Commands added
 /// later are refused until listed here.
 pub fn allowed(command: &Command) -> bool {
@@ -100,6 +100,11 @@ pub fn allowed(command: &Command) -> bool {
             | Command::SetVerified(..)
             | Command::AcceptKeys(_)
             | Command::Send(ClientMessage::Admin(_))
+            // Server invitations (the server decides who may make them) and
+            // the list of devices. Changing the password, forgetting a
+            // device and signing up stay with the program running Heimdall.
+            | Command::Send(ClientMessage::Invite { .. })
+            | Command::Send(ClientMessage::ListDevices)
     )
 }
 
@@ -1029,7 +1034,7 @@ mod tests {
             Command::Recover("one two".into()),
             Command::GiveBackLogin,
             Command::Quit,
-            Command::Send(ClientMessage::ForgetDevice),
+            Command::Send(ClientMessage::ForgetDevice { device: None }),
             // A program cannot pass as the one running Heimdall.
             Command::Scripted(Box::new(Command::TalkStop)),
         ] {
@@ -1085,6 +1090,7 @@ mod tests {
             server: "ws://127.0.0.1:7373/ws".into(),
             admin: false,
             quic: false,
+            web: true,
         };
         hub.publish(&connected);
         assert_eq!(kept(), vec![connected]);

@@ -21,6 +21,7 @@ use heimdall_core::history::{HistoryItem, ItemKind};
 use heimdall_core::links;
 use heimdall_core::logs;
 use heimdall_core::sounds;
+mod account;
 mod scripting;
 mod speech;
 mod talk_key;
@@ -100,6 +101,10 @@ const ID_CH_PUBLIC: i32 = 1065;
 const ID_INVITATIONS: i32 = 1066;
 const ID_AUTO_JOIN: i32 = 1067;
 const ID_CONTROL_SOCKET: i32 = 1068;
+const ID_CHANGE_PASSWORD: i32 = 1069;
+const ID_DEVICES: i32 = 1070;
+const ID_SERVER_INVITE: i32 = 1071;
+const ID_PASTE_LINK: i32 = 1072;
 const ID_LOG_OFF: i32 = 1025;
 const ID_LOG_NORMAL: i32 = 1026;
 const ID_LOG_DETAILED: i32 = 1027;
@@ -130,6 +135,7 @@ Ctrl+M writes a message to the selected conversation. Ctrl+G nudges the selected
 Ctrl+P plays the missed turns of the selected conversation; Ctrl+Shift+P plays the last one again; Ctrl+Shift+X stops playing. Ctrl+Shift+R reads the newest unread message.\n\
 The history list below the conversations shows what this computer kept of the selected one. Enter plays a turn or replies to a message, Escape stops playing, and the Applications key or Shift+F10 opens its menu.\n\
 Ctrl+Shift+L links a new device to your account, with the code it shows.\n\
+Ctrl+Shift+K opens the Heimdall link on the clipboard: a channel link adds the channel, a login link logs in after asking, and an invitation is for creating a new account.\n\
 Ctrl+1, Ctrl+2 and Ctrl+3 set your status to available, away or busy. Ctrl+Shift+M sets a status message.\n\
 Ctrl+Shift+S turns spoken announcements on or off. Ctrl+L logs out. Ctrl+Q quits.\n\
 Talking stops by itself when the window loses focus, such as when you switch to another window or a dialog opens.\n\
@@ -347,6 +353,8 @@ struct App {
     address: String,
     /// The WebSocket we are connected to, for the account web page.
     server_url: String,
+    /// Whether the server has its web pages (account and admin pages).
+    web: bool,
     admin: Option<AdminView>,
     /// The Channel menu has its admin commands.
     channel_admin: bool,
@@ -389,6 +397,20 @@ struct App {
     control: control::Hub,
     /// Said that another Heimdall serves the control socket.
     control_busy_said: bool,
+    /// The sign-up this session makes, until it is logged in.
+    signup: Option<account::SignupForm>,
+    /// A sign-up the server turned down, and why: the dialog opens again.
+    signup_failed: Option<(account::SignupForm, String)>,
+    /// A channel link to add once logged in.
+    pending_link: Option<String>,
+    /// Finding the server's login page for a browser login.
+    browser_busy: bool,
+    /// This session logged in through the browser without staying logged
+    /// in: its login is given back when it ends.
+    browser_temporary: bool,
+    /// The Devices and Invite dialogs, while open.
+    devices_view: Option<account::DevicesView>,
+    invites_view: Option<account::InvitesView>,
 }
 
 type Shared = Rc<RefCell<App>>;
@@ -397,6 +419,20 @@ impl App {
     fn say(&mut self, text: &str) {
         self.w.activity.append_text(&format!("{text}\n"));
         self.speech.say(text);
+    }
+
+    /// Says `text` in answer to a key press or button in a dialog, even
+    /// with spoken announcements off, as the talk key dialog does. `moved`
+    /// when the focus was just moved: the screen reader announcing it cuts
+    /// the text off, so it is said again after.
+    fn answer(&mut self, text: &str, moved: bool) {
+        let on = self.speech.enabled;
+        self.speech.enabled = true;
+        self.speech.say(text);
+        if moved {
+            self.speech.focus_moved();
+        }
+        self.speech.enabled = on;
     }
 
     /// Builds the menu bar for what this account may do now.
@@ -707,27 +743,48 @@ impl App {
             return;
         }
         if self.logged_in() && links::saved_token(&self.address).is_some() {
-            self.send_msg(ClientMessage::ForgetDevice);
+            self.send_msg(ClientMessage::ForgetDevice { device: None });
             links::forget_token(&self.address);
         }
+        self.give_back_browser_login();
         // Dropping the engine closes the connection; its Closed event
         // returns to the login page.
         self.engine = None;
+    }
+
+    /// A browser login not to be remembered is given back as the session
+    /// ends, so it does not stay usable on the server.
+    fn give_back_browser_login(&mut self) {
+        if std::mem::take(&mut self.browser_temporary) {
+            self.send(Command::GiveBackLogin);
+        }
     }
 
     /// Handles an engine event. Returns it back if it needs a dialog,
     /// which is shown once the app is no longer borrowed.
     fn handle(&mut self, event: Event) -> Option<Event> {
         match event {
+            // A new token while logged in comes with a changed password.
+            // It replaces the saved one, if this computer stays logged in;
+            // a session not remembered keeps nothing.
+            Event::DeviceToken(token) if self.logged_in() => {
+                if links::saved_token(&self.address).is_some()
+                    && let Err(e) = links::save_token(&self.address, &token)
+                {
+                    self.say(&format!("Could not save the login on this computer: {e}"));
+                }
+            }
             Event::DeviceToken(token) => self.new_token = Some(token),
             Event::Connected {
                 address,
                 server,
                 admin,
+                web,
                 ..
             } => {
                 self.address = address;
                 self.server_url = server;
+                self.web = web;
                 // A talk key chosen on the login page was let go there,
                 // where nothing listens for it.
                 self.key_held = false;
@@ -760,8 +817,18 @@ impl App {
                 self.show_state();
                 self.w.book.set_selection(1);
                 self.w.list.set_focus();
+                if self.signup.take().is_some() {
+                    let text = format!(
+                        "Your account {} is made, and you are logged in.",
+                        self.address
+                    );
+                    self.say(&text);
+                }
                 if admin {
                     self.say("You are an admin of this server: see the Admin menu.");
+                }
+                if let Some(link) = self.pending_link.take() {
+                    self.send(Command::JoinLink(link));
                 }
                 self.speech.focus_moved();
             }
@@ -911,8 +978,27 @@ impl App {
                 self.say(&text);
             }
             Event::Motd(_) | Event::Keep(_) => {}
+            Event::SignupPending { address } => {
+                // Closed follows, saying the account waits for an admin.
+                self.signup = None;
+                self.w.username.set_value(&address);
+                self.config.write_string("username", &address);
+                self.config.flush(false);
+            }
+            // The engine says so; the new login came as DeviceToken.
+            Event::PasswordChanged => {}
+            Event::Devices(devices) => self.devices_came(devices),
+            Event::InviteCreated { invite, code, link } => self.invite_created(invite, code, link),
+            Event::Invites(invites) => self.invites_came(invites),
             Event::Closed(reason) => {
+                let failed_signup = self.signup.take();
                 self.reset_session();
+                if let Some(form) = failed_signup {
+                    // The create-account dialog opens again, and says why.
+                    self.set_login_status(&reason);
+                    self.signup_failed = Some((form, reason));
+                    return Some(Event::Closed(String::new()));
+                }
                 self.status_line(&reason);
                 self.w.password.set_focus();
                 // The screen reader announcing the password field cuts off
@@ -925,6 +1011,7 @@ impl App {
 
     /// Ends the session, if there is one, and goes back to the login page.
     fn reset_session(&mut self) {
+        self.give_back_browser_login();
         self.engine = None;
         self.update_control();
         self.engine_talking = false;
@@ -1124,6 +1211,10 @@ impl App {
             self.say("Log in first.");
             return;
         };
+        if !self.web {
+            self.say("This server has no web pages. Manage your account from the File menu here: Change password, Devices and Invite someone; admins use the Admin menu.");
+            return;
+        }
         let url = account.trim_end_matches("/account").to_string() + page;
         if let Err(e) = webbrowser::open(&url) {
             self.say(&format!("Could not open the browser: {e}"));
@@ -1147,7 +1238,7 @@ fn ask(parent: &Frame, question: &str, title: &str) -> Option<String> {
     ask_with(parent, question, title, "").filter(|v| !v.is_empty())
 }
 
-fn confirm(parent: &Frame, question: &str, title: &str) -> bool {
+fn confirm(parent: &dyn WxWidget, question: &str, title: &str) -> bool {
     let dialog = MessageDialog::builder(parent, question, title)
         .with_style(
             MessageDialogStyle::YesNo
@@ -1351,7 +1442,9 @@ fn action(app: &Shared, id: i32) {
         ID_ADD_CHANNEL => {
             let question = "Name of the channel to add, or a link to it:";
             if let Some(text) = ask(&frame, question, "Add channel") {
-                if text.trim().to_lowercase().starts_with("heimdall:") {
+                if account::pasted_link(&text) {
+                    account::open_link(app, &text, false);
+                } else if text.trim().to_lowercase().starts_with("heimdall:") {
                     app.borrow().send(Command::JoinLink(text));
                 } else {
                     app.borrow().send(Command::AddChannel(text));
@@ -1415,7 +1508,11 @@ fn action(app: &Shared, id: i32) {
                 "Name or address of the person to add, as in kim or kim@example.org:",
                 "Add contact",
             ) {
-                app.borrow().send(Command::AddContact(name));
+                if account::pasted_link(&name) {
+                    account::open_link(app, &name, false);
+                } else {
+                    app.borrow().send(Command::AddContact(name));
+                }
             }
         }
         ID_REMOVE => {
@@ -1537,6 +1634,10 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
             }
         }
         ID_LOG_OUT => app.borrow_mut().log_out(),
+        ID_CHANGE_PASSWORD => account::change_password_dialog(app),
+        ID_DEVICES => account::devices_dialog(app),
+        ID_SERVER_INVITE => account::invite_dialog(app),
+        ID_PASTE_LINK => account::paste_link(app),
         ID_QUIT => {
             frame.close(false);
         }
@@ -2331,6 +2432,27 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
             "Devices, password and login links, in the browser",
         )
         .append_item(
+            ID_CHANGE_PASSWORD,
+            "Change pass&word...",
+            "Change your password; your other devices are logged out",
+        )
+        .append_item(
+            ID_DEVICES,
+            "De&vices...",
+            "The devices that stay logged in as you, and logging one out",
+        )
+        .append_item(
+            ID_SERVER_INVITE,
+            "&Invite someone to this server...",
+            "Make an invitation that lets someone create an account here",
+        )
+        .append_item(
+            ID_PASTE_LINK,
+            "&Paste a link\tCtrl+Shift+K",
+            "Open the Heimdall link on the clipboard: a channel, a login or an invitation",
+        )
+        .append_separator()
+        .append_item(
             ID_LINK_DEVICE,
             "Link a &device...\tCtrl+Shift+L",
             "Give a new device your account's keys, with the code it shows",
@@ -2752,15 +2874,23 @@ fn settings() -> Config {
     )
 }
 
-/// A login link from the command line, as when one is opened from the web.
+/// A `heimdall:` link from the command line, as when the system opens one
+/// from the web or a mail: a login link, an invitation or a channel link.
 fn link_argument() -> Option<String> {
-    std::env::args()
-        .skip(1)
-        .find(|a| a.starts_with("heimdall:"))
+    link_in_args(std::env::args().skip(1))
+}
+
+/// The first argument that is a `heimdall:` link, in any case.
+fn link_in_args(mut args: impl Iterator<Item = String>) -> Option<String> {
+    args.find(|a| {
+        a.trim_start()
+            .get(..9)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("heimdall:"))
+    })
 }
 
 /// Handles a message from another copy of the app, or a link the app was
-/// started with: a login link, or a request to come to the front.
+/// started with: any Heimdall link, or a request to come to the front.
 fn incoming(app: &Shared, text: &str) {
     let frame = app.borrow().w.frame;
     if frame.is_iconized() {
@@ -2771,11 +2901,13 @@ fn incoming(app: &Shared, text: &str) {
     if text == IPC_SHOW || text.is_empty() {
         return;
     }
-    let Some(link) = engine::parse_login_link(text) else {
-        app.borrow_mut()
-            .say("Got a link that is not a Heimdall login link; ignored it.");
-        return;
-    };
+    account::open_link(app, text, true);
+}
+
+/// Logs in with a login link, once the user says yes knowing whose it is
+/// and where it goes; ends any session first.
+fn confirm_login_link(app: &Shared, link: LoginLink) {
+    let frame = app.borrow().w.frame;
     let host = match links::link_server_host(&link.server, &link.address) {
         Ok(host) => host,
         Err(why) => {
@@ -2841,7 +2973,7 @@ Say yes only if you just asked for this link on your own account page.",
 fn main() {
     SystemOptions::set_option_by_int("msw.no-manifest-check", 1);
     let _ = wxdragon::main(|_| {
-        // One copy per user. A second copy (say, opened by a login link)
+        // One copy per user. A second copy (say, opened by a link)
         // hands its link to the first and quits.
         let checker = SingleInstanceChecker::new(&links::instance_name(), None);
         if let Some(checker) = &checker
@@ -2858,7 +2990,8 @@ fn main() {
         if let Some(checker) = checker {
             Box::leak(Box::new(checker));
         }
-        // Make login links open this app. Harmless if it fails.
+        // Make heimdall:// links (logins, invitations, channels) open this
+        // app. Harmless if it fails.
         let _ = links::register_scheme();
 
         let config = settings();
@@ -2956,7 +3089,17 @@ fn main() {
         ls.add(&remember, 0, SizerFlag::All, gap);
         let login_button = Button::builder(&login_page).with_label("&Log in").build();
         login_button.set_default();
-        ls.add(&login_button, 0, SizerFlag::All, gap);
+        let browser_button = Button::builder(&login_page)
+            .with_label("Log in with your &browser...")
+            .build();
+        let login_row = BoxSizer::builder(Orientation::Horizontal).build();
+        login_row.add(&login_button, 0, SizerFlag::Right, gap);
+        login_row.add(&browser_button, 0, SizerFlag::empty(), 0);
+        ls.add_sizer(&login_row, 0, SizerFlag::All, gap);
+        let signup_button = Button::builder(&login_page)
+            .with_label("Create a &new account...")
+            .build();
+        ls.add(&signup_button, 0, SizerFlag::All, gap);
         let login_status = StaticText::builder(&login_page).with_label("").build();
         ls.add(&login_status, 0, SizerFlag::Expand | SizerFlag::All, gap);
         // Centred across, and a little above the middle down.
@@ -3077,6 +3220,7 @@ fn main() {
             talk_key,
             address: String::new(),
             server_url: String::new(),
+            web: true,
             admin: None,
             channel_admin: false,
             channel_private: false,
@@ -3097,6 +3241,13 @@ fn main() {
             control_socket,
             control: control::Hub::new(),
             control_busy_said: false,
+            signup: None,
+            signup_failed: None,
+            pending_link: None,
+            browser_busy: false,
+            browser_temporary: false,
+            devices_view: None,
+            invites_view: None,
         }));
         APP.with(|a| *a.borrow_mut() = Rc::downgrade(&app));
         for problem in sound_problems {
@@ -3120,6 +3271,7 @@ fn main() {
                             }
                             Some(Event::NeedsLink { code }) => needs_link_dialog(&app, &code),
                             Some(Event::RecoveryKey { words }) => recovery_key_dialog(&app, &words),
+                            Some(Event::Closed(_)) => account::signup_again(&app),
                             _ => {}
                         }
                     }
@@ -3180,6 +3332,31 @@ fn main() {
             login_button.on_click(move |_| go());
         }
         password.on_text_enter(move |_| on_login());
+        {
+            let app = app.clone();
+            browser_button.on_click(move |_| account::browser_login(&app));
+        }
+        {
+            let app = app.clone();
+            signup_button.on_click(move |_| {
+                let server = app.borrow().w.server.get_value().trim().to_string();
+                let form = account::SignupForm {
+                    server,
+                    ..account::SignupForm::default()
+                };
+                account::signup_dialog(&app, form, None);
+            });
+        }
+        // A link pasted where the address goes is opened, not kept in the
+        // box: a login link asks to log in, an invitation opens Create an
+        // account, a channel link is added once logged in.
+        username.on_text_changed(move |_| {
+            let text = username.get_value();
+            if account::pasted_link(&text) {
+                username.change_value("");
+                account::soon(move |app| account::open_link(app, &text, false));
+            }
+        });
 
         // Menus and buttons.
         {
@@ -3291,7 +3468,11 @@ fn main() {
             let app = app.clone();
             frame.on_close(move |event| {
                 // Closing keeps a saved login; only Log out forgets it.
-                app.borrow_mut().engine = None;
+                {
+                    let mut a = app.borrow_mut();
+                    a.give_back_browser_login();
+                    a.engine = None;
+                }
                 PUMP.with(|p| {
                     if let Ok(mut p) = p.try_borrow_mut() {
                         p.take();
@@ -3345,6 +3526,21 @@ mod tests {
         );
         // An odd last byte is dropped, not a panic.
         assert_eq!(ipc_text(&[b's', 0, b'h'], IPCFormat::UnicodeText), "s");
+    }
+
+    #[test]
+    fn every_kind_of_link_is_taken_from_the_command_line() {
+        let args = |list: &[&str]| link_in_args(list.iter().map(|a| a.to_string()));
+        for link in [
+            "heimdall://login?address=kim%40heimdall.test&token=abc",
+            "heimdall://invite?domain=heimdall.test&code=abcdefghijklmnop",
+            "heimdall://channel/heimdall.test/Book%20club",
+            "HEIMDALL://channel/heimdall.test/x",
+        ] {
+            assert_eq!(args(&["--flag", link]).as_deref(), Some(link));
+        }
+        assert_eq!(args(&[]), None);
+        assert_eq!(args(&["--flag", "https://example.org"]), None);
     }
 
     #[test]

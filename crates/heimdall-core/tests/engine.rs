@@ -76,6 +76,11 @@ async fn start_server_for(domain: &str, advertise: bool) -> Server {
 
 /// As [`start_server_for`], with QUIC (on a free local port) or without.
 async fn start_server_with(domain: &str, advertise: bool, quic: bool) -> Server {
+    start_server_configured(domain, advertise, quic, "").await
+}
+
+/// As [`start_server_with`], with `extra` added to the config file.
+async fn start_server_configured(domain: &str, advertise: bool, quic: bool, extra: &str) -> Server {
     // Logs show with --nocapture, for a failing test.
     let log = std::env::var("HEIMDALL_TEST_LOG").ok();
     let _ = tracing_subscriber::fmt()
@@ -101,7 +106,7 @@ async fn start_server_with(domain: &str, advertise: bool, quic: bool) -> Server 
             "[server]\ndomain = \"{domain}\"\nbind = \"{addr}\"\n{websocket}\n\
              [database]\npath = \"heimdall.db\"\n\n[push]\nenabled = false\n\n\
              [quic]\n{quic}\n\n\
-             [logging]\nlevel = \"{}\"\n",
+             [logging]\nlevel = \"{}\"\n{extra}",
             if log.is_some() { "info" } else { "warn" },
             quic = if quic {
                 "bind = \"127.0.0.1:0\""
@@ -435,7 +440,7 @@ async fn staying_logged_in_uses_a_device_token() {
     assert!(matches!(&connected, Event::Connected { name, .. } if name == "Kim"));
 
     // Logging out for good revokes it, and the app hears so next time.
-    again.send(Command::Send(ClientMessage::ForgetDevice));
+    again.send(Command::Send(ClientMessage::ForgetDevice { device: None }));
     again.wait_say("This device is logged out").await;
     let mut third = Client::start_with(token_login(&token));
     third
@@ -1415,7 +1420,7 @@ async fn keys_carry_over_and_logging_out_deletes_them() {
     );
 
     // Logging out for good deletes this device's keys.
-    kim.send(Command::Send(ClientMessage::ForgetDevice));
+    kim.send(Command::Send(ClientMessage::ForgetDevice { device: None }));
     kim.wait_say("This device is logged out").await;
     kim.send(Command::Quit);
     kim.wait(|e| matches!(e, Event::Closed(_))).await;
@@ -1612,7 +1617,7 @@ async fn logging_out_deletes_the_keys_when_the_server_ends_the_session() {
     });
     kim.wait(|e| matches!(e, Event::Lists { .. })).await;
     assert!(store.exists());
-    kim.send(Command::Send(ClientMessage::ForgetDevice));
+    kim.send(Command::Send(ClientMessage::ForgetDevice { device: None }));
     kim.wait(|e| matches!(e, Event::Closed(_))).await;
     assert!(!store.exists(), "keys deleted");
 }
@@ -1758,4 +1763,131 @@ async fn channel_keys_never_go_to_or_come_from_a_contact_s_changed_keys() {
         "An invitation to a channel from Sam was signed with keys you have not accepted for them",
     )
     .await;
+}
+
+// --- accounts from the app ------------------------------------------------
+
+fn signup_login(server: &str, name: &str, invite: Option<String>) -> Login {
+    Login {
+        server: server.into(),
+        username: name.into(),
+        secret: Secret::Signup {
+            password: PASSWORD.into(),
+            invite,
+            note: String::new(),
+        },
+        remember_as: Some("New phone".into()),
+        key_store: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signing_up_with_an_invitation_from_an_admin() {
+    use heimdall_proto::InviteRequest;
+    let server = start_server().await;
+    // Sign-ups are closed: no account without an invitation.
+    let mut lee = Client::start_with(signup_login(&server, "Lee", None));
+    lee.wait(|e| matches!(e, Event::Closed(why) if why.contains("closed")))
+        .await;
+
+    let mut root = Client::logged_in(&server, "Root").await;
+    root.send(Command::Send(ClientMessage::Invite {
+        request: InviteRequest::Create {
+            uses: None,
+            days: None,
+        },
+    }));
+    let Event::InviteCreated { code, link, invite } = root
+        .wait(|e| matches!(e, Event::InviteCreated { .. }))
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(invite.uses_left, 1);
+    // The link is what the apps read when it is pasted.
+    let Some(heimdall_core::links::HeimdallLink::Invite(parsed)) =
+        heimdall_core::links::parse_link(&format!("<{link}>"))
+    else {
+        panic!("{link}")
+    };
+    assert_eq!(parsed.code, code);
+
+    let mut lee = Client::start_with(signup_login(&server, "Lee", Some(code.clone())));
+    lee.wait(|e| matches!(e, Event::DeviceToken(_))).await;
+    let connected = lee.wait(|e| matches!(e, Event::Connected { .. })).await;
+    assert!(matches!(connected, Event::Connected { name, .. } if name == "Lee"));
+    // The new account sets up its keys like any first device.
+    lee.wait(|e| matches!(e, Event::Lists { .. })).await;
+
+    // Used up.
+    let mut max = Client::start_with(signup_login(&server, "Max", Some(code)));
+    max.wait(|e| matches!(e, Event::Closed(why) if why.contains("invitation is not valid")))
+        .await;
+    root.send(Command::Send(ClientMessage::Invite {
+        request: InviteRequest::List,
+    }));
+    root.wait(|e| matches!(e, Event::Invites(list) if list.is_empty()))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn devices_listed_and_the_password_changed_from_the_app() {
+    let server = start_server().await;
+    let remembered = |label: &str| Login {
+        server: server.to_string(),
+        username: "Kim".into(),
+        secret: Secret::Password(PASSWORD.into()),
+        remember_as: Some(label.into()),
+        key_store: None,
+    };
+    let mut laptop = Client::start_with(remembered("Laptop"));
+    let Event::DeviceToken(old) = laptop.wait(|e| matches!(e, Event::DeviceToken(_))).await else {
+        unreachable!()
+    };
+    laptop.wait(|e| matches!(e, Event::Lists { .. })).await;
+    let mut phone = Client::start_with(remembered("Phone"));
+    phone.wait(|e| matches!(e, Event::Connected { .. })).await;
+
+    laptop.send(Command::Send(ClientMessage::ListDevices));
+    let Event::Devices(devices) = laptop
+        .wait(|e| matches!(e, Event::Devices(d) if d.len() == 2))
+        .await
+    else {
+        unreachable!()
+    };
+    let here = devices.iter().find(|d| d.this_device).unwrap();
+    assert_eq!(here.name, "Laptop");
+
+    laptop.send(Command::Send(ClientMessage::ChangePassword {
+        old: PASSWORD.into(),
+        new: "another good password".into(),
+    }));
+    let Event::DeviceToken(new) = laptop.wait(|e| matches!(e, Event::DeviceToken(_))).await else {
+        unreachable!()
+    };
+    assert_ne!(new, old);
+    laptop.wait(|e| matches!(e, Event::PasswordChanged)).await;
+    phone.wait_say("password was changed").await;
+    phone.wait(|e| matches!(e, Event::Closed(_))).await;
+    laptop.send(Command::Send(ClientMessage::ListDevices));
+    laptop
+        .wait(|e| matches!(e, Event::Devices(d) if d.len() == 1 && d[0].this_device))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn browser_login_says_plainly_when_the_server_has_no_web_pages() {
+    let server =
+        start_server_configured("example.org", false, false, "[web]\nenabled = false\n").await;
+    let addr = server.to_string();
+    let started = tokio::task::spawn_blocking(move || {
+        heimdall_core::oauth::BrowserLogin::start(&addr, "kim@example.org", "Test").map(|_| ())
+    })
+    .await
+    .unwrap();
+    let error = format!("{:#}", started.unwrap_err());
+    assert!(
+        error.contains(heimdall_core::oauth::NO_WEB_LOGIN),
+        "{error}"
+    );
 }

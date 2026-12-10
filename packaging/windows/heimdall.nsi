@@ -143,7 +143,7 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\${APP}.lnk"
   Delete "$DESKTOP\${APP}.lnk"
 
-  ; The app made heimdall:// login links open it: undo that, if it is
+  ; The app made heimdall:// links open it: undo that, if it is
   ; still this copy that they open.
   ReadRegStr $0 HKCU "Software\Classes\heimdall\shell\open\command" ""
   ${If} $0 == '"$INSTDIR\${EXE}" "%1"'

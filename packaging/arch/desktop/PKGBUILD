@@ -4,7 +4,7 @@
 #   cd packaging/arch/desktop && makepkg -si
 #
 # installs both: heimdall-desktop (the app, with a menu entry that opens
-# heimdall:// login links) and heimdall-cli (heimdall-cli, heimdall-tui and
+# heimdall:// links) and heimdall-cli (heimdall-cli, heimdall-tui and
 # the systemd user units). For the app alone, install only the
 # heimdall-desktop package file it makes: makepkg, then
 #   sudo pacman -U heimdall-desktop-*.pkg.tar.zst

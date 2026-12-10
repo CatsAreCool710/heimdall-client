@@ -19,7 +19,10 @@ use heimdall_core::{links, sounds};
 use heimdall_proto::{AdminRequest, ClientMessage};
 use parking_lot::Mutex;
 
-use crate::app::{Args, Printer, STOP_BACKGROUND, State, list, missed, on_event, recovery};
+use crate::app::{
+    Args, Pasted, Printer, STOP_BACKGROUND, State, list, missed, note_asked, on_event, pasted,
+    recovery,
+};
 
 /// How long a one-shot command waits for the current state.
 const CATCH_UP: Duration = Duration::from_secs(5);
@@ -132,6 +135,9 @@ pub(crate) fn one_shot(args: &Args) -> ExitCode {
                         | Event::SafetyWords { .. }
                         | Event::OwnStatus(_)
                         | Event::Admin { .. }
+                        | Event::Devices(_)
+                        | Event::Invites(_)
+                        | Event::InviteCreated { .. }
                         | Event::Closed(_)
                 );
             on_event(
@@ -209,6 +215,8 @@ pub(crate) fn one_shot(args: &Args) -> ExitCode {
             | Input::Go(_)
             | Input::Login
             | Input::Logout
+            | Input::ChangePassword
+            | Input::ForgetDevice(_)
             | Input::Quit
     );
     if !here && !connected {
@@ -267,8 +275,31 @@ pub(crate) fn one_shot(args: &Args) -> ExitCode {
             ),
         ),
         Input::Engine(command) => {
+            note_asked(&mut state.lock(), &command);
             remote.send(command);
             wait = true;
+        }
+        Input::ChangePassword | Input::ForgetDevice(_) => fail(
+            &mut code,
+            &format!(
+                "Changing the password and logging out other devices are done in the program running Heimdall. For Heimdall running in the background, stop it ({STOP_BACKGROUND}), then run heimdall-cli on its own; account devices lists them here."
+            ),
+        ),
+        Input::PasteLink if !std::io::stdin().is_terminal() => fail(
+            &mut code,
+            "heimdall-cli account paste needs a terminal, to paste the link where it is not shown.",
+        ),
+        Input::PasteLink => {
+            match rpassword::prompt_password("Paste the link (it is not shown): ") {
+                Ok(text) if !text.trim().is_empty() => match pasted(&text) {
+                    Pasted::Join(link) => {
+                        remote.send(Command::JoinLink(link));
+                        wait = true;
+                    }
+                    Pasted::Say(text) => out!("{}", printable(&text)),
+                },
+                _ => fail(&mut code, "No link pasted."),
+            }
         }
         Input::Confirm(command, _) if args.yes => {
             remote.send(command);

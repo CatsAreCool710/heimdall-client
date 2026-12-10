@@ -9,11 +9,12 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use heimdall_core::commands::{self, Context, Input, Item};
 use heimdall_core::control;
 use heimdall_core::engine::{
-    self, Command, Event, InvitationInfo, Refusal, describe_status, printable,
+    self, Command, Event, InvitationInfo, LoginLink, Refusal, describe_status, printable,
 };
 use heimdall_core::history::{HistoryItem, ItemKind};
+use heimdall_core::links::{self, HeimdallLink};
 use heimdall_core::logs::Level;
-use heimdall_proto::{AdminRequest, ClientMessage, Status, Target, is_echo};
+use heimdall_proto::{AdminRequest, ClientMessage, DeviceInfo, Status, Target, is_echo};
 
 /// Lines kept in the activity log.
 pub const LOG_KEPT: usize = 2000;
@@ -22,7 +23,7 @@ const TYPED_KEPT: usize = 100;
 
 /// Said when working the Heimdall running elsewhere, for what only that
 /// program does.
-const ONLY_WHERE_RUNNING: &str = "This works the Heimdall already running on this computer. Linking devices, new keys and recovery are done there. For Heimdall running in the background, stop it (systemctl --user stop heimdall.socket heimdall.service), then start heimdall-tui again.";
+const ONLY_WHERE_RUNNING: &str = "This works the Heimdall already running on this computer. Linking devices, new keys, recovery, changing the password and logging out other devices are done there. For Heimdall running in the background, stop it (systemctl --user stop heimdall.socket heimdall.service), then start heimdall-tui again.";
 /// How far Page Up and Page Down move in a list.
 pub const PAGE: usize = 10;
 
@@ -163,22 +164,254 @@ impl Pane {
     }
 }
 
+/// What the login screen is for.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum LoginMode {
+    #[default]
+    LogIn,
+    /// Making a new account.
+    SignUp,
+    /// Logging in on the server's web page, waiting for its code.
+    Browser,
+}
+
+/// A line of the login screen.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum LoginField {
+    #[default]
+    Address,
+    Password,
+    /// The password again, signing up.
+    Again,
+    /// An invitation's code or link, signing up.
+    Invite,
+    /// For the admins who approve new accounts.
+    Note,
+    /// The code the web page shows.
+    Code,
+}
+
+impl LoginField {
+    /// What the line says before what is typed.
+    pub fn label(self) -> &'static str {
+        match self {
+            LoginField::Address => "Address: ",
+            LoginField::Password => "Password: ",
+            LoginField::Again => "Password again: ",
+            LoginField::Invite => "Invitation, if you have one: ",
+            LoginField::Note => "Note for the admins, if you like: ",
+            LoginField::Code => "Code from the page: ",
+        }
+    }
+
+    /// Shown as stars.
+    pub fn hidden(self) -> bool {
+        matches!(
+            self,
+            LoginField::Password | LoginField::Again | LoginField::Invite
+        )
+    }
+}
+
 /// The login screen.
 #[derive(Debug, Default)]
 pub struct LoginForm {
+    pub mode: LoginMode,
+    /// The line typing goes to.
+    pub field: LoginField,
     pub address: Field,
     pub password: Field,
-    /// Typing goes to the password, not the address.
-    pub on_password: bool,
+    pub again: Field,
+    pub invite: Field,
+    pub note: Field,
+    pub code: Field,
+    /// From an invitation link: the domain a bare name is on, and the
+    /// server to connect to, if it said.
+    pub domain: Option<String>,
+    pub server: Option<String>,
+    /// A login link pasted at the address, used if Enter is pressed.
+    pub link: Option<LoginLink>,
+    /// A channel from a link pasted here, added once logged in.
+    pub join_after: Option<String>,
     /// Why we are here, or what to do.
     pub message: Vec<String>,
 }
 
-/// A question waiting for the user to type yes.
+impl LoginForm {
+    /// The lines there are to type in, top to bottom.
+    pub fn fields(&self) -> &'static [LoginField] {
+        match self.mode {
+            LoginMode::LogIn => &[LoginField::Address, LoginField::Password],
+            LoginMode::SignUp => &[
+                LoginField::Address,
+                LoginField::Password,
+                LoginField::Again,
+                LoginField::Invite,
+                LoginField::Note,
+            ],
+            LoginMode::Browser => &[LoginField::Code],
+        }
+    }
+
+    pub fn text(&self, field: LoginField) -> &Field {
+        match field {
+            LoginField::Address => &self.address,
+            LoginField::Password => &self.password,
+            LoginField::Again => &self.again,
+            LoginField::Invite => &self.invite,
+            LoginField::Note => &self.note,
+            LoginField::Code => &self.code,
+        }
+    }
+
+    fn text_mut(&mut self, field: LoginField) -> &mut Field {
+        match field {
+            LoginField::Address => &mut self.address,
+            LoginField::Password => &mut self.password,
+            LoginField::Again => &mut self.again,
+            LoginField::Invite => &mut self.invite,
+            LoginField::Note => &mut self.note,
+            LoginField::Code => &mut self.code,
+        }
+    }
+
+    /// Whether a line shows as stars: a hidden one, or the address while
+    /// it holds a login link or an invitation.
+    pub fn shown_hidden(&self, field: LoginField) -> bool {
+        field.hidden() || links::holds_secret_link(&self.text(field).text)
+    }
+
+    /// Moves to the next line, or back, round the ends.
+    fn step(&mut self, forward: bool) {
+        let fields = self.fields();
+        let at = fields.iter().position(|f| *f == self.field).unwrap_or(0);
+        let next = if forward {
+            (at + 1) % fields.len()
+        } else {
+            (at + fields.len() - 1) % fields.len()
+        };
+        self.field = fields[next];
+    }
+
+    /// Typing goes to the password: the address is there to log in with.
+    pub fn on_password(&self) -> bool {
+        self.field == LoginField::Password
+    }
+
+    /// Back to logging in with a password, on the address or the password.
+    pub fn log_in_mode(&mut self) {
+        self.mode = LoginMode::LogIn;
+        self.code.take();
+        self.field = if self.address.text.contains('@') {
+            LoginField::Password
+        } else {
+            LoginField::Address
+        };
+    }
+
+    /// What a sign-up made of: forgotten once in, or on leaving it.
+    fn forget_signup(&mut self) {
+        for field in [&mut self.again, &mut self.invite, &mut self.note] {
+            field.take();
+        }
+        self.domain = None;
+        self.server = None;
+    }
+}
+
+/// Said on the login screen when a sign-up starts.
+const SIGNUP_HELP: &str = "Signing up for a new account. Type the address to make, the password twice, and if you have one, the invitation's code or link. Enter goes on to the next line; on the last, it signs up.";
+
+/// Answers typed on the command line that are not shown, one after
+/// another.
+pub enum Hidden {
+    /// account password: the current one, then the new one twice.
+    OldPassword,
+    NewPassword {
+        old: String,
+    },
+    NewAgain {
+        old: String,
+        new: String,
+    },
+    /// account paste.
+    Link,
+}
+
+impl std::fmt::Debug for Hidden {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never what was typed.
+        f.write_str(match self {
+            Hidden::OldPassword => "OldPassword",
+            Hidden::NewPassword { .. } => "NewPassword",
+            Hidden::NewAgain { .. } => "NewAgain",
+            Hidden::Link => "Link",
+        })
+    }
+}
+
+/// A question waiting for the user to type yes, or a hidden answer.
 #[derive(Debug)]
 pub enum Pending {
     Command(Box<Command>),
     Logout,
+    Hidden(Hidden),
+}
+
+/// What to do with a link given to account paste: add a channel, or say
+/// what the link is for.
+#[derive(Debug, PartialEq)]
+pub enum Pasted {
+    Join(String),
+    Say(String),
+}
+
+/// The address for a new account: as typed, or a bare name on the domain
+/// of the invitation. Says what is wrong otherwise.
+pub fn complete_address(text: &str, domain: Option<&str>) -> Result<String, String> {
+    let text = text.trim();
+    let address = match domain {
+        Some(domain) if !text.is_empty() && !text.contains('@') => format!("{text}@{domain}"),
+        _ => text.to_string(),
+    };
+    let good = !address.contains(|c: char| c.is_whitespace() || c == ':' || c == '/')
+        && address.split_once('@').is_some_and(|(name, domain)| {
+            !name.is_empty() && !domain.is_empty() && !domain.contains('@')
+        });
+    if !good {
+        return Err(match domain {
+            Some(domain) => {
+                format!("Type a name for your new account, or a full address ending in @{domain}.")
+            }
+            None => "Type the address to make, such as name@example.org.".to_string(),
+        });
+    }
+    if let Some(domain) = domain
+        && address
+            .rsplit_once('@')
+            .is_some_and(|(_, d)| !d.eq_ignore_ascii_case(domain))
+    {
+        return Err(format!(
+            "The invitation is for {domain}, so the address must end in @{domain}."
+        ));
+    }
+    Ok(address)
+}
+
+pub fn pasted(text: &str) -> Pasted {
+    let Some(link) = links::parse_link(text) else {
+        return Pasted::Say("That is not a Heimdall link this version can read.".into());
+    };
+    let what = link.describe();
+    match link {
+        HeimdallLink::Channel(c) => Pasted::Join(c.to_string()),
+        HeimdallLink::Login(_) => Pasted::Say(format!(
+            "That is {what}. To log in with it, type account logout, which forgets this computer's login and keys for the account used now, then paste it at the address on the login screen."
+        )),
+        HeimdallLink::Invite(_) => Pasted::Say(format!(
+            "That is {what}. It is for someone new to sign up: give it to them, to open in the Heimdall app or to paste on heimdall-tui's sign-up screen."
+        )),
+    }
 }
 
 /// What the program is to do, for a key or a line typed.
@@ -192,6 +425,27 @@ pub enum Action {
         address: String,
         password: Option<String>,
     },
+    /// Log in with a login link pasted.
+    LoginLink(LoginLink),
+    /// Make an account, then log in.
+    Signup {
+        address: String,
+        password: String,
+        invite: Option<String>,
+        note: String,
+        /// Where to connect, from an invitation link.
+        server: Option<String>,
+    },
+    /// Start logging in on the server's web page.
+    BrowserStart {
+        address: String,
+    },
+    /// The code the web page showed.
+    BrowserFinish {
+        code: String,
+    },
+    /// Logging in through the web page is left.
+    BrowserCancel,
     /// Connect again after the session ended.
     Relogin,
     /// Log out for good: ask first if this computer keeps a login.
@@ -256,6 +510,14 @@ pub struct Model {
     show_admin: bool,
     pending_seen: HashSet<String>,
     lists_seen: bool,
+    /// The account's devices, as last listed: for account forget-device N.
+    pub devices: Vec<DeviceInfo>,
+    /// Show the devices, or the server invitations, when they come: they
+    /// were asked for here.
+    show_devices: bool,
+    show_invites: bool,
+    /// The account just signed up for waits for an admin's approval.
+    signup_pending: bool,
 }
 
 impl Model {
@@ -296,6 +558,10 @@ impl Model {
             show_admin: false,
             pending_seen: HashSet::new(),
             lists_seen: false,
+            devices: Vec::new(),
+            show_devices: false,
+            show_invites: false,
+            signup_pending: false,
         }
     }
 
@@ -314,7 +580,12 @@ impl Model {
             ..Model::new(self.plain)
         };
         self.log_pane.selected = self.log.len().saturating_sub(1);
+        // Passwords are not kept once used; a sign-up turned down keeps
+        // the rest, to try again.
         self.login.password.take();
+        self.login.again.take();
+        self.login.code.take();
+        self.login.link = None;
         self.login.message.clear();
     }
 
@@ -324,14 +595,19 @@ impl Model {
         self.connected = false;
         self.talking = false;
         self.login.message = printable(message).lines().map(str::to_string).collect();
-        self.login.on_password = self.login.address.text.contains('@');
+        if self.login.mode == LoginMode::SignUp {
+            self.login.field = LoginField::Address;
+        } else {
+            self.login.log_in_mode();
+        }
     }
 
     /// The address has no saved login: ask for the password.
     pub fn need_password(&mut self, address: &str) {
         self.screen = Screen::Login;
         self.login.address.set(address);
-        self.login.on_password = true;
+        self.login.log_in_mode();
+        self.login.field = LoginField::Password;
         self.login.message = vec![format!(
             "Type the password for {} and press Enter.",
             printable(address)
@@ -427,11 +703,21 @@ impl Model {
 
     /// The prompt before the command line.
     pub fn prompt(&self) -> &'static str {
-        if self.pending.is_some() {
-            "Type yes to go ahead: "
-        } else {
-            "Command: "
+        match &self.pending {
+            Some(Pending::Hidden(Hidden::OldPassword)) => "Current password, not shown: ",
+            Some(Pending::Hidden(Hidden::NewPassword { .. })) => "New password, not shown: ",
+            Some(Pending::Hidden(Hidden::NewAgain { .. })) => "New password again: ",
+            Some(Pending::Hidden(Hidden::Link)) => "Paste the link, not shown: ",
+            Some(_) => "Type yes to go ahead: ",
+            None => "Command: ",
         }
+    }
+
+    /// Whether the command line shows as stars: a hidden answer is being
+    /// typed, or the line holds a login link or an invitation.
+    pub fn hides_input(&self) -> bool {
+        matches!(self.pending, Some(Pending::Hidden(_)))
+            || links::holds_secret_link(&self.input.text)
     }
 
     // --- keys ---------------------------------------------------------------
@@ -451,31 +737,201 @@ impl Model {
     }
 
     fn login_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        let back = key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
-            KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
-                self.login.on_password = !self.login.on_password;
-            }
+            KeyCode::Tab | KeyCode::BackTab => self.login.step(!back),
+            KeyCode::Down => self.login.step(true),
+            KeyCode::Up => self.login.step(false),
             KeyCode::Enter => return self.login_enter(),
+            KeyCode::F(2) if self.login.mode == LoginMode::SignUp => {
+                self.login.forget_signup();
+                self.login.log_in_mode();
+                self.login.message = vec!["Logging in to an account you have.".into()];
+            }
+            KeyCode::F(2) => {
+                let leaving_browser = self.login.mode == LoginMode::Browser;
+                self.login.mode = LoginMode::SignUp;
+                self.login.field = LoginField::Address;
+                self.login.link = None;
+                self.login.message = vec![SIGNUP_HELP.into()];
+                if leaving_browser {
+                    return vec![Action::BrowserCancel];
+                }
+            }
+            KeyCode::F(3) => return self.browser_start(),
+            KeyCode::Esc if self.login.link.is_some() => {
+                self.login.link = None;
+                self.login.message = vec!["Left as it was.".into()];
+            }
+            KeyCode::Esc if self.login.mode != LoginMode::LogIn => {
+                let leaving_browser = self.login.mode == LoginMode::Browser;
+                self.login.forget_signup();
+                self.login.log_in_mode();
+                self.login.message = vec!["Logging in with your password.".into()];
+                if leaving_browser {
+                    return vec![Action::BrowserCancel];
+                }
+            }
             _ => {
-                let field = if self.login.on_password {
-                    &mut self.login.password
-                } else {
-                    &mut self.login.address
-                };
-                field.edit(&key);
+                let field = self.login.field;
+                self.login.text_mut(field).edit(&key);
             }
         }
         Vec::new()
     }
 
-    fn login_enter(&mut self) -> Vec<Action> {
+    /// F3: log in on the server's web page, as the address typed.
+    fn browser_start(&mut self) -> Vec<Action> {
         let address = self.login.address.text.trim().to_string();
-        if !address.contains('@') {
-            self.login.on_password = false;
-            self.login.message = vec!["Type your full address, such as name@example.org.".into()];
+        if !address.contains('@') || links::holds_secret_link(&address) {
+            self.login.field = LoginField::Address;
+            self.login.message = vec![
+                "Type your full address, such as name@example.org, then press F3 to log in with your browser.".into(),
+            ];
             return Vec::new();
         }
-        if !self.login.on_password {
+        self.login.forget_signup();
+        self.login.link = None;
+        self.login.mode = LoginMode::Browser;
+        self.login.field = LoginField::Code;
+        self.login.code.take();
+        self.login.message = vec![format!(
+            "Finding the server for {}, to log in with your browser...",
+            printable(&address)
+        )];
+        vec![Action::BrowserStart { address }]
+    }
+
+    /// The server's web page is ready to log in on: where it is.
+    pub fn browser_ready(&mut self, url: &str, opened: bool) {
+        if self.login.mode != LoginMode::Browser {
+            return;
+        }
+        let address = printable(self.login.address.text.trim());
+        self.login.message = vec![
+            if opened {
+                "Your browser should open at the page to log in. If it does not, open this address in a browser, on this or any other device:".to_string()
+            } else {
+                "Open this address in a browser, on this or any other device:".to_string()
+            },
+            printable(url),
+            format!(
+                "Log in there as {address} and allow the app. Then type the code the page shows, and press Enter."
+            ),
+        ];
+    }
+
+    /// Logging in through the web page did not work: back to the
+    /// password, saying why.
+    pub fn browser_failed(&mut self, why: &str) {
+        self.login.log_in_mode();
+        self.login.message = vec![
+            printable(why),
+            "Press F3 to try again, or log in with your password.".into(),
+        ];
+    }
+
+    /// A link typed or pasted at the address: what it is for is done.
+    fn link_at_address(&mut self, text: &str) {
+        self.login.link = None;
+        match links::parse_link(text) {
+            Some(HeimdallLink::Login(l)) => match links::link_server_host(&l.server, &l.address) {
+                // As in the desktop app: never a link that would send its
+                // token in the clear to another computer.
+                Err(why) => self.login.message = vec![printable(&why)],
+                Ok(_) => {
+                    let what = HeimdallLink::Login(l.clone()).describe();
+                    self.login.forget_signup();
+                    self.login.mode = LoginMode::LogIn;
+                    self.login.field = LoginField::Address;
+                    self.login.address.set(&l.address);
+                    self.login.link = Some(l);
+                    self.login.message = vec![format!(
+                        "That is {}. Press Enter to log in with it, or Escape to leave it.",
+                        printable(&what)
+                    )];
+                }
+            },
+            Some(HeimdallLink::Invite(i)) => {
+                let domain = i.domain.clone();
+                // An address on another server is no use with it.
+                if self
+                    .login
+                    .address
+                    .text
+                    .rsplit_once('@')
+                    .is_some_and(|(_, d)| !d.trim().eq_ignore_ascii_case(&domain))
+                {
+                    self.login.address.set("");
+                }
+                self.login.mode = LoginMode::SignUp;
+                self.login.field = LoginField::Address;
+                self.login.invite.set(&i.code);
+                self.login.server = i.server.clone();
+                self.login.message = vec![
+                    format!(
+                        "That is an invitation to sign up on {}: it is filled in.",
+                        printable(&domain)
+                    ),
+                    format!(
+                        "Type a name for your new account, or a full address ending in @{}. {SIGNUP_HELP}",
+                        printable(&domain)
+                    ),
+                ];
+                self.login.domain = Some(domain);
+            }
+            Some(link @ HeimdallLink::Channel(_)) => {
+                let what = link.describe();
+                if let HeimdallLink::Channel(c) = link {
+                    self.login.join_after = Some(c.to_string());
+                }
+                self.login.message = vec![format!(
+                    "That is {}. It is added once you are logged in. Type your address to log in.",
+                    printable(&what)
+                )];
+            }
+            None => {
+                self.login.message =
+                    vec!["That is not a Heimdall link this version can read.".into()]
+            }
+        }
+    }
+
+    fn login_enter(&mut self) -> Vec<Action> {
+        match self.login.mode {
+            LoginMode::LogIn => {}
+            LoginMode::SignUp => return self.signup_enter(),
+            LoginMode::Browser => {
+                let code = self.login.code.text.trim().to_string();
+                if code.is_empty() {
+                    self.login.message = vec![
+                        "Type the code the page shows, or press Escape to log in with your password.".into(),
+                    ];
+                    return Vec::new();
+                }
+                self.login.code.take();
+                self.login.message = vec!["Checking the code...".into()];
+                return vec![Action::BrowserFinish { code }];
+            }
+        }
+        if let Some(link) = self.login.link.take() {
+            return vec![Action::LoginLink(link)];
+        }
+        let address = self.login.address.text.trim().to_string();
+        if address.to_lowercase().contains("heimdall:") {
+            self.login.address.take();
+            self.link_at_address(&address);
+            return Vec::new();
+        }
+        if !address.contains('@') {
+            self.login.field = LoginField::Address;
+            self.login.message = vec![
+                "Type your full address, such as name@example.org, or paste a Heimdall link."
+                    .into(),
+            ];
+            return Vec::new();
+        }
+        if !self.login.on_password() {
             return vec![Action::Login {
                 address,
                 password: None,
@@ -490,6 +946,80 @@ impl Model {
         vec![Action::Login {
             address,
             password: Some(password),
+        }]
+    }
+
+    /// Enter while signing up: on to the next line, or, on the last, the
+    /// sign-up, once everything it needs is there.
+    fn signup_enter(&mut self) -> Vec<Action> {
+        let form = &mut self.login;
+        if form.field == LoginField::Address
+            && form.address.text.to_lowercase().contains("heimdall:")
+        {
+            let text = form.address.take();
+            self.link_at_address(&text);
+            return Vec::new();
+        }
+        if form.field != LoginField::Note {
+            form.step(true);
+            return Vec::new();
+        }
+        let problem = |form: &mut LoginForm, field, text: &str| {
+            form.field = field;
+            form.message = vec![text.to_string()];
+            Vec::new()
+        };
+        // An invitation link may say the server and domain too.
+        let invite = form.invite.text.trim().to_string();
+        let invite = if invite.is_empty() {
+            None
+        } else {
+            match links::invite_code(&invite) {
+                Some((code, link)) => {
+                    if let Some(link) = link {
+                        form.domain = Some(link.domain);
+                        form.server = link.server;
+                    }
+                    Some(code)
+                }
+                None => {
+                    return problem(
+                        form,
+                        LoginField::Invite,
+                        "That is not an invitation code or link. Type it again, or leave it empty.",
+                    );
+                }
+            }
+        };
+        let address = match complete_address(&form.address.text, form.domain.as_deref()) {
+            Ok(address) => address,
+            Err(why) => return problem(form, LoginField::Address, &why),
+        };
+        if form.password.text.is_empty() {
+            return problem(
+                form,
+                LoginField::Password,
+                "Type a password for the new account.",
+            );
+        }
+        if form.password.text != form.again.text {
+            form.password.take();
+            form.again.take();
+            return problem(
+                form,
+                LoginField::Password,
+                "The two passwords differ. Type the password, then the same again.",
+            );
+        }
+        form.address.set(&address);
+        form.again.take();
+        form.message = vec![format!("Signing up as {}...", printable(&address))];
+        vec![Action::Signup {
+            address,
+            password: form.password.take(),
+            invite,
+            note: form.note.text.trim().to_string(),
+            server: form.server.clone(),
         }]
     }
 
@@ -688,8 +1218,17 @@ impl Model {
     pub fn paste(&mut self, text: &str) {
         let text: String = printable(text).replace(['\n', '\r'], " ");
         match self.screen {
-            Screen::Login if self.login.on_password => self.login.password.insert(&text),
-            Screen::Login => self.login.address.insert(&text),
+            // A link pasted at the address does what it is for.
+            Screen::Login
+                if self.login.field == LoginField::Address
+                    && text.to_lowercase().contains("heimdall:") =>
+            {
+                self.link_at_address(&text)
+            }
+            Screen::Login => {
+                let field = self.login.field;
+                self.login.text_mut(field).insert(&text)
+            }
             Screen::Main => {
                 self.focus = Focus::Command;
                 self.input.insert(&text);
@@ -745,14 +1284,26 @@ impl Model {
     /// A line typed on the command line.
     pub fn submit(&mut self, line: &str) -> Vec<Action> {
         if let Some(pending) = self.pending.take() {
+            if let Pending::Hidden(hidden) = pending {
+                return self.hidden_answer(hidden, line);
+            }
             if !line.trim().eq_ignore_ascii_case("yes") {
                 self.say("Left as it was.");
                 return Vec::new();
             }
             return match pending {
-                Pending::Command(command) => vec![Action::Engine(*command)],
+                Pending::Command(command) => {
+                    self.note_asked(&command);
+                    vec![Action::Engine(*command)]
+                }
                 Pending::Logout => vec![Action::Logout],
+                Pending::Hidden(_) => Vec::new(),
             };
+        }
+        // A login link or invitation typed or pasted here: not kept for Up
+        // to bring back, and taken as account paste takes it.
+        if links::holds_secret_link(line) {
+            return self.open_pasted(line);
         }
         let input = commands::parse(
             line,
@@ -772,6 +1323,70 @@ impl Model {
             }
         }
         self.input_action(input)
+    }
+
+    /// A hidden answer typed: on to the next question, or done.
+    fn hidden_answer(&mut self, hidden: Hidden, line: &str) -> Vec<Action> {
+        if line.trim().is_empty() {
+            self.say("Left as it was.");
+            return Vec::new();
+        }
+        let ask = |m: &mut Model, next: Hidden| {
+            m.pending = Some(Pending::Hidden(next));
+            m.focus = Focus::Command;
+            Vec::new()
+        };
+        match hidden {
+            Hidden::OldPassword => ask(self, Hidden::NewPassword { old: line.into() }),
+            Hidden::NewPassword { old } => ask(
+                self,
+                Hidden::NewAgain {
+                    old,
+                    new: line.into(),
+                },
+            ),
+            Hidden::NewAgain { new, .. } if new != line => {
+                self.say("The new passwords differ. Left as it was.");
+                Vec::new()
+            }
+            Hidden::NewAgain { old, new } => {
+                self.engine_command(Command::Send(ClientMessage::ChangePassword { old, new }))
+            }
+            Hidden::Link => self.open_pasted(line),
+        }
+    }
+
+    /// A link given to account paste, or typed or pasted on the command
+    /// line.
+    fn open_pasted(&mut self, text: &str) -> Vec<Action> {
+        match pasted(text) {
+            Pasted::Join(link) => self.engine_command(Command::JoinLink(link)),
+            Pasted::Say(text) => {
+                self.say(text);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Asks for hidden answers on the command line.
+    fn ask_hidden(&mut self, first: Hidden, what: &str) {
+        self.say(format!(
+            "{what} on the command line; it is not shown. Escape leaves it as it was."
+        ));
+        self.pending = Some(Pending::Hidden(first));
+        self.focus = Focus::Command;
+    }
+
+    /// Notes what a command sent from here will answer, so the answer is
+    /// shown here.
+    fn note_asked(&mut self, command: &Command) {
+        match command {
+            Command::Send(
+                ClientMessage::ListDevices | ClientMessage::ForgetDevice { device: Some(_) },
+            ) => self.show_devices = true,
+            Command::Send(ClientMessage::Invite { .. }) => self.show_invites = true,
+            _ => {}
+        }
     }
 
     fn input_action(&mut self, input: Input) -> Vec<Action> {
@@ -846,6 +1461,25 @@ impl Model {
                 self.say(ONLY_WHERE_RUNNING)
             }
             Input::Engine(command) => return self.engine_command(command),
+            Input::ChangePassword | Input::ForgetDevice(_) if self.attached => {
+                self.say(ONLY_WHERE_RUNNING)
+            }
+            Input::ChangePassword | Input::ForgetDevice(_) if !self.connected => {
+                self.say("Not connected. Type account login.")
+            }
+            Input::ChangePassword => self.ask_hidden(
+                Hidden::OldPassword,
+                "Type your current password, then the new one twice,",
+            ),
+            Input::ForgetDevice(n) => match commands::forget_device(n, &self.devices) {
+                Ok((command, question)) => {
+                    self.say(format!("{question} Type yes to go ahead."));
+                    self.pending = Some(Pending::Command(Box::new(command)));
+                    self.focus = Focus::Command;
+                }
+                Err(text) => self.say(text),
+            },
+            Input::PasteLink => self.ask_hidden(Hidden::Link, "Paste the link"),
             Input::Confirm(command, question) => {
                 self.say(format!("{question} Type yes to go ahead."));
                 self.pending = Some(Pending::Command(Box::new(command)));
@@ -872,6 +1506,7 @@ impl Model {
 
     fn engine_command(&mut self, command: Command) -> Vec<Action> {
         if self.connected {
+            self.note_asked(&command);
             vec![Action::Engine(command)]
         } else {
             self.say("Not connected. Type account login.");
@@ -897,6 +1532,9 @@ impl Model {
                 self.refused = false;
                 self.admin = admin;
                 self.address = address;
+                // In: what a sign-up or browser login needed goes.
+                self.login.forget_signup();
+                self.login.log_in_mode();
                 self.say(format!(
                     "Connected as {}. F1 talks to the chosen conversation; F12 shows the keys and commands.",
                     self.address
@@ -1101,6 +1739,35 @@ impl Model {
                     ));
                 }
             }
+            // The engine says it, and the program keeps the new login.
+            Event::PasswordChanged => {}
+            Event::SignupPending { .. } => {
+                // The account is made: next, logging in once approved.
+                self.signup_pending = true;
+                self.login.forget_signup();
+                self.login.log_in_mode();
+            }
+            Event::Devices(devices) => {
+                let others = devices.iter().any(|d| !d.this_device);
+                let text = commands::device_lines(&devices);
+                self.devices = devices;
+                if std::mem::take(&mut self.show_devices) {
+                    self.say(text);
+                    if others {
+                        self.say("To log one out, type account forget-device and its number.");
+                    }
+                }
+            }
+            Event::InviteCreated { invite, code, link } => {
+                if std::mem::take(&mut self.show_invites) {
+                    self.say(commands::invite_made(&invite, &code, &link));
+                }
+            }
+            Event::Invites(invites) => {
+                if std::mem::take(&mut self.show_invites) {
+                    self.say(commands::invite_lines(&invites));
+                }
+            }
             // Only a password or login that is no good any more sends
             // back to the password; others are kept, to try again.
             Event::LoginRefused(refusal) => self.refused = refusal == Refusal::Invalid,
@@ -1154,7 +1821,8 @@ impl Model {
             "Trying the saved login again in {seconds} seconds. Press Enter on the address to try it now."
         );
         if self.screen == Screen::Login {
-            self.login.on_password = false;
+            self.login.log_in_mode();
+            self.login.field = LoginField::Address;
             self.login.message.push(text.clone());
         }
         self.say(text);
@@ -1170,7 +1838,9 @@ impl Model {
         if !self.attached && !self.ever_connected && self.screen == Screen::Main {
             // The login did not get in: back to the login screen.
             let mut message = reason.to_string();
-            if self.refused {
+            if self.login.mode == LoginMode::SignUp {
+                message.push_str("\nChange what is needed and press Enter on the last line to try again, or F2 to log in instead.");
+            } else if self.refused && !self.signup_pending {
                 message.push_str("\nCheck the password and try again.");
             }
             self.say(reason);
@@ -1283,6 +1953,7 @@ mod tests {
             server: "wss://heimdall.example.org/ws".into(),
             admin: false,
             quic: true,
+            web: true,
         });
         m.event(lists());
         m
@@ -1538,7 +2209,7 @@ mod tests {
         m.event(Event::LoginRefused(Refusal::Invalid));
         m.event(Event::Closed("Wrong password.".into()));
         assert_eq!(m.screen, Screen::Login);
-        assert!(m.login.on_password);
+        assert!(m.login.on_password());
         assert_eq!(m.login.message[0], "Wrong password.");
     }
 
@@ -1617,16 +2288,16 @@ mod tests {
     fn line_editing_moves_by_characters() {
         let mut m = connected();
         m.focus = Focus::Command;
-        type_text(&mut m, "héllo");
+        type_text(&mut m, "hÃ©llo");
         m.key(key(KeyCode::Left));
         m.key(key(KeyCode::Backspace));
-        assert_eq!(m.input.text, "hélo");
-        assert_eq!(m.input.before_cursor(), "hél");
+        assert_eq!(m.input.text, "hÃ©lo");
+        assert_eq!(m.input.before_cursor(), "hÃ©l");
         m.key(key(KeyCode::Home));
         m.key(key(KeyCode::Delete));
-        assert_eq!(m.input.text, "élo");
+        assert_eq!(m.input.text, "Ã©lo");
         m.paste("a\nb");
-        assert_eq!(m.input.text, "a bélo");
+        assert_eq!(m.input.text, "a bÃ©lo");
     }
 
     #[test]
@@ -1647,12 +2318,331 @@ mod tests {
         assert!(!m.refused);
         m.retrying(5);
         assert_eq!(m.screen, Screen::Login);
-        assert!(!m.login.on_password);
+        assert!(!m.login.on_password());
         assert!(
             m.login
                 .message
                 .iter()
                 .any(|l| l.contains("Enter on the address"))
         );
+    }
+
+    const LOGIN: &str = "heimdall://login?address=kim%40example.org&server=wss%3A%2F%2Fptt.example.org%2Fws&token=abc";
+    const INVITE: &str = "heimdall://invite?domain=example.org&server=wss%3A%2F%2Fptt.example.org%2Fws&code=abcdefghijklmnopqrstuv";
+    const CHANNEL: &str = "heimdall://channel/example.org/Book%20club";
+
+    fn enter(m: &mut Model) -> Vec<Action> {
+        m.key(key(KeyCode::Enter))
+    }
+
+    #[test]
+    fn the_password_is_changed_with_hidden_answers() {
+        let mut m = connected();
+        m.focus = Focus::Command;
+        type_text(&mut m, "account password");
+        assert!(enter(&mut m).is_empty());
+        assert!(m.hides_input());
+        assert_eq!(m.prompt(), "Current password, not shown: ");
+        type_text(&mut m, "old secret");
+        assert!(enter(&mut m).is_empty());
+        assert_eq!(m.prompt(), "New password, not shown: ");
+        type_text(&mut m, "new secret");
+        enter(&mut m);
+        assert_eq!(m.prompt(), "New password again: ");
+        type_text(&mut m, "new secret");
+        let a = enter(&mut m);
+        assert!(
+            matches!(&a[..], [Action::Engine(Command::Send(ClientMessage::ChangePassword { old, new }))] if old == "old secret" && new == "new secret"),
+            "{a:?}"
+        );
+        assert!(!m.hides_input());
+        // The passwords are nowhere to be brought back or read.
+        assert_eq!(m.typed, vec!["account password".to_string()]);
+        assert!(!m.log.iter().any(|l| l.contains("secret")));
+
+        // Different new passwords, or Escape, leave it.
+        m.submit("account password");
+        m.submit("old");
+        m.submit("one");
+        assert!(m.submit("two").is_empty());
+        assert!(m.log.last().unwrap().contains("differ"));
+        m.submit("account password");
+        m.key(key(KeyCode::Esc));
+        assert!(m.pending.is_none());
+
+        // Working another Heimdall, it is left to that program.
+        m.attached = true;
+        assert!(m.submit("account password").is_empty());
+        assert_eq!(m.log.last().unwrap(), ONLY_WHERE_RUNNING);
+    }
+
+    #[test]
+    fn links_pasted_on_the_command_line_are_not_kept() {
+        let mut m = connected();
+        m.submit("account paste");
+        assert!(m.hides_input());
+        let a = m.submit(CHANNEL);
+        assert!(
+            matches!(&a[..], [Action::Engine(Command::JoinLink(l))] if l == CHANNEL),
+            "{a:?}"
+        );
+        // A login link or invitation pasted on the command line itself.
+        m.focus = Focus::Command;
+        m.paste(LOGIN);
+        assert!(m.hides_input());
+        assert!(enter(&mut m).is_empty());
+        assert!(m.log.last().unwrap().contains("account logout"));
+        assert!(m.submit(INVITE).is_empty());
+        assert!(m.log.last().unwrap().contains("sign up"));
+        assert_eq!(m.typed, vec!["account paste".to_string()]);
+        assert!(!m.log.iter().any(|l| l.contains("abc")));
+    }
+
+    fn devices() -> Vec<DeviceInfo> {
+        vec![
+            DeviceInfo {
+                id: 7,
+                name: "Phone".into(),
+                created_at: 0,
+                last_seen: None,
+                this_device: false,
+            },
+            DeviceInfo {
+                id: 3,
+                name: "Laptop".into(),
+                created_at: 0,
+                last_seen: None,
+                this_device: true,
+            },
+        ]
+    }
+
+    #[test]
+    fn devices_are_listed_and_logged_out_by_number() {
+        let mut m = connected();
+        // Not asked for here: kept, not shown.
+        let before = m.log.len();
+        m.event(Event::Devices(devices()));
+        assert_eq!(m.log.len(), before);
+        let a = m.submit("account devices");
+        assert!(matches!(
+            &a[..],
+            [Action::Engine(Command::Send(ClientMessage::ListDevices))]
+        ));
+        m.event(Event::Devices(devices()));
+        assert!(m.log.iter().any(|l| l.starts_with("1: Phone")));
+        assert!(m.log.last().unwrap().contains("forget-device"));
+
+        assert!(m.submit("account forget-device 2").is_empty());
+        assert!(m.log.last().unwrap().contains("account logout"));
+        assert!(m.submit("account forget-device 1").is_empty());
+        assert!(m.log.last().unwrap().contains("Phone"));
+        let a = m.submit("yes");
+        assert!(matches!(
+            &a[..],
+            [Action::Engine(Command::Send(ClientMessage::ForgetDevice {
+                device: Some(7)
+            }))]
+        ));
+        // The list that follows is shown.
+        m.event(Event::Devices(devices()[1..].to_vec()));
+        assert!(m.log.last().unwrap().starts_with("1: Laptop"));
+
+        m.attached = true;
+        assert!(m.submit("account forget-device 1").is_empty());
+        assert_eq!(m.log.last().unwrap(), ONLY_WHERE_RUNNING);
+    }
+
+    #[test]
+    fn server_invitations_asked_for_here_are_shown() {
+        let mut m = connected();
+        let invite = heimdall_proto::InviteInfo {
+            id: 4,
+            uses_left: 1,
+            used: 0,
+            created_at: 0,
+            expires_at: 0,
+            by: Some("kim".into()),
+        };
+        let made = || Event::InviteCreated {
+            invite: invite.clone(),
+            code: "abcdefghijklmnop".into(),
+            link: "heimdall://invite?domain=example.org&code=abcdefghijklmnop".into(),
+        };
+        // Made by another program working this one: not shown here.
+        let before = m.log.len();
+        m.event(made());
+        assert_eq!(m.log.len(), before);
+        let a = m.submit("server invite create");
+        assert!(matches!(
+            &a[..],
+            [Action::Engine(Command::Send(ClientMessage::Invite { .. }))]
+        ));
+        m.event(made());
+        assert!(m.log.iter().any(|l| l == "Code: abcdefghijklmnop"));
+        m.submit("server invite list");
+        m.event(Event::Invites(vec![]));
+        assert_eq!(m.log.last().unwrap(), "No invitations are waiting.");
+    }
+
+    #[test]
+    fn an_invitation_pasted_at_the_address_signs_up() {
+        let mut m = Model::new(false);
+        m.paste(INVITE);
+        assert_eq!(m.login.mode, LoginMode::SignUp);
+        assert_eq!(m.login.field, LoginField::Address);
+        assert_eq!(m.login.invite.text, "abcdefghijklmnopqrstuv");
+        assert!(m.login.address.text.is_empty());
+        // Nothing of the code is said.
+        assert!(!m.login.message.iter().any(|l| l.contains("abcdefgh")));
+        type_text(&mut m, "kim");
+        assert!(enter(&mut m).is_empty());
+        assert_eq!(m.login.field, LoginField::Password);
+        type_text(&mut m, "secret");
+        enter(&mut m);
+        type_text(&mut m, "secret");
+        enter(&mut m);
+        assert_eq!(m.login.field, LoginField::Invite);
+        enter(&mut m);
+        type_text(&mut m, "Kim from the book club");
+        let a = enter(&mut m);
+        let [
+            Action::Signup {
+                address,
+                password,
+                invite,
+                note,
+                server,
+            },
+        ] = &a[..]
+        else {
+            panic!("{a:?}")
+        };
+        assert_eq!(address, "kim@example.org");
+        assert_eq!(password, "secret");
+        assert_eq!(invite.as_deref(), Some("abcdefghijklmnopqrstuv"));
+        assert_eq!(note, "Kim from the book club");
+        assert_eq!(server.as_deref(), Some("wss://ptt.example.org/ws"));
+        assert!(m.login.password.text.is_empty() && m.login.again.text.is_empty());
+    }
+
+    #[test]
+    fn signing_up_checks_what_is_typed() {
+        let mut m = Model::new(false);
+        m.key(key(KeyCode::F(2)));
+        assert_eq!(m.login.mode, LoginMode::SignUp);
+        type_text(&mut m, "kim@example.org");
+        m.key(key(KeyCode::Tab));
+        type_text(&mut m, "one");
+        m.key(key(KeyCode::Tab));
+        type_text(&mut m, "two");
+        // Back round to the note, then Enter.
+        m.key(key(KeyCode::BackTab));
+        m.key(key(KeyCode::BackTab));
+        m.key(key(KeyCode::BackTab));
+        assert_eq!(m.login.field, LoginField::Note);
+        assert!(enter(&mut m).is_empty());
+        assert_eq!(m.login.field, LoginField::Password);
+        assert!(m.login.message[0].contains("differ"));
+        // An invitation that is not one.
+        m.login.password.set("one");
+        m.login.again.set("one");
+        m.login.invite.set("too short");
+        m.login.field = LoginField::Note;
+        assert!(enter(&mut m).is_empty());
+        assert_eq!(m.login.field, LoginField::Invite);
+        // Without one, it goes.
+        m.login.invite.set("");
+        m.login.field = LoginField::Note;
+        let a = enter(&mut m);
+        assert!(
+            matches!(
+                &a[..],
+                [Action::Signup {
+                    invite: None,
+                    server: None,
+                    ..
+                }]
+            ),
+            "{a:?}"
+        );
+
+        // Waiting for approval: back to logging in, saying so.
+        m.new_session(false);
+        m.event(Event::SignupPending {
+            address: "kim@example.org".into(),
+        });
+        m.event(Event::Closed("Your account waits for an admin.".into()));
+        assert_eq!(m.screen, Screen::Login);
+        assert_eq!(m.login.mode, LoginMode::LogIn);
+        assert_eq!(m.login.message, vec!["Your account waits for an admin."]);
+
+        // F2 twice: signing up, then back to logging in.
+        m.key(key(KeyCode::F(2)));
+        m.key(key(KeyCode::F(2)));
+        assert_eq!(m.login.mode, LoginMode::LogIn);
+
+        assert_eq!(
+            complete_address("kim", Some("example.org")).as_deref(),
+            Ok("kim@example.org")
+        );
+        assert!(complete_address("kim@heimdall.test", Some("example.org")).is_err());
+        assert!(complete_address("kim", None).is_err());
+    }
+
+    #[test]
+    fn a_login_link_pasted_at_the_address_logs_in_on_enter() {
+        let mut m = Model::new(false);
+        m.paste(LOGIN);
+        assert!(m.login.link.is_some());
+        assert!(m.login.message[0].contains("a login link for kim@example.org on ptt.example.org"));
+        assert!(!m.login.message[0].contains("abc"));
+        let a = enter(&mut m);
+        assert!(
+            matches!(&a[..], [Action::LoginLink(l)] if l.token == "abc"),
+            "{a:?}"
+        );
+        // Escape leaves it.
+        m.paste(LOGIN);
+        m.key(key(KeyCode::Esc));
+        assert!(m.login.link.is_none());
+
+        // A channel link is kept for once logged in.
+        m.login.address.set("");
+        m.paste(CHANNEL);
+        assert_eq!(m.login.join_after.as_deref(), Some(CHANNEL));
+        assert!(m.login.address.text.is_empty());
+    }
+
+    #[test]
+    fn logging_in_with_the_browser_asks_for_the_code() {
+        let mut m = Model::new(false);
+        assert!(m.key(key(KeyCode::F(3))).is_empty());
+        assert!(m.login.message[0].contains("full address"));
+        type_text(&mut m, "kim@example.org");
+        let a = m.key(key(KeyCode::F(3)));
+        assert!(
+            matches!(&a[..], [Action::BrowserStart { address }] if address == "kim@example.org")
+        );
+        assert_eq!(m.login.mode, LoginMode::Browser);
+        m.browser_ready("https://ptt.example.org/oauth/authorize?x=1", false);
+        assert_eq!(
+            m.login.message[1],
+            "https://ptt.example.org/oauth/authorize?x=1"
+        );
+        assert!(enter(&mut m).is_empty());
+        type_text(&mut m, "code123");
+        let a = enter(&mut m);
+        assert!(matches!(&a[..], [Action::BrowserFinish { code }] if code == "code123"));
+        m.browser_failed(&format!("{}.", heimdall_core::oauth::NO_WEB_LOGIN));
+        assert_eq!(m.login.mode, LoginMode::LogIn);
+        assert!(m.login.message[0].starts_with(heimdall_core::oauth::NO_WEB_LOGIN));
+        // Escape while waiting for the code goes back.
+        m.key(key(KeyCode::F(3)));
+        assert!(matches!(
+            &m.key(key(KeyCode::Esc))[..],
+            [Action::BrowserCancel]
+        ));
+        assert_eq!(m.login.mode, LoginMode::LogIn);
     }
 }

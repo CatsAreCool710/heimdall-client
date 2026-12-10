@@ -1,4 +1,5 @@
-//! Staying logged in, and opening `heimdall://` login links.
+//! Staying logged in, and opening `heimdall://` links: login links,
+//! server invitations and channel links ([`parse_link`]).
 //!
 //! A device token from the server is kept in the system's credential store
 //! (Windows Credential Manager, the Secret Service on Linux, the Keychain on
@@ -313,7 +314,7 @@ mod platform {
             return Ok(());
         }
         let (key, _) = hkcu.create_subkey(path).map_err(|e| e.to_string())?;
-        key.set_value("", &"URL:Heimdall login link")
+        key.set_value("", &"URL:Heimdall link")
             .map_err(|e| e.to_string())?;
         key.set_value("URL Protocol", &"")
             .map_err(|e| e.to_string())?;
@@ -489,6 +490,110 @@ pub fn link_server_host(server: &str, address: &str) -> Result<String, String> {
     }
 }
 
+/// Any `heimdall://` link someone pastes or opens.
+#[derive(Clone, PartialEq, Eq)]
+pub enum HeimdallLink {
+    /// Logs the app in, from the account web page: works like a password.
+    Login(crate::engine::LoginLink),
+    /// A server invitation: open the sign-up with it.
+    Invite(heimdall_proto::InviteLink),
+    /// A channel to add, once logged in.
+    Channel(heimdall_proto::ChannelLink),
+}
+
+impl std::fmt::Debug for HeimdallLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Login and invitation links are secrets: only what they are for.
+        match self {
+            HeimdallLink::Login(l) => f
+                .debug_struct("Login")
+                .field("address", &l.address)
+                .field("server", &l.server)
+                .finish_non_exhaustive(),
+            HeimdallLink::Invite(i) => f.debug_tuple("Invite").field(i).finish(),
+            HeimdallLink::Channel(c) => f.debug_tuple("Channel").field(c).finish(),
+        }
+    }
+}
+
+impl HeimdallLink {
+    /// What the link is, to say before acting on it: never its secret.
+    pub fn describe(&self) -> String {
+        match self {
+            HeimdallLink::Login(l) => match link_server_host(&l.server, &l.address) {
+                Ok(host) => format!("a login link for {} on {host}", l.address),
+                Err(_) => format!("a login link for {}", l.address),
+            },
+            HeimdallLink::Invite(i) => format!("an invitation to sign up on {}", i.domain),
+            HeimdallLink::Channel(c) if c.key.is_some() => {
+                format!(
+                    "a link to the invite-only channel {} on {}",
+                    c.name, c.domain
+                )
+            }
+            HeimdallLink::Channel(c) => format!("a link to the channel {} on {}", c.name, c.domain),
+        }
+    }
+}
+
+/// The `heimdall:` link in pasted text, as it comes from mail, chat or a
+/// web page: the first word that is one, without the angle brackets,
+/// quotes or punctuation around it.
+fn link_in(text: &str) -> Option<&str> {
+    text.split_whitespace()
+        .map(|word| {
+            word.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '<' | '>' | '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | '.'
+                )
+            })
+        })
+        .find(|word| {
+            word.get(..9)
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("heimdall:"))
+        })
+}
+
+/// Reads any Heimdall link in pasted text: a login link, a server
+/// invitation or a channel link. `None` if there is none, or it is not
+/// one this version knows.
+pub fn parse_link(text: &str) -> Option<HeimdallLink> {
+    let link = link_in(text)?;
+    // The scheme may come in capitals from some mail programs.
+    let link = format!("heimdall:{}", &link[9..]);
+    if let Some(login) = crate::engine::parse_login_link(&link) {
+        return Some(HeimdallLink::Login(login));
+    }
+    if let Ok(invite) = link.parse() {
+        return Some(HeimdallLink::Invite(invite));
+    }
+    link.parse().ok().map(HeimdallLink::Channel)
+}
+
+/// An invitation as typed or pasted into a sign-up's invitation field:
+/// its link, or the code alone (spaces taken out). The link's server and
+/// domain come with it, when it is one.
+pub fn invite_code(text: &str) -> Option<(String, Option<heimdall_proto::InviteLink>)> {
+    if let Some(HeimdallLink::Invite(link)) = parse_link(text) {
+        return Some((link.code.clone(), Some(link)));
+    }
+    let code: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    heimdall_proto::valid_invite_code(&code).then_some((code, None))
+}
+
+/// Whether text holds a link that works like a password (a login link or
+/// an invitation), which must not be shown, kept in a history or taken on
+/// a command line, even one too broken to use.
+pub fn holds_secret_link(text: &str) -> bool {
+    text.split_whitespace().any(|w| {
+        let w = w
+            .trim_start_matches(['<', '"', '\'', '(', '['])
+            .to_ascii_lowercase();
+        w.starts_with("heimdall://login") || w.starts_with("heimdall://invite")
+    })
+}
+
 /// This computer: localhost, or a loopback address.
 fn is_local_host(host: &str) -> bool {
     host == "localhost"
@@ -501,6 +606,86 @@ fn is_local_host(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_kind_of_link_is_read_from_pasted_text() {
+        let login = "heimdall://login?address=kim%40example.org&server=wss%3A%2F%2Fptt.example.org%2Fws&token=abc";
+        let invite = "heimdall://invite?domain=example.org&code=abcdefghijklmnopqrstuv";
+        let channel = "heimdall://channel/example.org/Book%20club";
+        for pasted in [
+            login.to_string(),
+            format!("  {login}\n"),
+            format!("<{login}>"),
+            format!("Here you go: <{login}>."),
+            format!("\"{login}\""),
+            login.replace("heimdall:", "HEIMDALL:"),
+        ] {
+            let Some(HeimdallLink::Login(l)) = parse_link(&pasted) else {
+                panic!("{pasted}")
+            };
+            assert_eq!(
+                (l.address.as_str(), l.token.as_str()),
+                ("kim@example.org", "abc")
+            );
+            assert!(holds_secret_link(&pasted));
+        }
+        let Some(HeimdallLink::Invite(i)) = parse_link(&format!("Join us! {invite}")) else {
+            panic!()
+        };
+        assert_eq!(i.code, "abcdefghijklmnopqrstuv");
+        assert!(holds_secret_link(invite));
+        let found = parse_link(&format!("({channel})")).unwrap();
+        let HeimdallLink::Channel(c) = &found else {
+            panic!()
+        };
+        assert_eq!(c.name, "Book club");
+        assert!(!holds_secret_link(channel));
+        assert_eq!(
+            found.describe(),
+            "a link to the channel Book club on example.org"
+        );
+        // What a link says of itself never holds its secret.
+        let login = parse_link(login).unwrap();
+        assert_eq!(
+            login.describe(),
+            "a login link for kim@example.org on ptt.example.org"
+        );
+        assert!(!format!("{login:?}").contains("abc\""));
+        assert!(!format!("{:?}", parse_link(invite).unwrap()).contains("abcdefghij"));
+
+        for garbage in [
+            "",
+            "hello there",
+            "https://example.org/account",
+            "heimdall:",
+            "heimdall://",
+            "heimdall://nothing?x=1",
+            "heimdall://login?address=kim%40example.org",
+            "heimdall://invite?domain=example.org&code=short",
+            "heimdall://channel/example.org",
+            "heimdall\u{fffd}://login",
+            "\u{1f600}\u{1f600}\u{1f600}",
+        ] {
+            assert_eq!(parse_link(garbage), None, "{garbage}");
+        }
+        // A broken login or invitation link is still kept out of sight.
+        assert!(holds_secret_link("heimdall://login?address=x"));
+        assert!(holds_secret_link("<heimdall://invite?code=x>"));
+    }
+
+    #[test]
+    fn invitations_are_taken_as_links_or_codes() {
+        assert_eq!(
+            invite_code(" abcd efgh ijkl mnop "),
+            Some(("abcdefghijklmnop".to_string(), None))
+        );
+        let (code, link) =
+            invite_code("heimdall://invite?domain=example.org&code=abcdefghijklmnop").unwrap();
+        assert_eq!(code, "abcdefghijklmnop");
+        assert_eq!(link.unwrap().domain, "example.org");
+        assert_eq!(invite_code("too short"), None);
+        assert_eq!(invite_code("heimdall://channel/example.org/x"), None);
+    }
 
     #[test]
     fn file_names_are_one_per_address_and_keep_the_old_ones() {

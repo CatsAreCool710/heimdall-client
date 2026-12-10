@@ -20,6 +20,10 @@ use serde::Deserialize;
 
 use crate::engine::{self, Event};
 
+/// Said when a server has no web pages to log in on.
+pub const NO_WEB_LOGIN: &str =
+    "This server does not offer logging in through the browser. Log in with your password instead";
+
 /// The redirect URI that has the server show the code to copy.
 const OOB: &str = "urn:ietf:wg:oauth:2.0:oob";
 /// What first-party apps ask for. The server leaves admin out of the page
@@ -68,12 +72,19 @@ impl BrowserLogin {
         let (websocket, client) = runtime.block_on(async {
             let websocket = engine::find_server(server, address, &mut |_: Event| {}).await?;
             let base = engine::web_base(&websocket).context("the server address is not valid")?;
+            // A server whose web pages are off says so in its discovery
+            // document; one that says nothing is tried.
+            if let Ok(doc) = engine::discover_at(&format!("{base}/.well-known/heimdall")).await
+                && !doc.web_login
+            {
+                anyhow::bail!(NO_WEB_LOGIN);
+            }
             let meta: Metadata = http
                 .get(format!("{base}/.well-known/oauth-authorization-server"))
                 .send()
                 .await?
                 .error_for_status()
-                .context("this server does not offer logging in through its web page")?
+                .context(NO_WEB_LOGIN)?
                 .json()
                 .await?;
             let registered: Registered = http

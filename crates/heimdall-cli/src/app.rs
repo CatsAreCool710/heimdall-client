@@ -1,6 +1,7 @@
 //! The terminal: logging in, the input line, and printing what the engine
 //! says.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::IsTerminal;
 use std::process::ExitCode;
@@ -13,17 +14,24 @@ use clap::{Parser, Subcommand};
 use heimdall_core::commands::{self, Context, Input, Item};
 use heimdall_core::control::{self, Hub};
 use heimdall_core::engine::{
-    self, Command, CommandSender, Event, Handle, InvitationInfo, Login, Refusal, Secret,
+    self, Command, CommandSender, Event, Handle, InvitationInfo, Login, LoginLink, Refusal, Secret,
     describe_status, printable,
 };
+use heimdall_core::links::HeimdallLink;
 use heimdall_core::terminal::Saved;
-use heimdall_core::{links, logs, sounds};
-use heimdall_proto::{AdminRequest, ClientMessage, Target, is_echo};
+use heimdall_core::{links, logs, oauth, sounds};
+use heimdall_proto::{AdminRequest, ClientMessage, DeviceInfo, InviteLink, Target, is_echo};
 use parking_lot::Mutex;
+use rustyline::completion::Completer;
+use rustyline::config::Configurer;
 use rustyline::error::ReadlineError;
+use rustyline::highlight::{CmdKind, Highlighter};
+use rustyline::hint::Hinter;
+use rustyline::history::DefaultHistory;
+use rustyline::validate::Validator;
 use rustyline::{
-    Cmd, ConditionalEventHandler, DefaultEditor, EventContext, EventHandler, ExternalPrinter,
-    KeyCode, KeyEvent, Modifiers, RepeatCount,
+    Cmd, ColorMode, ConditionalEventHandler, Editor, EventContext, EventHandler, ExternalPrinter,
+    Helper, KeyCode, KeyEvent, Modifiers, RepeatCount,
 };
 
 /// Heimdall push-to-talk in a terminal.
@@ -82,7 +90,8 @@ enum Mode {
         who: Option<String>,
         /// Log in with a login link from the account page, pasted when
         /// asked (it is not shown). A link works like a password, so it is
-        /// never taken on the command line.
+        /// never taken on the command line. An invitation link signs up
+        /// with it instead; a channel link is added once logged in.
         #[arg(long)]
         link: bool,
     },
@@ -98,8 +107,68 @@ enum Mode {
     },
     /// Any command typed in heimdall-cli, such as `contact add
     /// sam@example.org` or `talk Lobby`, or your address to log in as.
+    /// `account signup` makes a new account (see `heimdall-cli account
+    /// signup --help`).
     #[command(external_subcommand)]
     Command(Vec<String>),
+}
+
+/// Makes a new account on a Heimdall server, then logs in and keeps the
+/// login, as heimdall-cli login does. The password is asked for twice,
+/// without being shown. A server may need an invitation, or have an admin
+/// approve the account first.
+#[derive(Parser, Debug)]
+#[command(name = "heimdall-cli account signup", disable_help_subcommand = true)]
+struct SignupArgs {
+    /// The address to make, name@domain. Asked for if not given.
+    #[arg(value_name = "ADDRESS")]
+    who: Option<String>,
+    /// Sign up with an invitation: its code or link is asked for, and not
+    /// shown. It works like a password, so it is never taken on the
+    /// command line. An invitation link can also say which server it is.
+    #[arg(long)]
+    invite: bool,
+    /// The address to make, as an option.
+    #[arg(long, short)]
+    address: Option<String>,
+    /// The server, if it cannot be found from the address's domain: a
+    /// host, host:port, or a ws:// or wss:// URL.
+    #[arg(long, short)]
+    server: Option<String>,
+    /// Do not stay logged in on this computer.
+    #[arg(long)]
+    no_remember: bool,
+}
+
+/// Said when `account signup` is given what it does not take.
+const SIGNUP_USAGE: &str = "Type heimdall-cli account signup, then if you like the address to make, and --invite to give an invitation (it is asked for, not shown). heimdall-cli account signup --help says more.";
+
+/// Whether words are `account signup`, which makes an account here rather
+/// than going to the Heimdall already running.
+pub(crate) fn is_signup<S: AsRef<str>>(words: &[S]) -> bool {
+    match words {
+        [group, sub, ..] => {
+            matches!(group.as_ref().to_lowercase().as_str(), "account" | "acct")
+                && matches!(sub.as_ref().to_lowercase().as_str(), "signup" | "sign-up")
+        }
+        _ => false,
+    }
+}
+
+/// Whether `account signup` was given an invitation itself, which the
+/// shell's history and other programs would see.
+fn invite_on_command_line(words: &[String]) -> bool {
+    words
+        .iter()
+        .any(|w| w.to_lowercase().starts_with("--invite=") || links::holds_secret_link(w))
+}
+
+/// The options after `account signup`.
+fn signup_args(words: &[String]) -> Result<SignupArgs, clap::Error> {
+    SignupArgs::try_parse_from(
+        std::iter::once("heimdall-cli account signup".to_string())
+            .chain(words.iter().skip(2).cloned()),
+    )
 }
 
 /// How to stop Heimdall running in the background, socket and all, so it
@@ -142,6 +211,26 @@ pub(crate) struct State {
     pub(crate) quitting: bool,
     /// Working a Heimdall that runs elsewhere, through the control socket.
     pub(crate) attached: bool,
+    /// The account's devices, as last listed: for account forget-device N.
+    pub(crate) devices: Vec<DeviceInfo>,
+    /// Show the devices, or the server invitations, when they come: this
+    /// terminal asked. (Those another program asked for are its own.)
+    pub(crate) show_devices: bool,
+    pub(crate) show_invites: bool,
+    /// The account just signed up for waits for an admin's approval.
+    pub(crate) signup_pending: bool,
+}
+
+/// Notes what a command sent from here will answer, so the answer is
+/// shown here.
+pub(crate) fn note_asked(s: &mut State, command: &Command) {
+    match command {
+        Command::Send(
+            ClientMessage::ListDevices | ClientMessage::ForgetDevice { device: Some(_) },
+        ) => s.show_devices = true,
+        Command::Send(ClientMessage::Invite { .. }) => s.show_invites = true,
+        _ => {}
+    }
 }
 
 /// Where lines go: above the input line, or plainly to the output.
@@ -262,13 +351,136 @@ fn is_address(word: &str) -> bool {
         })
 }
 
-/// Whether text holds a login link, which works like a password.
-pub(crate) fn holds_login_link(text: &str) -> bool {
-    text.split_whitespace()
-        .any(|w| w.to_lowercase().starts_with("heimdall:") && engine::parse_login_link(w).is_some())
+pub(crate) const LINK_NOT_ON_COMMAND_LINE: &str = "A login link or an invitation works like a password, and on the command line the shell's history and other programs can see it. Run heimdall-cli login --link, or heimdall-cli account signup --invite, and paste it when asked, where it is not shown.";
+
+/// The input line's helper: a line holding a login link or an invitation
+/// shows as stars, so a link pasted where an address or a command is typed
+/// is neither shown nor read out, nor left on the screen.
+struct HideLinks;
+
+/// A line as it shows while it holds a secret link: stars for its
+/// characters, as wide as they were.
+pub(crate) fn starred(line: &str) -> String {
+    line.chars()
+        .map(|c| if c.is_ascii() { '*' } else { c })
+        .collect()
 }
 
-pub(crate) const LINK_NOT_ON_COMMAND_LINE: &str = "A login link works like a password, and on the command line the shell's history and other programs can see it. Run heimdall-cli login --link and paste it when asked, where it is not shown.";
+impl Highlighter for HideLinks {
+    fn highlight<'l>(&self, line: &'l str, _pos: usize) -> Cow<'l, str> {
+        if links::holds_secret_link(line) {
+            Cow::Owned(starred(line))
+        } else {
+            Cow::Borrowed(line)
+        }
+    }
+
+    fn highlight_char(&self, line: &str, _pos: usize, kind: CmdKind) -> bool {
+        // Only a line with a link in it is drawn again as it changes, so
+        // everyday typing is echoed as usual.
+        kind != CmdKind::MoveCursor && line.to_lowercase().contains("heimdall:")
+    }
+}
+
+impl Completer for HideLinks {
+    type Candidate = String;
+}
+
+impl Hinter for HideLinks {
+    type Hint = String;
+}
+
+impl Validator for HideLinks {}
+
+impl Helper for HideLinks {}
+
+type LineEditor = Editor<HideLinks, DefaultHistory>;
+
+/// What a line typed or pasted where an address is asked for is.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Typed {
+    /// An address, or the start of one.
+    Address(String),
+    /// A login link: log in with it, after asking.
+    Login(LoginLink),
+    /// A server invitation: sign up with it.
+    Invite(InviteLink),
+    /// A channel to add once logged in: its link, and what it is.
+    Channel { link: String, what: String },
+    /// A link this version cannot read.
+    BadLink,
+}
+
+pub(crate) fn typed(text: &str) -> Typed {
+    match links::parse_link(text) {
+        Some(HeimdallLink::Login(l)) => Typed::Login(l),
+        Some(HeimdallLink::Invite(i)) => Typed::Invite(i),
+        Some(link @ HeimdallLink::Channel(_)) => {
+            let what = link.describe();
+            let HeimdallLink::Channel(c) = link else {
+                unreachable!()
+            };
+            Typed::Channel {
+                link: c.to_string(),
+                what,
+            }
+        }
+        None if text.to_lowercase().contains("heimdall:") => Typed::BadLink,
+        None => Typed::Address(text.trim().to_string()),
+    }
+}
+
+/// The address for a new account: as typed, or a bare name on the domain
+/// of the invitation. Says what is wrong otherwise.
+pub(crate) fn complete_address(text: &str, domain: Option<&str>) -> Result<String, String> {
+    let text = text.trim();
+    let address = match domain {
+        Some(domain) if !text.is_empty() && !text.contains('@') => format!("{text}@{domain}"),
+        _ => text.to_string(),
+    };
+    if !is_address(&address) {
+        return Err(match domain {
+            Some(domain) => {
+                format!("Type a name for your new account, or a full address ending in @{domain}.")
+            }
+            None => "Type the full address, such as name@example.org.".to_string(),
+        });
+    }
+    if let Some(domain) = domain
+        && address
+            .rsplit_once('@')
+            .is_some_and(|(_, d)| !d.eq_ignore_ascii_case(domain))
+    {
+        return Err(format!(
+            "The invitation is for {domain}, so the address must end in @{domain}."
+        ));
+    }
+    Ok(address)
+}
+
+/// What to do with a link given to account paste: add a channel, or say
+/// what the link is for.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Pasted {
+    Join(String),
+    Say(String),
+}
+
+pub(crate) fn pasted(text: &str) -> Pasted {
+    let Some(link) = links::parse_link(text) else {
+        return Pasted::Say("That is not a Heimdall link this version can read.".into());
+    };
+    let what = link.describe();
+    match link {
+        HeimdallLink::Channel(c) => Pasted::Join(c.to_string()),
+        HeimdallLink::Login(_) => Pasted::Say(format!(
+            "That is {what}. To log in with it on this computer, run heimdall-cli login --link and paste it when asked, where it is not shown. To log out of the account used here now first, type account logout."
+        )),
+        HeimdallLink::Invite(_) => Pasted::Say(format!(
+            "That is {what}. It is for someone new to sign up: give it to them, to open in the Heimdall app or to paste into heimdall-cli account signup --invite."
+        )),
+    }
+}
 
 /// Whether a line is `account recover` with the twelve words (first), or
 /// without them (second): what must not go in the history or on the
@@ -299,6 +511,9 @@ enum Start {
     /// `fresh`, as `heimdall-cli login`, with the password (or the
     /// browser, or a link), not the saved login.
     Login { fresh: bool, link: bool },
+    /// Sign up for a new account, then go on as `Login` does. With
+    /// `invite`, ask for an invitation first.
+    Signup { invite: bool },
 }
 
 pub fn main() -> ExitCode {
@@ -315,7 +530,11 @@ pub fn main() -> ExitCode {
             if who.is_some() {
                 args.address = who;
             }
-            if args.address.as_deref().is_some_and(holds_login_link) {
+            if args
+                .address
+                .as_deref()
+                .is_some_and(links::holds_secret_link)
+            {
                 err!("{LINK_NOT_ON_COMMAND_LINE}");
                 return ExitCode::FAILURE;
             }
@@ -327,10 +546,41 @@ pub fn main() -> ExitCode {
             }
             Start::Login { fresh: true, link }
         }
-        Some(Mode::Command(words)) if words.iter().any(|w| holds_login_link(w)) => {
+        Some(Mode::Command(words))
+            if words.iter().any(|w| links::holds_secret_link(w))
+                || is_signup(&words) && invite_on_command_line(&words) =>
+        {
             err!("{LINK_NOT_ON_COMMAND_LINE}");
             return ExitCode::FAILURE;
         }
+        // Signing up is done here, not by the Heimdall already running.
+        Some(Mode::Command(words)) if is_signup(&words) => match signup_args(&words) {
+            Ok(signup) => {
+                if let Some(who) = signup.who.or(signup.address) {
+                    args.address = Some(who);
+                }
+                if signup.server.is_some() {
+                    args.server = signup.server;
+                }
+                args.no_remember |= signup.no_remember;
+                Start::Signup {
+                    invite: signup.invite,
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+                ) =>
+            {
+                e.exit()
+            }
+            // Not clap's own message, which would repeat what was typed.
+            Err(_) => {
+                err!("{SIGNUP_USAGE}");
+                return ExitCode::FAILURE;
+            }
+        },
         // A lone address is who to log in as, not a command.
         Some(Mode::Command(words))
             if args.address.is_none() && words.len() == 1 && is_address(&words[0]) =>
@@ -351,7 +601,11 @@ pub fn main() -> ExitCode {
         },
         None => Start::Usual,
     };
-    if args.address.as_deref().is_some_and(holds_login_link) {
+    if args
+        .address
+        .as_deref()
+        .is_some_and(links::holds_secret_link)
+    {
         err!("{LINK_NOT_ON_COMMAND_LINE}");
         return ExitCode::FAILURE;
     }
@@ -371,7 +625,11 @@ pub fn main() -> ExitCode {
 }
 
 fn run(args: Args, saved: &Saved, start: Start) -> anyhow::Result<ExitCode> {
-    let mut rl = DefaultEditor::new()?;
+    let mut rl = LineEditor::new()?;
+    rl.set_helper(Some(HideLinks));
+    // Lines are drawn through the helper, to hide links, whatever the
+    // terminal says of colours. Nothing is coloured.
+    rl.set_color_mode(ColorMode::Forced);
     let in_line = Arc::new(AtomicBool::new(false));
     let printer = line_printer(rl.create_external_printer()?, in_line.clone());
     let state = Arc::new(Mutex::new(State::default()));
@@ -405,7 +663,7 @@ fn run(args: Args, saved: &Saved, start: Start) -> anyhow::Result<ExitCode> {
 
 /// The input line, and whether lines printed go above it.
 struct Line<'a> {
-    rl: &'a mut DefaultEditor,
+    rl: &'a mut LineEditor,
     in_line: Arc<AtomicBool>,
 }
 
@@ -452,22 +710,49 @@ fn hosted(
         tracing::info!("no control socket: {e}");
     }
 
-    let (fresh, from_input) = match start {
-        Start::Usual => (false, false),
-        Start::Login { fresh, link } => (fresh, link),
+    let (fresh, from_input, signing_up) = match start {
+        Start::Usual => (false, false, None),
+        Start::Login { fresh, link } => (fresh, link, None),
+        Start::Signup { invite } => (true, false, Some(invite)),
     };
     let mut link = None;
+    let mut signup: Option<Box<SignupDetails>> = None;
+    let mut invited = None;
+    // A channel from a link, added once logged in.
+    let join_after: Arc<Mutex<Option<String>>> = Arc::default();
     if from_input {
-        let pasted = match rpassword::prompt_password("Paste the login link (it is not shown): ") {
+        let pasted = match rpassword::prompt_password("Paste the link (it is not shown): ") {
             Ok(text) => text,
             Err(_) => return Ok(ExitCode::FAILURE),
         };
-        match engine::parse_login_link(pasted.trim()) {
-            Some(l) => link = Some(l),
-            None => {
-                out!("That is not a Heimdall login link.");
+        match typed(&pasted) {
+            Typed::Login(l) => link = Some(l),
+            Typed::Invite(i) => invited = Some(i),
+            Typed::Channel { link, what } => {
+                out!(
+                    "That is {}. It is added once you are logged in.",
+                    printable(&what)
+                );
+                *join_after.lock() = Some(link);
+            }
+            Typed::Address(_) | Typed::BadLink => {
+                out!("That is not a Heimdall link this version can read.");
                 return Ok(ExitCode::FAILURE);
             }
+        }
+    }
+    if signing_up.is_some() || invited.is_some() {
+        let given = signing_up.and(args.address.clone());
+        match ask_signup(
+            &mut line,
+            given,
+            signing_up == Some(true),
+            invited.take(),
+            &join_after,
+        ) {
+            Next::SignUp(s) => signup = Some(s),
+            Next::LogIn(l) => link = Some(l),
+            Next::Quit => return Ok(ExitCode::FAILURE),
         }
     }
     // As in the desktop app: never a link that would send its token in the
@@ -478,10 +763,11 @@ fn hosted(
         out!("{}", printable(&why));
         return Ok(ExitCode::FAILURE);
     }
-    let mut address = match (&link, args.address.clone()) {
-        (Some(l), _) => l.address.clone(),
-        (None, Some(a)) => a,
-        (None, None) => saved.address.clone(),
+    let mut address = match (&link, &signup, args.address.clone()) {
+        (Some(l), _, _) => l.address.clone(),
+        (None, Some(s), _) => s.address.clone(),
+        (None, None, Some(a)) => a,
+        (None, None, None) => saved.address.clone(),
     };
     let remember = !args.no_remember;
     // Which login engine events belong to: those of an earlier one, still
@@ -497,9 +783,41 @@ fn hosted(
             if !address.trim().is_empty() {
                 out!("Type your full address, such as name@example.org.");
             }
-            match line.read("Your address: ") {
-                Ok(a) => address = a.trim().to_string(),
+            let text = match line.read(ADDRESS_PROMPT) {
+                Ok(text) => text,
                 Err(_) => return Ok(ExitCode::SUCCESS),
+            };
+            match typed(&text) {
+                Typed::Address(a) => address = a,
+                Typed::Login(l) => match confirm_login_link(&mut line, &l) {
+                    Some(true) => {
+                        address = l.address.clone();
+                        link = Some(l);
+                    }
+                    Some(false) => {}
+                    None => return Ok(ExitCode::SUCCESS),
+                },
+                Typed::Invite(i) => {
+                    match ask_signup(&mut line, None, false, Some(i), &join_after) {
+                        Next::SignUp(s) => {
+                            address = s.address.clone();
+                            signup = Some(s);
+                        }
+                        Next::LogIn(l) => {
+                            address = l.address.clone();
+                            link = Some(l);
+                        }
+                        Next::Quit => return Ok(ExitCode::SUCCESS),
+                    }
+                }
+                Typed::Channel { link, what } => {
+                    out!(
+                        "That is {}. It is added once you are logged in.",
+                        printable(&what)
+                    );
+                    *join_after.lock() = Some(link);
+                }
+                Typed::BadLink => out!("That is not a Heimdall link this version can read."),
             }
             continue;
         }
@@ -508,13 +826,27 @@ fn hosted(
             .server
             .clone()
             .or_else(|| link.as_ref().map(|l| l.server.clone()))
+            .or_else(|| signup.as_ref().and_then(|s| s.server.clone()))
             .or_else(|| Saved::load().servers.get(&address.to_lowercase()).cloned())
             .unwrap_or_default();
         // A token from the web page is kept like a device token, when
         // remembering; otherwise it is given back on leaving.
         let mut from_browser = None;
         let mut from_link = false;
-        let (secret, saved_login) = if let Some(l) = link.take() {
+        // Signing up: whether with an invitation, to say what may help if
+        // the server turns it down.
+        let mut signup_invited = None;
+        let (secret, saved_login) = if let Some(s) = signup.take() {
+            signup_invited = Some(s.invite.is_some());
+            (
+                Secret::Signup {
+                    password: s.password,
+                    invite: s.invite,
+                    note: s.note,
+                },
+                None,
+            )
+        } else if let Some(l) = link.take() {
             from_link = true;
             (Secret::Token(l.token), None)
         } else if let Some(token) = (!refused && !skip_saved && remember)
@@ -545,16 +877,18 @@ fn hosted(
             }
         };
         skip_saved = false;
-        let uses_password = matches!(secret, Secret::Password(_));
+        let uses_password = matches!(secret, Secret::Password(_) | Secret::Signup { .. });
         let temporary = from_browser.is_some() && !remember;
         // Logging in on purpose with nothing served yet: in, or not, before
-        // the input line opens, and what next is said here.
+        // the input line opens, and what next is said here. So too for a
+        // sign-up, which may not get in.
         let first_in = start != Start::Usual && !hub.serving();
+        let wait_first = first_in || signup_invited.is_some();
         *state.lock() = State {
             remember,
             saved_login: saved_login.filter(|_| remember),
             new_token: from_browser,
-            quitting: first_in,
+            quitting: wait_first,
             ..State::default()
         };
         out!("Connecting...");
@@ -562,7 +896,7 @@ fn hosted(
         // Told once the login is through (true) or has failed (false).
         let (ready_tx, ready_rx) = mpsc::channel();
         let login = Login {
-            server,
+            server: server.clone(),
             username: address.clone(),
             secret,
             remember_as: (remember && (uses_password || from_link))
@@ -580,6 +914,7 @@ fn hosted(
             // server answers with (the engine checks they agree anyway).
             let typed = address.clone();
             let (hub, session, mute) = (hub.clone(), session.clone(), mute.clone());
+            let (join_after, sender) = (join_after.clone(), sender.clone());
             engine::start(login, move |event| {
                 if session.load(Ordering::SeqCst) != mine {
                     return;
@@ -597,6 +932,15 @@ fn hosted(
                     _ => None,
                 };
                 on_event(event, &typed, &state, &printer, &closed_tx);
+                if ready == Some(true) {
+                    // The channel from a link given before logging in.
+                    let join = join_after.lock().take();
+                    if let Some(link) = join
+                        && let Some(s) = sender.lock().as_ref()
+                    {
+                        s.send(Command::JoinLink(link));
+                    }
+                }
                 if let Some(ready) = ready {
                     let _ = ready_tx.send(ready);
                 }
@@ -605,10 +949,36 @@ fn hosted(
         *sender.lock() = Some(handle.sender());
         *engine.lock() = Some(Backend::Here(handle));
 
-        if first_in {
+        if wait_first {
             if !ready_rx.recv().unwrap_or(false) {
                 *sender.lock() = None;
                 *engine.lock() = None;
+                if state.lock().signup_pending {
+                    // Next time, heimdall-cli login needs no address.
+                    Saved::update(|s| {
+                        s.address = address.clone();
+                        if !server.is_empty() {
+                            s.servers.insert(address.to_lowercase(), server.clone());
+                        }
+                    });
+                    out!(
+                        "Once an admin has approved it, log in with heimdall-cli login {address}."
+                    );
+                    return Ok(ExitCode::SUCCESS);
+                }
+                if let Some(invited) = signup_invited {
+                    if !invited {
+                        out!(
+                            "If you have an invitation from the server, sign up with it: heimdall-cli account signup --invite."
+                        );
+                    }
+                    if start != Start::Usual {
+                        return Ok(ExitCode::FAILURE);
+                    }
+                    out!("Type an address to log in, or paste a Heimdall link.");
+                    address.clear();
+                    continue;
+                }
                 if state.lock().refused {
                     out!("Type the password again, or press Control+D to quit.");
                     skip_saved = true;
@@ -616,7 +986,7 @@ fn hosted(
                 }
                 return Ok(ExitCode::FAILURE);
             }
-            match serve() {
+            match if first_in { serve() } else { Ok(()) } {
                 Ok(()) => state.lock().quitting = false,
                 Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
                     // The daemon, perhaps started by systemd just now, or
@@ -794,10 +1164,21 @@ fn input_loop(
             Err(e) => return Err(e.into()),
         };
         // Recovery words are a secret: never kept in the history, and
-        // asked for unseen when not given.
+        // asked for unseen when not given. So are login links and
+        // invitations.
         let (with_words, wants_words) = recovery(&text);
-        if !text.trim().is_empty() && !with_words && !wants_words {
+        let secret_link = links::holds_secret_link(&text);
+        if !text.trim().is_empty() && !with_words && !wants_words && !secret_link {
             let _ = line.rl.add_history_entry(text.trim());
+        }
+        if secret_link {
+            // Pasted here: taken as account paste takes it.
+            open_pasted(&text, &state, &engine);
+            continue;
+        }
+        if is_signup(&text.split_whitespace().collect::<Vec<_>>()) {
+            out!("To sign up for another account, quit, then run heimdall-cli account signup.");
+            continue;
         }
         let input = if wants_words && !state.lock().attached {
             match rpassword::prompt_password("Your twelve recovery words (not shown): ") {
@@ -865,12 +1246,60 @@ fn input_loop(
                 out!("{ONLY_WHERE_RUNNING}");
             }
             Input::Engine(command) => {
-                let s = state.lock();
+                let mut s = state.lock();
                 if s.connected {
+                    note_asked(&mut s, &command);
                     drop(s);
                     send(&engine, command);
                 } else {
                     out!("{}", not_connected(&s));
+                }
+            }
+            Input::ChangePassword | Input::ForgetDevice(_) if state.lock().attached => {
+                out!("{ONLY_WHERE_RUNNING}");
+            }
+            Input::ChangePassword | Input::ForgetDevice(_) if !state.lock().connected => {
+                out!("{}", not_connected(&state.lock()));
+            }
+            Input::ChangePassword => {
+                let Some(old) = hidden("Your current password (it is not shown): ") else {
+                    out!("Left as it was.");
+                    continue;
+                };
+                let Some(new) = hidden("The new password: ") else {
+                    out!("Left as it was.");
+                    continue;
+                };
+                if hidden("The new password again: ").as_ref() != Some(&new) {
+                    out!("The new passwords differ. Left as it was.");
+                    continue;
+                }
+                send(
+                    &engine,
+                    Command::Send(ClientMessage::ChangePassword { old, new }),
+                );
+            }
+            Input::ForgetDevice(n) => {
+                let found = commands::forget_device(n, &state.lock().devices);
+                match found {
+                    Err(text) => out!("{}", printable(&text)),
+                    Ok((command, question)) => {
+                        match line.read(&format!("{} Type yes to go ahead: ", printable(&question)))
+                        {
+                            Ok(a) if a.trim().eq_ignore_ascii_case("yes") => {
+                                note_asked(&mut state.lock(), &command);
+                                send(&engine, command);
+                            }
+                            Ok(_) => out!("Left as it was."),
+                            Err(_) => break false,
+                        }
+                    }
+                }
+            }
+            Input::PasteLink => {
+                match rpassword::prompt_password("Paste the link (it is not shown): ") {
+                    Ok(text) if !text.trim().is_empty() => open_pasted(&text, &state, &engine),
+                    _ => out!("Left as it was."),
                 }
             }
             Input::Confirm(command, question) => {
@@ -926,7 +1355,10 @@ fn input_loop(
                         }
                         Err(_) => break false,
                     }
-                    send(&engine, Command::Send(ClientMessage::ForgetDevice));
+                    send(
+                        &engine,
+                        Command::Send(ClientMessage::ForgetDevice { device: None }),
+                    );
                     links::forget_token(&address);
                 }
                 out!("Logged out on this computer.");
@@ -947,7 +1379,7 @@ fn input_loop(
 
 /// Said in a terminal working the Heimdall running elsewhere, for what
 /// only that program does.
-const ONLY_WHERE_RUNNING: &str = "This terminal works the Heimdall already running on this computer. Linking devices, new keys and recovery are done there. For Heimdall running in the background, stop it (systemctl --user stop heimdall.socket heimdall.service), then run heimdall-cli on its own.";
+const ONLY_WHERE_RUNNING: &str = "This terminal works the Heimdall already running on this computer. Linking devices, new keys, recovery, changing the password and logging out other devices are done there. For Heimdall running in the background, stop it (systemctl --user stop heimdall.socket heimdall.service), then run heimdall-cli on its own.";
 
 /// What to say when the engine says talking is `on`, to `to`. A turn is
 /// announced as it starts; its end only when this terminal stopped it or a
@@ -1010,6 +1442,10 @@ fn browser_login(line: &mut Line, server: &str, address: &str) -> Option<String>
     let name = format!("{} (terminal)", links::device_label());
     let login = match heimdall_core::oauth::BrowserLogin::start(server, address, &name) {
         Ok(login) => login,
+        Err(e) if e.chain().any(|c| c.to_string() == oauth::NO_WEB_LOGIN) => {
+            out!("{}.", oauth::NO_WEB_LOGIN);
+            return None;
+        }
         Err(e) => {
             out!(
                 "Could not log in through the web page: {}.",
@@ -1032,6 +1468,199 @@ fn browser_login(line: &mut Line, server: &str, address: &str) -> Option<String>
             out!("{}.", printable(&format!("{e:#}")));
             None
         }
+    }
+}
+
+/// Where the address to log in as is asked for.
+const ADDRESS_PROMPT: &str = "Your address, such as name@example.org, or paste a Heimdall link: ";
+
+/// What a sign-up needs. Not printable: it holds the password.
+struct SignupDetails {
+    address: String,
+    password: String,
+    invite: Option<String>,
+    note: String,
+    /// Where to connect, from an invitation link.
+    server: Option<String>,
+}
+
+/// What asking for a sign-up's details came to.
+enum Next {
+    SignUp(Box<SignupDetails>),
+    /// A login link was pasted instead, and the user said to use it.
+    LogIn(LoginLink),
+    Quit,
+}
+
+/// Reads a password without showing it; None if none was typed.
+fn hidden(prompt: &str) -> Option<String> {
+    rpassword::prompt_password(prompt)
+        .ok()
+        .filter(|p| !p.is_empty())
+}
+
+/// Says what a login link pasted is for, and asks whether to log in with
+/// it: Some(true) for yes, None if the user left.
+fn confirm_login_link(line: &mut Line, link: &LoginLink) -> Option<bool> {
+    // As in the desktop app: never a link that would send its token in
+    // the clear to another computer.
+    if let Err(why) = links::link_server_host(&link.server, &link.address) {
+        out!("{}", printable(&why));
+        return Some(false);
+    }
+    let what = HeimdallLink::Login(link.clone()).describe();
+    let answer = line
+        .read(&format!(
+            "That is {}. Log in with it? Type yes to go ahead: ",
+            printable(&what)
+        ))
+        .ok()?;
+    let yes = answer.trim().eq_ignore_ascii_case("yes");
+    if !yes {
+        out!("Left as it was.");
+    }
+    Some(yes)
+}
+
+/// Asks what a sign-up needs: the invitation if `ask_invite` (hidden), the
+/// address unless `given`, the password twice (hidden) and a note for the
+/// admins. An invitation link fills in its code, server and domain; a
+/// login link pasted for the address is used instead, if the user says
+/// so; a channel link is kept in `join_after`.
+fn ask_signup(
+    line: &mut Line,
+    mut given: Option<String>,
+    ask_invite: bool,
+    mut invited: Option<InviteLink>,
+    join_after: &Mutex<Option<String>>,
+) -> Next {
+    out!("Signing up for a new Heimdall account.");
+    let mut code = invited.as_ref().map(|i| i.code.clone());
+    if ask_invite && code.is_none() {
+        loop {
+            let Ok(text) = rpassword::prompt_password(
+                "Your invitation, its code or link (it is not shown), or Enter for none: ",
+            ) else {
+                return Next::Quit;
+            };
+            if text.trim().is_empty() {
+                out!("Signing up without an invitation.");
+                break;
+            }
+            match links::invite_code(&text) {
+                Some((c, link)) => {
+                    code = Some(c);
+                    if link.is_some() {
+                        invited = link;
+                    }
+                    break;
+                }
+                None => out!(
+                    "That is not an invitation code or link. Try again, or press Enter for none."
+                ),
+            }
+        }
+    }
+    if let Some(i) = &invited {
+        out!("The invitation is for {}.", printable(&i.domain));
+    }
+
+    let address = loop {
+        let text = match given.take() {
+            Some(text) => text,
+            None => {
+                let prompt = match &invited {
+                    Some(i) => format!(
+                        "Name for your new account on {}, or a full address, or paste a Heimdall link: ",
+                        printable(&i.domain)
+                    ),
+                    None => "Address for your new account, such as name@example.org, or paste a Heimdall link: ".to_string(),
+                };
+                match line.read(&prompt) {
+                    Ok(text) => text,
+                    Err(_) => return Next::Quit,
+                }
+            }
+        };
+        match typed(&text) {
+            Typed::Address(a) => {
+                match complete_address(&a, invited.as_ref().map(|i| i.domain.as_str())) {
+                    Ok(address) => break address,
+                    Err(why) => out!("{}", printable(&why)),
+                }
+            }
+            Typed::Invite(i) => {
+                out!(
+                    "That is an invitation to sign up on {}: it is used for this sign-up.",
+                    printable(&i.domain)
+                );
+                code = Some(i.code.clone());
+                invited = Some(i);
+            }
+            Typed::Login(l) => match confirm_login_link(line, &l) {
+                Some(true) => return Next::LogIn(l),
+                Some(false) => {}
+                None => return Next::Quit,
+            },
+            Typed::Channel { link, what } => {
+                out!(
+                    "That is {}. It is added once you are logged in.",
+                    printable(&what)
+                );
+                *join_after.lock() = Some(link);
+            }
+            Typed::BadLink => out!("That is not a Heimdall link this version can read."),
+        }
+    };
+
+    let password = loop {
+        let Ok(first) = rpassword::prompt_password(format!(
+            "Password for {} (it is not shown): ",
+            printable(&address)
+        )) else {
+            return Next::Quit;
+        };
+        if first.is_empty() {
+            out!("No password typed. Type one, or press Control+D to stop.");
+            continue;
+        }
+        let Ok(again) = rpassword::prompt_password("The same password again: ") else {
+            return Next::Quit;
+        };
+        if again != first {
+            out!("The two passwords differ. Type them again.");
+            continue;
+        }
+        break first;
+    };
+    let note = match line
+        .read("A note for the server's admins, if they approve new accounts, or Enter for none: ")
+    {
+        Ok(note) => note.trim().to_string(),
+        Err(_) => return Next::Quit,
+    };
+    Next::SignUp(Box::new(SignupDetails {
+        address,
+        password,
+        invite: code,
+        note,
+        server: invited.and_then(|i| i.server),
+    }))
+}
+
+/// A link given to account paste, or typed or pasted on the input line.
+fn open_pasted(text: &str, state: &Mutex<State>, engine: &Engine) {
+    match pasted(text) {
+        Pasted::Join(link) => {
+            let s = state.lock();
+            if s.connected {
+                drop(s);
+                send(engine, Command::JoinLink(link));
+            } else {
+                out!("{}", not_connected(&s));
+            }
+        }
+        Pasted::Say(text) => out!("{}", printable(&text)),
     }
 }
 
@@ -1263,6 +1892,48 @@ pub(crate) fn on_event(
                 ));
             }
         }
+        Event::SignupPending { .. } => state.lock().signup_pending = true,
+        Event::PasswordChanged => {
+            // The new token comes first: it replaces the login kept.
+            let mut s = state.lock();
+            let token = s.new_token.take();
+            let address = s.address.clone();
+            let remember = s.remember;
+            drop(s);
+            if let Some(token) = token
+                && remember
+                && !address.is_empty()
+                && let Err(e) = links::save_token(&address, &token)
+            {
+                say(format!(
+                    "Could not keep the new login on this computer, so you will need your new password next time: {e}."
+                ));
+            }
+        }
+        Event::Devices(devices) => {
+            let mut s = state.lock();
+            let show = std::mem::take(&mut s.show_devices);
+            let others = devices.iter().any(|d| !d.this_device);
+            let text = commands::device_lines(&devices);
+            s.devices = devices;
+            drop(s);
+            if show {
+                say(text);
+                if others {
+                    say("To log one out, type account forget-device and its number.".into());
+                }
+            }
+        }
+        Event::InviteCreated { invite, code, link } => {
+            if std::mem::take(&mut state.lock().show_invites) {
+                say(commands::invite_made(&invite, &code, &link));
+            }
+        }
+        Event::Invites(invites) => {
+            if std::mem::take(&mut state.lock().show_invites) {
+                say(commands::invite_lines(&invites));
+            }
+        }
         Event::LoginRefused(refusal) => {
             let mut s = state.lock();
             let saved_login = s.saved_login.take();
@@ -1389,12 +2060,165 @@ mod tests {
         ));
     }
 
+    const LOGIN: &str = "heimdall://login?address=kim%40example.org&server=wss%3A%2F%2Fptt.example.org%2Fws&token=abc";
+    const INVITE: &str = "heimdall://invite?domain=example.org&server=wss%3A%2F%2Fptt.example.org%2Fws&code=abcdefghijklmnopqrstuv";
+    const CHANNEL: &str = "heimdall://channel/example.org/Book%20club";
+
+    fn words(line: &[&str]) -> Vec<String> {
+        line.iter().map(|w| w.to_string()).collect()
+    }
+
+    #[test]
+    fn account_signup_takes_its_own_options() {
+        let parse = |line: &[&str]| Args::try_parse_from(line.iter().copied()).unwrap();
+        // It reaches main as command words, as any account command does.
+        let args = parse(&[
+            "heimdall-cli",
+            "account",
+            "signup",
+            "kim@heimdall.test",
+            "--invite",
+        ]);
+        let Some(Mode::Command(w)) = args.mode else {
+            panic!()
+        };
+        assert!(is_signup(&w));
+        assert!(!invite_on_command_line(&w));
+        let signup = signup_args(&w).unwrap();
+        assert_eq!(signup.who.as_deref(), Some("kim@heimdall.test"));
+        assert!(signup.invite);
+        assert!(!signup.no_remember);
+
+        let w = words(&[
+            "Acct",
+            "Sign-Up",
+            "--server",
+            "ptt.heimdall.test",
+            "--no-remember",
+        ]);
+        assert!(is_signup(&w));
+        let signup = signup_args(&w).unwrap();
+        assert_eq!(signup.who, None);
+        assert!(!signup.invite);
+        assert!(signup.no_remember);
+        assert_eq!(signup.server.as_deref(), Some("ptt.heimdall.test"));
+
+        assert!(!is_signup(&words(&["account", "devices"])));
+        assert!(!is_signup(&words(&["account"])));
+        assert!(!is_signup(&words(&["msg", "account", "signup"])));
+        // The invitation is never a value on the command line.
+        for line in [
+            &["account", "signup", "--invite=abcdefghijklmnop"][..],
+            &["account", "signup", "kim@heimdall.test", INVITE],
+        ] {
+            assert!(invite_on_command_line(&words(line)), "{line:?}");
+        }
+        assert!(
+            signup_args(&words(&[
+                "account",
+                "signup",
+                "kim@heimdall.test",
+                "abcdefghijklmnop"
+            ]))
+            .is_err()
+        );
+        assert!(is_signup(
+            &"account signup".split_whitespace().collect::<Vec<_>>()
+        ));
+    }
+
+    #[test]
+    fn links_typed_for_an_address_lead_where_they_should() {
+        assert_eq!(
+            typed(" kim@example.org "),
+            Typed::Address("kim@example.org".into())
+        );
+        let Typed::Login(l) = typed(&format!("<{LOGIN}>")) else {
+            panic!()
+        };
+        assert_eq!(l.address, "kim@example.org");
+        let Typed::Invite(i) = typed(INVITE) else {
+            panic!()
+        };
+        assert_eq!(i.server.as_deref(), Some("wss://ptt.example.org/ws"));
+        assert_eq!(
+            typed(CHANNEL),
+            Typed::Channel {
+                link: CHANNEL.into(),
+                what: "a link to the channel Book club on example.org".into()
+            }
+        );
+        assert_eq!(typed("heimdall://nothing"), Typed::BadLink);
+
+        // A bare name is on the invitation's domain; another domain is not.
+        assert_eq!(
+            complete_address("kim", Some("example.org")).as_deref(),
+            Ok("kim@example.org")
+        );
+        assert_eq!(
+            complete_address("Kim@Example.org", Some("example.org")).as_deref(),
+            Ok("Kim@Example.org")
+        );
+        assert!(complete_address("kim@heimdall.test", Some("example.org")).is_err());
+        assert!(complete_address("kim", None).is_err());
+        assert!(complete_address("", Some("example.org")).is_err());
+        assert_eq!(
+            complete_address("kim@heimdall.test", None).as_deref(),
+            Ok("kim@heimdall.test")
+        );
+
+        // account paste: a channel is added; the others say what they are
+        // for, never with their secret.
+        assert_eq!(pasted(CHANNEL), Pasted::Join(CHANNEL.into()));
+        for (link, says) in [
+            (LOGIN, "heimdall-cli login --link"),
+            (INVITE, "account signup --invite"),
+            ("hello", "not a Heimdall link"),
+        ] {
+            let Pasted::Say(text) = pasted(link) else {
+                panic!("{link}")
+            };
+            assert!(text.contains(says), "{text}");
+            assert!(!text.contains("abc"), "{text}");
+        }
+    }
+
+    #[test]
+    fn answers_are_shown_where_they_were_asked() {
+        let mut s = State::default();
+        note_asked(&mut s, &Command::Send(ClientMessage::ListDevices));
+        assert!(s.show_devices && !s.show_invites);
+        let mut s = State::default();
+        note_asked(
+            &mut s,
+            &Command::Send(ClientMessage::Invite {
+                request: heimdall_proto::InviteRequest::List,
+            }),
+        );
+        assert!(s.show_invites && !s.show_devices);
+        let mut s = State::default();
+        note_asked(
+            &mut s,
+            &Command::Send(ClientMessage::ForgetDevice { device: None }),
+        );
+        assert!(!s.show_devices);
+    }
+
     #[test]
     fn secrets_stay_off_the_command_line() {
-        assert!(holds_login_link(
-            "heimdall://login?address=kim%40example.org&server=wss%3A%2F%2Fptt.example.org%2Fws&token=abc"
-        ));
-        assert!(!holds_login_link("msg Sam: see heimdall.test"));
+        for secret in [LOGIN, INVITE] {
+            assert!(links::holds_secret_link(secret));
+            // As typed or pasted on the input line, it shows as stars, as
+            // wide as it is.
+            let shown = HideLinks.highlight(secret, 0);
+            assert_eq!(shown, "*".repeat(secret.len()));
+            assert!(HideLinks.highlight_char(secret, 0, CmdKind::Other));
+        }
+        assert_eq!(starred("é heimdall"), "é*********");
+        assert_eq!(HideLinks.highlight("list", 0), "list");
+        assert_eq!(HideLinks.highlight(CHANNEL, 0), CHANNEL);
+        assert!(!HideLinks.highlight_char("list", 0, CmdKind::Other));
+        assert!(!links::holds_secret_link("msg Sam: see heimdall.test"));
         assert_eq!(recovery("account recover one two three"), (true, false));
         assert_eq!(recovery("account recover"), (false, true));
         assert_eq!(recovery("acct recover  "), (false, true));

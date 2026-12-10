@@ -20,3 +20,5 @@ textwrap = "0.16.4"
 [target.'cfg(target_os = "linux")'.dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive", "env"] }
+# Opens the web page to log in on, when there is a desktop.
+webbrowser = "1.2.8"

@@ -25,9 +25,10 @@ use heimdall_e2ee::{
 };
 use heimdall_proto::{
     AccountInfo, AudioDown, AudioUp, Availability, ChannelInfo, ClientMessage, ContactInfo,
-    DEFAULT_PORT, DeviceCert, ECHO, IdentityInfo, InboxItem, MAX_STATUS_MESSAGE, PROTOCOL_VERSION,
-    PendingSignup, Retention, RoomCommit, RoomEvent, RoomRequest, ServerMessage, SignupMode,
-    Status, Target, address_key, is_echo, name_key, same_address,
+    DEFAULT_PORT, DeviceCert, DeviceInfo, ECHO, IdentityInfo, InboxItem, InviteInfo,
+    MAX_STATUS_MESSAGE, PROTOCOL_VERSION, PendingSignup, Retention, RoomCommit, RoomEvent,
+    RoomRequest, ServerMessage, SignupMode, Status, Target, address_key, is_echo, name_key,
+    same_address,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -66,6 +67,16 @@ pub enum Secret {
     Password(String),
     /// A saved device token, or a one-time login link's token.
     Token(String),
+    /// Make the account first, with this password, then log in: as the
+    /// server's sign-up setting allows, or as the server invitation
+    /// `invite` does. An account that waits for approval ends the session
+    /// with [`Event::SignupPending`].
+    Signup {
+        password: String,
+        invite: Option<String>,
+        /// For the admins who approve sign-ups.
+        note: String,
+    },
 }
 
 impl std::fmt::Debug for Secret {
@@ -74,6 +85,7 @@ impl std::fmt::Debug for Secret {
         f.write_str(match self {
             Secret::Password(_) => "Password(..)",
             Secret::Token(_) => "Token(..)",
+            Secret::Signup { .. } => "Signup(..)",
         })
     }
 }
@@ -151,6 +163,14 @@ pub struct Discovery {
     /// Where it takes QUIC, the first choice; none for the WebSocket alone.
     #[serde(default)]
     pub quic: Option<QuicDoc>,
+    /// Whether its web pages, and with them logging in through the
+    /// browser, are there. Servers that do not say have them.
+    #[serde(default = "yes")]
+    pub web_login: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// Finds the server for a domain, so users only need their address: users
@@ -201,12 +221,12 @@ pub async fn discover_at(url: &str) -> anyhow::Result<Discovery> {
 async fn connect_route(
     login: &Login,
     events: &mut (dyn FnMut(Event) + Send),
-) -> anyhow::Result<(String, Option<QuicDoc>)> {
+) -> anyhow::Result<(String, Option<QuicDoc>, bool)> {
     if !login.server.trim().is_empty() {
         // A server typed in: ask it about QUIC, briefly. Without an answer,
         // the WebSocket alone.
         let ws = server_url(&login.server);
-        let quic = match web_base(&ws) {
+        let doc = match web_base(&ws) {
             // Where to find QUIC and its certificate is only taken from a
             // document that came over https, or from a test server here:
             // over plain http anyone in between could point us elsewhere.
@@ -220,11 +240,12 @@ async fn connect_route(
             )
             .await
             .ok()
-            .and_then(Result::ok)
-            .and_then(|doc| doc.quic),
+            .and_then(Result::ok),
             None => None,
         };
-        return Ok((ws, quic));
+        // Without an answer, the web pages are taken to be there.
+        let web = doc.as_ref().is_none_or(|d| d.web_login);
+        return Ok((ws, doc.and_then(|d| d.quic), web));
     }
     let (_, domain) = heimdall_proto::split_address(login.username.trim());
     let Some(domain) = domain.filter(|d| !d.is_empty()) else {
@@ -237,7 +258,7 @@ async fn connect_route(
         "Found the server for {domain} at {}.",
         doc.websocket
     )));
-    Ok((doc.websocket, doc.quic))
+    Ok((doc.websocket, doc.quic, doc.web_login))
 }
 
 /// Whether what a server's web pages at `base` say can be trusted for how
@@ -423,6 +444,10 @@ pub enum Event {
         admin: bool,
         /// Over QUIC; false for the WebSocket fallback.
         quic: bool,
+        /// Whether the server has its web pages (the account and admin
+        /// pages, logging in through the browser): offer them only then.
+        #[serde(default = "yes")]
+        web: bool,
     },
     /// The server gave this device a token to log in with next time. Keep
     /// it somewhere safe, such as the system keyring.
@@ -518,8 +543,71 @@ pub enum Event {
         conversation: Target,
         retention: Retention,
     },
+    /// The account a sign-up made waits for an admin to approve it; the
+    /// session ends (`Closed` follows).
+    SignupPending { address: String },
+    /// This account's password was changed from here. Other devices are
+    /// logged out; a new device token comes as [`Event::DeviceToken`].
+    PasswordChanged,
+    /// The account's devices that stay logged in, newest first.
+    Devices(Vec<DeviceInfo>),
+    /// A server invitation was made: `code` and `link` are shown this once.
+    InviteCreated {
+        invite: InviteInfo,
+        code: String,
+        link: String,
+    },
+    /// The server invitations this account may see.
+    Invites(Vec<InviteInfo>),
     /// The session is over; the text says why.
     Closed(String),
+}
+
+/// An invitation from the server, with its maker's name on one line.
+fn clean_invite(invite: InviteInfo) -> InviteInfo {
+    InviteInfo {
+        by: invite.by.map(|b| one_line(&b, MAX_SERVER_TEXT)),
+        ..invite
+    }
+}
+
+/// When a device or invitation was used or made, as people say it, in
+/// this computer's time zone.
+pub fn describe_time(ts: i64) -> String {
+    crate::history::when(ts)
+}
+
+/// How a device reads in a list: "Kim's laptop (this device), logged in
+/// 1 Dec 09:00, last used 14:05".
+pub fn describe_device(d: &DeviceInfo) -> String {
+    let mut text = d.name.clone();
+    if d.this_device {
+        text.push_str(" (this device)");
+    }
+    text.push_str(&format!(", logged in {}", describe_time(d.created_at)));
+    if let Some(seen) = d.last_seen {
+        text.push_str(&format!(", last used {}", describe_time(seen)));
+    }
+    text
+}
+
+/// How an invitation reads in a list: "Invitation 3: 1 use left, until
+/// 17 Dec 14:05, made by Kim".
+pub fn describe_invite(i: &InviteInfo) -> String {
+    let left = if i.uses_left == 1 {
+        "1 use left".to_string()
+    } else {
+        format!("{} uses left", i.uses_left)
+    };
+    let by = match &i.by {
+        Some(by) => format!(", made by {by}"),
+        None => ", made on the server".to_string(),
+    };
+    format!(
+        "Invitation {}: {left}, until {}{by}",
+        i.id,
+        describe_time(i.expires_at)
+    )
 }
 
 /// Why the server turned a login down, as far as a saved login goes.
@@ -1086,6 +1174,9 @@ struct Session<'a, M: Mic, S: Speaker> {
     url: String,
     /// Whether the connection is QUIC.
     quic: bool,
+    /// Whether the server's web pages are there, as its discovery
+    /// document said (yes when it did not say).
+    web: bool,
     /// The address, or bare name, the login was for, as typed. Empty for
     /// a token alone.
     login_as: String,
@@ -1257,7 +1348,7 @@ async fn session<M: Mic, S: Speaker>(
     commands: &mut UnboundedReceiver<Command>,
     events: &mut (dyn FnMut(Event) + Send),
 ) -> anyhow::Result<String> {
-    let (url, quic) = connect_route(&login, events).await?;
+    let (url, quic, web) = connect_route(&login, events).await?;
     tracing::info!(key_store = ?login.key_store, username = %login.username, "opening keys");
     let key_store = login.key_store.clone();
     let mut keys = match Device::open(key_store.as_deref()).await {
@@ -1303,12 +1394,26 @@ async fn session<M: Mic, S: Speaker>(
             device,
             key_device,
         },
+        Secret::Signup {
+            password,
+            invite,
+            note,
+        } => ClientMessage::Signup {
+            username: login.username,
+            password,
+            protocol: PROTOCOL_VERSION,
+            invite: invite.filter(|i| !i.trim().is_empty()),
+            note,
+            device,
+            key_device,
+        },
     };
     link.send(Frame::Text(first.to_json())).await?;
 
     let mut s = Session {
         url: url.clone(),
         quic: link.is_quic(),
+        web,
         login_as,
         mic,
         speaker,
@@ -3775,12 +3880,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 }
             }
             Command::Send(msg) => {
-                if msg == ClientMessage::ForgetDevice {
+                if msg == (ClientMessage::ForgetDevice { device: None }) {
                     self.wipe = true;
                 }
                 vec![account(msg)]
             }
-            Command::GiveBackLogin => vec![account(ClientMessage::ForgetDevice)],
+            Command::GiveBackLogin => vec![account(ClientMessage::ForgetDevice { device: None })],
             Command::Quit => Vec::new(),
         })
     }
@@ -3823,6 +3928,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     server: self.url.clone(),
                     admin,
                     quic: self.quic,
+                    web: self.web,
                 });
                 self.server_history(history);
                 self.motd(motd, true);
@@ -3980,6 +4086,44 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 self.emit(Event::AdminChanged(admin));
             }
             ServerMessage::Room { event } => out.extend(self.room_event(event)),
+            ServerMessage::SignupPending { address } => {
+                let address = one_line(&address, MAX_SERVER_TEXT);
+                self.emit(Event::SignupPending {
+                    address: address.clone(),
+                });
+                self.end = Some(format!(
+                    "Your account {address} is made, and waits for an admin of the server to approve it. Log in once they have."
+                ));
+            }
+            ServerMessage::PasswordChanged { device_token } => {
+                if let Some(token) = device_token {
+                    self.emit(Event::DeviceToken(token));
+                }
+                self.emit(Event::PasswordChanged);
+                self.say("Password changed. Your other devices and browsers are logged out; log in on them with the new password.");
+            }
+            ServerMessage::DeviceList { devices } => {
+                let devices = devices
+                    .into_iter()
+                    .map(|d| DeviceInfo {
+                        name: one_line(&d.name, MAX_SERVER_TEXT),
+                        ..d
+                    })
+                    .collect();
+                self.emit(Event::Devices(devices));
+            }
+            ServerMessage::InviteCreated { invite, code, link } => {
+                self.emit(Event::InviteCreated {
+                    invite: clean_invite(invite),
+                    code: one_line(&code, MAX_SERVER_TEXT),
+                    link: one_line(&link, MAX_SERVER_TEXT),
+                });
+            }
+            ServerMessage::Invites { invites } => {
+                self.emit(Event::Invites(
+                    invites.into_iter().map(clean_invite).collect(),
+                ));
+            }
             ServerMessage::Error { message } => {
                 let message = one_line(&message, MAX_SERVER_TEXT);
                 tracing::warn!("server error: {message}");
