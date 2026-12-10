@@ -14,5 +14,5 @@
 /packaging/arch/pkg/
 /packaging/arch/*.pkg.tar*
 
-# Windows packages (scripts/package-windows.ps1)
+# Packages (scripts/package-windows.ps1, scripts/package-linux.sh)
 /dist

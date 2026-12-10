@@ -91,6 +91,25 @@ jobs:
             dist/*-portable.zip
           if-no-files-found: error
 
+  linux-package:
+    name: Linux desktop app and terminal client
+    # The oldest supported Ubuntu, so the apps run on older glibc too.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - run: sudo apt-get update && scripts/install-deps.sh
+      - uses: Swatinem/rust-cache@v2
+      - run: scripts/package-linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: heimdall-linux
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+
   msrv:
     name: Oldest supported Rust (1.91)
     runs-on: ubuntu-latest
