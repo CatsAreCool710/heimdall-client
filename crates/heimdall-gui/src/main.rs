@@ -18,6 +18,7 @@ use heimdall_core::engine::{
 use heimdall_core::links;
 use heimdall_core::logs;
 mod speech;
+mod talk_key;
 
 use heimdall_proto::moderation::Domains;
 use heimdall_proto::{
@@ -64,21 +65,19 @@ const ID_CH_UNBAN: i32 = 1036;
 const ID_CH_ADMIN: i32 = 1037;
 const ID_CH_UNADMIN: i32 = 1038;
 const ID_CH_SERVERS: i32 = 1039;
+const ID_TALK_KEY: i32 = 1040;
 const ID_LOG_OFF: i32 = 1025;
 const ID_LOG_NORMAL: i32 = 1026;
 const ID_LOG_DETAILED: i32 = 1027;
 const ID_LOG_FOLDER: i32 = 1028;
-
-/// The talk key: backtick, left of 1 on US keyboards.
-const KEY_TALK: i32 = '`' as i32;
 
 /// Topic for messages from a second copy of the app, such as a login link
 /// opened while this one runs.
 const IPC_TOPIC: &str = "heimdall";
 const IPC_SHOW: &str = "show";
 
-const KEYS_HELP: &str = "Hold the backtick key (`), left of 1, to talk to the selected conversation, and let go to stop.\n\
-Ctrl+T starts talking, and Ctrl+T again stops, from anywhere in the window.\n\
+/// The keys help, after the line about the talk key.
+const KEYS_HELP: &str = "Ctrl+T starts talking, and Ctrl+T again stops, from anywhere in the window.\n\
 Ctrl+E selects Echo, the test contact that plays back what you say.\n\
 Ctrl+N makes a new channel. Ctrl+Shift+A adds an existing channel. Ctrl+K adds a contact.\n\
 Ctrl+D removes the selected conversation. Ctrl+W says who is online in the selected channel.\n\
@@ -184,6 +183,8 @@ struct Widgets {
     remember: CheckBox,
     login_button: Button,
     login_status: StaticText,
+    /// The conversation list's label, which names the talk key.
+    list_label: StaticText,
     list: ListBox,
     talk_button: Button,
     activity: TextCtrl,
@@ -204,6 +205,8 @@ struct App {
     solo: bool,
     /// The talk key is down.
     key_held: bool,
+    /// The key held to talk (a wxWidgets key code).
+    talk_key: i32,
     /// Our address while logged in.
     address: String,
     /// The WebSocket we are connected to, for the account web page.
@@ -940,8 +943,13 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
             a.speech.say(text);
             a.speech.enabled = on;
         }
+        ID_TALK_KEY => choose_talk_key(app),
         ID_KEYS => {
-            MessageDialog::builder(&frame, KEYS_HELP, "Keys")
+            let help = format!(
+                "Hold {}, to talk to the selected conversation, and let go to stop. Options, Talk key changes it.\n{KEYS_HELP}",
+                talk_key_name(app.borrow().talk_key)
+            );
+            MessageDialog::builder(&frame, &help, "Keys")
                 .with_style(MessageDialogStyle::OK)
                 .build()
                 .show_modal();
@@ -1146,6 +1154,98 @@ fn safety_words_dialog(app: &Shared, contact: &str, words: &[String]) {
     }
 }
 
+fn talk_key_name(code: i32) -> String {
+    talk_key::check(code).unwrap_or_else(|_| "the talk key".into())
+}
+
+fn list_label_text(code: i32) -> String {
+    format!("Con&versations (hold {} to talk)", talk_key_name(code))
+}
+
+/// Asks for a new talk key: the next key pressed, unless it is one the
+/// screen reader or moving around needs. Escape cancels.
+fn choose_talk_key(app: &Shared) {
+    let (frame, current) = {
+        let a = app.borrow();
+        (a.w.frame, a.talk_key)
+    };
+    let dialog = Dialog::builder(&frame, "Talk key").build();
+    let sizer = BoxSizer::builder(Orientation::Vertical).build();
+    let prompt = StaticText::builder(&dialog)
+        .with_label(&format!(
+            "The talk key is {}. Press the key you want to hold to talk instead, or Escape to keep it.",
+            talk_key_name(current)
+        ))
+        .build();
+    sizer.add(&prompt, 0, SizerFlag::Expand | SizerFlag::All, 12);
+    let cancel = Button::builder(&dialog)
+        .with_id(ID_CANCEL)
+        .with_label("Cancel")
+        .build();
+    sizer.add(&cancel, 0, SizerFlag::AlignRight | SizerFlag::All, 12);
+    dialog.set_sizer_and_fit(sizer, true);
+    dialog.centre();
+
+    let chosen = Rc::new(std::cell::Cell::new(None));
+    {
+        let chosen = chosen.clone();
+        let app = app.clone();
+        dialog.on_char_hook(move |event| {
+            let WindowEventData::Keyboard(key) = &event else {
+                event.skip(true);
+                return;
+            };
+            let Some(code) = key.get_key_code() else {
+                event.skip(true);
+                return;
+            };
+            if code == WXK_ESCAPE || code == WXK_TAB {
+                event.skip(true);
+                return;
+            }
+            let result = talk_key::check(code).and_then(|name| {
+                if key.control_down() || key.alt_down() {
+                    Err("Control and Alt combinations cannot be the talk key. Press one key.")
+                } else {
+                    Ok(name)
+                }
+            });
+            match result {
+                Ok(_) => {
+                    chosen.set(Some(code));
+                    dialog.end_modal(ID_OK);
+                }
+                Err(reason) => {
+                    prompt.set_label(&format!(
+                        "{reason} Press another key, or Escape to keep it."
+                    ));
+                    // Said even with announcements off: it answers a key press.
+                    let mut a = app.borrow_mut();
+                    let on = a.speech.enabled;
+                    a.speech.enabled = true;
+                    a.speech.say(reason);
+                    a.speech.enabled = on;
+                }
+            }
+        });
+    }
+    dialog.show_modal();
+    dialog.destroy();
+
+    let Some(code) = chosen.get() else {
+        return;
+    };
+    let mut a = app.borrow_mut();
+    a.talk_key = code;
+    // The key is still down: its repeats must not start a turn.
+    a.key_held = true;
+    a.config.write_long("talk_key", code as i64);
+    a.config.flush(false);
+    a.w.list_label.set_label(&list_label_text(code));
+    let name = talk_key_name(code);
+    a.say(&format!("The talk key is now {name}."));
+}
+
 /// Ticks the diagnostic log level in the Options menu.
 fn check_log_level(frame: &Frame) {
     if let Some(bar) = frame.get_menu_bar() {
@@ -1307,6 +1407,11 @@ fn build_menus(frame: &Frame, speak: bool, admin: bool, status: &Status) {
             "&Speak announcements\tCtrl+Shift+S",
             "Speak events through the screen reader",
         )
+        .append_item(
+            ID_TALK_KEY,
+            "&Talk key...",
+            "Choose the key you hold to talk",
+        )
         .append_separator()
         .append_check_item(ID_LOG_OFF, "Diagnostic log &off", "Keep no log")
         .append_check_item(
@@ -1384,7 +1489,7 @@ fn release_talk_on<W: WindowEvents>(control: &W, app: &Shared) {
     let up = app.clone();
     control.on_key_up(move |event| {
         if let WindowEventData::Keyboard(key) = &event
-            && key.get_key_code() == Some(KEY_TALK)
+            && key.get_key_code() == Some(up.borrow().talk_key)
         {
             let mut a = up.borrow_mut();
             if a.key_held {
@@ -1425,6 +1530,34 @@ fn labelled<W: WxWidget>(
     let control = make(panel);
     sizer.add(&control, grow, SizerFlag::Expand | SizerFlag::All, 8);
     control
+}
+
+/// The app's settings: `settings.ini` in its data folder, with keys and
+/// logs (beside the program for a portable copy).
+fn settings() -> Config {
+    let Some(dir) = links::data_dir() else {
+        return Config::new("Heimdall", None, None, None, ConfigStyle::empty());
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    let file = dir.join("settings.ini");
+    // Earlier versions kept them in wxWidgets' default place.
+    if links::portable_dir().is_none() && !file.exists() {
+        let old = if cfg!(windows) {
+            std::env::var_os("APPDATA").map(|d| std::path::PathBuf::from(d).join("Heimdall.ini"))
+        } else {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".Heimdall"))
+        };
+        if let Some(old) = old.filter(|o| o.is_file()) {
+            let _ = std::fs::rename(old, &file);
+        }
+    }
+    Config::new(
+        "Heimdall",
+        None,
+        Some(&file.to_string_lossy()),
+        None,
+        ConfigStyle::USE_LOCAL_FILE,
+    )
 }
 
 /// A login link from the command line, as when one is opened from the web.
@@ -1497,11 +1630,12 @@ fn main() {
         // Make login links open this app. Harmless if it fails.
         let _ = links::register_scheme();
 
-        let config = Config::new("Heimdall", None, None, None, ConfigStyle::empty());
+        let config = settings();
         logs::init(logs::Level::from_name(
             &config.read_string("log_level", "normal"),
         ));
         let speak = config.read_bool("speak", Speech::screen_reader_running());
+        let talk_key = talk_key::from_saved(config.read_long("talk_key", talk_key::DEFAULT as i64));
 
         let frame = Frame::builder()
             .with_title("Heimdall")
@@ -1557,13 +1691,17 @@ fn main() {
         // Conversation page.
         let main_page = Panel::builder(&book).build();
         let ms = BoxSizer::builder(Orientation::Vertical).build();
-        let list = labelled(
-            &main_page,
-            &ms,
-            "Con&versations (hold the ` key to talk)",
-            |p| ListBox::builder(p).build(),
-            2,
+        let list_label = StaticText::builder(&main_page)
+            .with_label(&list_label_text(talk_key))
+            .build();
+        ms.add(
+            &list_label,
+            0,
+            SizerFlag::Left | SizerFlag::Right | SizerFlag::Top,
+            8,
         );
+        let list = ListBox::builder(&main_page).build();
+        ms.add(&list, 2, SizerFlag::Expand | SizerFlag::All, 8);
         let buttons = BoxSizer::builder(Orientation::Horizontal).build();
         let button = |label: &str, id: i32| {
             let b = Button::builder(&main_page).with_label(label).build();
@@ -1605,6 +1743,7 @@ fn main() {
             remember,
             login_button,
             login_status,
+            list_label,
             list,
             talk_button: talk_button.0,
             activity,
@@ -1620,6 +1759,7 @@ fn main() {
             talking: false,
             solo: false,
             key_held: false,
+            talk_key,
             address: String::new(),
             server_url: String::new(),
             admin: None,
@@ -1706,14 +1846,14 @@ fn main() {
             b.on_click(move |_| action(&app, id));
         }
 
-        // Hold the backtick key (`) anywhere on the conversation page to
-        // talk. Key presses reach the frame's char hook first, whatever has
-        // focus.
+        // Hold the talk key (backtick unless changed) anywhere on the
+        // conversation page to talk. Key presses reach the frame's char
+        // hook first, whatever has focus.
         {
             let app = app.clone();
             frame.on_char_hook(move |event| {
                 if let WindowEventData::Keyboard(key) = &event
-                    && key.get_key_code() == Some(KEY_TALK)
+                    && key.get_key_code() == Some(app.borrow().talk_key)
                     && !key.control_down()
                     && !key.alt_down()
                 {

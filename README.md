@@ -47,6 +47,30 @@ wxWidgets and takes a while. Keep `nvdaControllerClient64.dll` and
 `SAAPI64.dll` next to the program: they let it speak through NVDA and
 other screen readers.
 
+### Installer and portable copy
+
+With [NSIS](https://nsis.sourceforge.io) 3 installed
+(`winget install NSIS.NSIS`):
+
+```
+scripts\package-windows.ps1
+```
+
+builds the release app and writes two downloads to `dist\` (CI builds
+them too, as the `heimdall-windows` artifact):
+
+- `heimdall-<version>-windows-setup.exe` installs for the current user,
+  without administrator rights, into `%LOCALAPPDATA%\Programs\Heimdall`,
+  with a Start menu shortcut and an entry in Installed apps. Settings, keys
+  and logs go in `%APPDATA%\Heimdall`; a saved login goes in the Windows
+  Credential Manager. Uninstalling keeps them.
+- `heimdall-<version>-windows-portable.zip` holds a `Heimdall` folder to
+  run from anywhere, a USB stick say. Its `portable.txt` file makes it
+  keep everything, the saved login included, in a `data` folder beside the
+  program, and write nothing to the registry, so `heimdall://` login links
+  do not open it. Delete `portable.txt` and it behaves like an installed
+  copy.
+
 ## Building on Linux
 
 `scripts/install-deps.sh` installs what the build needs (GTK 3, ALSA,
@@ -129,6 +153,9 @@ said.
 
 - Hold the backtick key (`` ` ``, left of 1) to talk to the selected
   conversation; let go to stop. Ctrl+T starts and stops talking instead.
+  Options, Talk key picks another key: press it in the dialog. Keys the
+  screen reader or moving around needs (Insert, Caps Lock, Tab, Enter,
+  Space, the arrows, F1, F10) are turned down.
 - Ctrl+E selects Echo. Ctrl+N new channel, Ctrl+Shift+A add a channel,
   Ctrl+K add a contact, Ctrl+D remove, Ctrl+W who is online.
 - Ctrl+Shift+V shows the safety words for the selected contact, to verify

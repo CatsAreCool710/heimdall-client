@@ -6,35 +6,42 @@
 //!
 //! `heimdall://login?...` links from the account web page open this app:
 //! it registers itself for the scheme for the current user only.
+//!
+//! The portable copy (a `portable.txt` file next to the program) keeps
+//! everything in a `data` folder beside it instead: settings, keys, logs and
+//! the login token, which is then a file there rather than in the
+//! credential store. It writes nothing to the registry, so login links do
+//! not open it.
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 const SERVICE: &str = "Heimdall";
 
-/// The saved login token for an address, if there is one.
-pub fn saved_token(address: &str) -> Option<String> {
-    keyring::Entry::new(SERVICE, &address.to_lowercase())
-        .ok()?
-        .get_password()
-        .ok()
+/// The file that makes a copy portable, next to the program.
+pub const PORTABLE_MARKER: &str = "portable.txt";
+
+/// The data folder of a portable copy whose program is in `program_dir`:
+/// `data` beside it, when the marker file is there.
+pub fn portable_data_in(program_dir: &Path) -> Option<PathBuf> {
+    program_dir
+        .join(PORTABLE_MARKER)
+        .is_file()
+        .then(|| program_dir.join("data"))
 }
 
-/// Saves a device token for an address. Returns why it could not.
-pub fn save_token(address: &str, token: &str) -> Result<(), String> {
-    keyring::Entry::new(SERVICE, &address.to_lowercase())
-        .and_then(|e| e.set_password(token))
-        .map_err(|e| e.to_string())
+/// This copy's portable data folder, or `None` when it is installed.
+pub fn portable_dir() -> Option<&'static Path> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let exe = std::env::current_exe().ok()?;
+        portable_data_in(exe.parent()?)
+    })
+    .as_deref()
 }
 
-pub fn forget_token(address: &str) {
-    if let Ok(entry) = keyring::Entry::new(SERVICE, &address.to_lowercase()) {
-        let _ = entry.delete_credential();
-    }
-}
-
-/// Where this computer keeps an account's encryption keys: a small
-/// database in the app's data folder (`%APPDATA%\Heimdall\keys` on
-/// Windows, `~/.local/share/heimdall/keys` on Linux). `None` if there is no
-/// such folder; keys then last one session.
-pub fn key_store(address: &str) -> Option<std::path::PathBuf> {
+/// A name safe to use as a file name, from an address.
+fn file_name(address: &str) -> Option<String> {
     let name: String = address
         .trim()
         .to_lowercase()
@@ -47,14 +54,68 @@ pub fn key_store(address: &str) -> Option<std::path::PathBuf> {
             }
         })
         .collect();
-    if name.is_empty() {
-        return None;
+    // Not empty, and not `.` or `..`.
+    (!name.chars().all(|c| c == '.')).then_some(name)
+}
+
+/// Where a portable copy keeps an address's login token.
+fn token_file(data: &Path, address: &str) -> Option<PathBuf> {
+    Some(data.join("tokens").join(file_name(address)?))
+}
+
+/// The saved login token for an address, if there is one.
+pub fn saved_token(address: &str) -> Option<String> {
+    if let Some(data) = portable_dir() {
+        let token = std::fs::read_to_string(token_file(data, address)?).ok()?;
+        return Some(token.trim().to_string()).filter(|t| !t.is_empty());
     }
+    keyring::Entry::new(SERVICE, &address.to_lowercase())
+        .ok()?
+        .get_password()
+        .ok()
+}
+
+/// Saves a device token for an address. Returns why it could not.
+pub fn save_token(address: &str, token: &str) -> Result<(), String> {
+    if let Some(data) = portable_dir() {
+        let file = token_file(data, address).ok_or("no address")?;
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        return std::fs::write(file, token).map_err(|e| e.to_string());
+    }
+    keyring::Entry::new(SERVICE, &address.to_lowercase())
+        .and_then(|e| e.set_password(token))
+        .map_err(|e| e.to_string())
+}
+
+pub fn forget_token(address: &str) {
+    if let Some(data) = portable_dir() {
+        if let Some(file) = token_file(data, address) {
+            let _ = std::fs::remove_file(file);
+        }
+        return;
+    }
+    if let Ok(entry) = keyring::Entry::new(SERVICE, &address.to_lowercase()) {
+        let _ = entry.delete_credential();
+    }
+}
+
+/// Where this computer keeps an account's encryption keys: a small
+/// database in the app's data folder (`%APPDATA%\Heimdall\keys` on
+/// Windows, `~/.local/share/heimdall/keys` on Linux). `None` if there is no
+/// such folder; keys then last one session.
+pub fn key_store(address: &str) -> Option<PathBuf> {
+    let name = file_name(address)?;
     Some(data_dir()?.join("keys").join(format!("{name}.db")))
 }
 
-pub fn data_dir() -> Option<std::path::PathBuf> {
-    use std::path::PathBuf;
+/// The app's data folder: beside the program for a portable copy, else the
+/// user's (`%APPDATA%\Heimdall`, `~/.local/share/heimdall`).
+pub fn data_dir() -> Option<PathBuf> {
+    if let Some(dir) = portable_dir() {
+        return Some(dir.to_path_buf());
+    }
     if cfg!(windows) {
         std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("Heimdall"))
     } else {
@@ -87,6 +148,10 @@ pub fn device_label() -> String {
 /// Makes `heimdall://` links open this program, for the current user.
 /// Cheap to call on every start; only writes when something changed.
 pub fn register_scheme() -> Result<(), String> {
+    if portable_dir().is_some() {
+        // A portable copy leaves the registry alone.
+        return Ok(());
+    }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     platform::register(&exe.to_string_lossy())
 }
@@ -165,5 +230,37 @@ pub fn ipc_service() -> String {
             .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
         let user = std::env::var("USER").unwrap_or_default();
         format!("{dir}/heimdall-{user}.sock")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portable_only_with_the_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(portable_data_in(dir.path()), None);
+        std::fs::write(dir.path().join(PORTABLE_MARKER), "portable").unwrap();
+        assert_eq!(portable_data_in(dir.path()), Some(dir.path().join("data")));
+        // A folder by that name does not count.
+        let other = tempfile::tempdir().unwrap();
+        std::fs::create_dir(other.path().join(PORTABLE_MARKER)).unwrap();
+        assert_eq!(portable_data_in(other.path()), None);
+    }
+
+    #[test]
+    fn token_files_are_named_safely() {
+        let data = Path::new("data");
+        assert_eq!(
+            token_file(data, " Kim@Example.org "),
+            Some(data.join("tokens").join("kim@example.org"))
+        );
+        assert_eq!(
+            token_file(data, "../x\\y"),
+            Some(data.join("tokens").join(".._x_y"))
+        );
+        assert_eq!(token_file(data, "  "), None);
+        assert_eq!(token_file(data, ".."), None);
     }
 }

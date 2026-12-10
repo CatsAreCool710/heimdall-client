@@ -16,6 +16,11 @@ The first version of the apps:
   Channel menu for channel admins. Everything goes over one logged-in
   connection, so bans hold: a banned account is told and the channel comes
   off its list.
+- A Windows installer (NSIS, for the current user, no administrator rights)
+  and a portable zip that keeps all its data in its own folder, both
+  built by CI.
+- The talk key can be changed (Options, Talk key); keys the screen reader
+  needs are refused.
 - Connections over QUIC first, so lost audio is skipped instead of
   stalling and phones keep the connection across networks, falling back
   to the WebSocket when UDP is blocked.
