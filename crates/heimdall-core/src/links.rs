@@ -8,8 +8,8 @@
 //! `heimdall://login?...` links from the account web page open this app:
 //! it registers itself for the scheme for the current user only.
 //!
-//! The portable copy (a `portable.txt` file next to the program) keeps
-//! everything in a `data` folder beside it instead: settings, keys, logs and
+//! A portable copy (one with a `data` folder next to the program) keeps
+//! everything in that folder instead: settings, keys, logs and
 //! the login token, which is then a file there rather than in the
 //! credential store. It writes nothing to the registry, so login links do
 //! not open it.
@@ -19,16 +19,15 @@ use std::sync::OnceLock;
 
 const SERVICE: &str = "Heimdall";
 
-/// The file that makes a copy portable, next to the program.
-pub const PORTABLE_MARKER: &str = "portable.txt";
+/// The folder beside the program that makes a copy portable, and holds
+/// all it keeps. The installer never makes one.
+pub const PORTABLE_FOLDER: &str = "data";
 
 /// The data folder of a portable copy whose program is in `program_dir`:
-/// `data` beside it, when the marker file is there.
+/// its `data` folder, when there is one.
 pub fn portable_data_in(program_dir: &Path) -> Option<PathBuf> {
-    program_dir
-        .join(PORTABLE_MARKER)
-        .is_file()
-        .then(|| program_dir.join("data"))
+    let data = program_dir.join(PORTABLE_FOLDER);
+    data.is_dir().then_some(data)
 }
 
 /// This copy's portable data folder, or `None` when it is installed.
@@ -721,14 +720,14 @@ mod tests {
     }
 
     #[test]
-    fn portable_only_with_the_marker() {
+    fn portable_only_with_a_data_folder() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(portable_data_in(dir.path()), None);
-        std::fs::write(dir.path().join(PORTABLE_MARKER), "portable").unwrap();
+        std::fs::create_dir(dir.path().join(PORTABLE_FOLDER)).unwrap();
         assert_eq!(portable_data_in(dir.path()), Some(dir.path().join("data")));
-        // A folder by that name does not count.
+        // A file by that name does not count.
         let other = tempfile::tempdir().unwrap();
-        std::fs::create_dir(other.path().join(PORTABLE_MARKER)).unwrap();
+        std::fs::write(other.path().join(PORTABLE_FOLDER), "not a folder").unwrap();
         assert_eq!(portable_data_in(other.path()), None);
     }
 

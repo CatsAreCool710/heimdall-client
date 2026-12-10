@@ -67,12 +67,14 @@ them too, as the `heimdall-windows` artifact):
   and logs go in `%APPDATA%\Heimdall`; a saved login goes in the Windows
   Credential Manager. Uninstalling keeps them.
 - `heimdall-<version>-windows-portable.zip` holds a `Heimdall` folder to
-  run from anywhere, a USB stick say. Its `portable.txt` file makes it
-  keep everything, the saved login included, in a `data` folder beside the
-  program, and write nothing to the registry, so `heimdall://` login links
-  do not open it. It runs alongside an installed copy, or another
-  portable one, without the two getting in each other's way. Delete
-  `portable.txt` and it behaves like an installed copy.
+  run from anywhere, a USB stick say. Its `data` folder, beside the
+  program, is what makes it portable: it keeps everything there, the saved
+  login included, and writes nothing to the registry, so `heimdall://`
+  links do not open it. Keep the folder private: anyone who copies it can
+  use your account. It runs alongside an installed copy, or another
+  portable one, without the two getting in each other's way. Any copy of
+  the program with a `data` folder next to it is portable; remove or
+  rename the folder and it behaves like an installed copy.
 
 Both include the licences of the screen reader DLLs they ship, in a
 `licenses` folder: NVDA's controller client (LGPL 2.1) and Tolk (LGPL 3).

@@ -108,7 +108,10 @@ Section "${APP} (required)" SecMain
   File "${LICENSES}\LICENSE-NVDA.txt"
   File "${LICENSES}\LICENSE-Tolk.txt"
   SetOutPath "$INSTDIR"
-  ; An installed copy is never portable.
+  ; An installed copy is never portable: an empty data folder (or the old
+  ; marker file) here would make it so. A data folder with something in it
+  ; is someone's, so it is left alone.
+  RMDir "$INSTDIR\data"
   Delete "$INSTDIR\portable.txt"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 

@@ -73,8 +73,8 @@ $setup = Join-Path $dist "heimdall-$version-windows-setup.exe"
     (Join-Path $root 'packaging\windows\heimdall.nsi')
 if ($LASTEXITCODE) { throw "makensis failed ($LASTEXITCODE)" }
 
-# The portable zip: a Heimdall folder with the marker file that keeps its
-# data beside it.
+# The portable zip: a Heimdall folder whose empty data folder makes it
+# portable and keeps everything beside the program.
 $stage = Join-Path $dist 'portable'
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 $folder = Join-Path $stage 'Heimdall'
@@ -83,10 +83,12 @@ foreach ($f in $files) { Copy-Item (Join-Path $source $f) $folder }
 $licenseFolder = Join-Path $folder 'licenses'
 New-Item -ItemType Directory -Force $licenseFolder | Out-Null
 foreach ($f in $licenseFiles) { Copy-Item (Join-Path $licenses $f) $licenseFolder }
-Copy-Item (Join-Path $root 'packaging\windows\portable.txt') $folder
+New-Item -ItemType Directory -Force (Join-Path $folder 'data') | Out-Null
 $zip = Join-Path $dist "heimdall-$version-windows-portable.zip"
 if (Test-Path $zip) { Remove-Item -Force $zip }
-Compress-Archive -Path $folder -DestinationPath $zip
+# ZipFile keeps the empty data folder, which Compress-Archive would drop.
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[IO.Compression.ZipFile]::CreateFromDirectory($folder, $zip, [IO.Compression.CompressionLevel]::Optimal, $true)
 Remove-Item -Recurse -Force $stage
 
 Write-Host "Made $setup" -ForegroundColor Green
