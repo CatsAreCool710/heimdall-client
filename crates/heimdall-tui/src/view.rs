@@ -138,14 +138,6 @@ fn bar(text: &str, width: usize) -> String {
     text
 }
 
-fn bold(model: &Model) -> Style {
-    if model.plain {
-        Style::new()
-    } else {
-        Style::new().add_modifier(Modifier::BOLD)
-    }
-}
-
 fn draw_login(frame: &mut Frame, model: &mut Model) {
     let area = frame.area();
     let width = usize::from(area.width);

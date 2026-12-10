@@ -1,0 +1,33 @@
+# Arch Linux package for Heimdall's terminal clients only, built from this
+# checkout: heimdall-cli, heimdall-tui and the systemd user units. It needs
+# no desktop and does not build the desktop app.
+#
+#   cd packaging/arch/cli && makepkg -si
+#
+# For the desktop app as well, use ../desktop instead.
+
+pkgname=heimdall-cli
+pkgver=0.1.0.r33.g72d9728
+pkgrel=1
+arch=('x86_64' 'aarch64')
+license=('unknown')
+makedepends=('cargo' 'git' 'clang' 'cmake' 'pkgconf')
+conflicts=('heimdall-client')
+install=heimdall-cli.install
+options=('!lto')
+
+source "$startdir/../common.sh"
+
+pkgdesc="$_cli_pkgdesc"
+depends=("${_cli_depends[@]}")
+optdepends=("${_cli_optdepends[@]}")
+
+build() {
+    cd "$_root"
+    export CARGO_TARGET_DIR="$srcdir/target"
+    cargo build --frozen --release -p heimdall-cli -p heimdall-tui
+}
+
+package() {
+    _package_cli
+}

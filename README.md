@@ -100,9 +100,14 @@ ALSA directly. `--audio-driver pipewire` (or `pulse`, `alsa`, `oss`, or the
 `HEIMDALL_AUDIO_DRIVER` variable) chooses the sound system;
 `HEIMDALL_AUDIO=alsa` skips OpenAL.
 
-On Arch, make a package instead: `cd packaging/arch && makepkg -si`. It
-installs `heimdall` with a menu entry that also opens `heimdall://` login
-links.
+On Arch, make packages instead. `cd packaging/arch/cli && makepkg -si`
+builds and installs only the terminal clients (`heimdall-cli`: the line
+client, the terminal UI and the systemd user units), with no desktop build.
+`cd packaging/arch/desktop && makepkg -si` builds both and installs
+`heimdall-desktop` (the app, with a menu entry that opens `heimdall://`
+login links) and `heimdall-cli`; for the app alone, install just its
+package file with `pacman -U heimdall-desktop-*.pkg.tar.zst`. The user
+units are installed but not enabled: see "In the background" below.
 
 ## The terminal client
 
@@ -182,7 +187,8 @@ what happens, and connects again if the connection drops. Control+C or
 SIGTERM stops it.
 
 `crates/heimdall-cli/systemd` has a systemd user service and socket for
-it. Copy both to `~/.config/systemd/user/`, then:
+it; the Arch packages install them. Otherwise copy both to
+`~/.config/systemd/user/`. Then:
 
 ```
 systemctl --user daemon-reload
