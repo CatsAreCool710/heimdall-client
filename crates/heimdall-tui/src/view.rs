@@ -5,7 +5,7 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
@@ -29,42 +29,17 @@ fn text_width(text: &str) -> usize {
 }
 
 /// Breaks text into rows at most `width` wide, between words where it
-/// can.
+/// can, and within a word too long for a row.
 pub fn wrap(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(1);
-    let mut rows = Vec::new();
-    let mut row = String::new();
-    let mut row_width = 0;
-    for word in text.split(' ') {
-        let w = text_width(word);
-        let gap = usize::from(!row.is_empty());
-        if row_width + gap + w <= width {
-            if gap == 1 {
-                row.push(' ');
-            }
-            row.push_str(word);
-            row_width += gap + w;
-            continue;
-        }
-        if !row.is_empty() {
-            rows.push(std::mem::take(&mut row));
-            row_width = 0;
-        }
-        // A word too long for a row is split.
-        for c in word.chars() {
-            let cw = char_width(c);
-            if row_width + cw > width && !row.is_empty() {
-                rows.push(std::mem::take(&mut row));
-                row_width = 0;
-            }
-            row.push(c);
-            row_width += cw;
-        }
+    let rows: Vec<String> = textwrap::wrap(text, width.max(1))
+        .into_iter()
+        .map(|row| row.into_owned())
+        .collect();
+    if rows.is_empty() {
+        vec![String::new()]
+    } else {
+        rows
     }
-    if !row.is_empty() || rows.is_empty() {
-        rows.push(row);
-    }
-    rows
 }
 
 /// The rows of a list `height` rows high: each entry wrapped, its first
@@ -125,6 +100,44 @@ pub fn draw(frame: &mut Frame, model: &mut Model) {
     }
 }
 
+/// A pane's heading: a bar across the screen, brighter for the pane with
+/// focus, so sighted people see where they are. Colour only adds to the
+/// focus mark and the cursor, which say the same.
+fn heading_style(model: &Model, focused: bool) -> Style {
+    match (model.plain, focused) {
+        (true, _) => Style::new(),
+        (false, true) => Style::new()
+            .fg(Color::Black)
+            .bg(Color::LightCyan)
+            .add_modifier(Modifier::BOLD),
+        (false, false) => Style::new()
+            .fg(Color::White)
+            .bg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD),
+    }
+}
+
+/// The status line: a bar at the top, red while talking.
+fn status_style(model: &Model) -> Style {
+    match (model.plain, model.talking) {
+        (true, _) => Style::new(),
+        (false, true) => Style::new()
+            .fg(Color::White)
+            .bg(Color::Red)
+            .add_modifier(Modifier::BOLD),
+        (false, false) => Style::new().fg(Color::Black).bg(Color::Gray),
+    }
+}
+
+/// Text padded with spaces to `width`, so a styled bar spans the screen.
+/// Trailing spaces are not read out.
+fn bar(text: &str, width: usize) -> String {
+    let mut text: String = text.chars().take(width).collect();
+    let pad = width.saturating_sub(text_width(&text));
+    text.extend(std::iter::repeat_n(' ', pad));
+    text
+}
+
 fn bold(model: &Model) -> Style {
     if model.plain {
         Style::new()
@@ -137,7 +150,10 @@ fn draw_login(frame: &mut Frame, model: &mut Model) {
     let area = frame.area();
     let width = usize::from(area.width);
     let form = &model.login;
-    let mut lines = vec![Line::styled("Heimdall: log in", bold(model)), Line::raw("")];
+    let mut lines = vec![
+        Line::styled(bar("Heimdall: log in", width), heading_style(model, true)),
+        Line::raw(""),
+    ];
     let address = format!("Address: {}", form.address.text);
     let password = format!(
         "Password: {}",
@@ -190,7 +206,13 @@ fn draw_main(frame: &mut Frame, model: &mut Model) {
         Constraint::Length(1),
     ])
     .areas(area);
-    frame.render_widget(Paragraph::new(model.status_line()), status);
+    frame.render_widget(
+        Paragraph::new(Line::styled(
+            bar(&model.status_line(), usize::from(status.width)),
+            status_style(model),
+        )),
+        status,
+    );
 
     let mut cursor = None;
     if model.focus == Focus::Help {
@@ -323,8 +345,8 @@ fn draw_pane(
     let width = usize::from(area.width);
     let height = usize::from(area.height - 1);
     let mut lines = vec![Line::styled(
-        heading.chars().take(width).collect::<String>(),
-        bold(model),
+        bar(heading, width),
+        heading_style(model, focused),
     )];
     let (rows, at) = list_rows(entries, pane, width, height, focused);
     let highlight = if model.plain {
