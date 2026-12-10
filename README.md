@@ -120,9 +120,14 @@ its login back when you quit.
   conversation; press again to stop. **F10** or Control+D quits.
 - `list` numbers the conversations; `go NAME` or `go NUMBER` chooses one
   (a name can be shortened). It starts on Echo.
+- `msg TEXT` writes to the chosen conversation, `msg NAME: TEXT` to
+  another; incoming messages print as lines. `nudge [NAME]`.
+- `history [NAME]`, `missed`, `play [NAME]`, `play again`, `play stop`,
+  `clear [NAME]` or `clear all`, `keep [NAME] DAYS HOURS`.
 - `help` lists the rest: adding channels and contacts, status, safety
   words, linking devices, recovery keys, channel moderation (`mod`) and
-  server administration (`admin`, `signups`, `approve`, ...).
+  server administration (`admin`, `signups`, `approve`, `announce`,
+  `motd`, ...).
 
 ## Using it
 
@@ -157,8 +162,13 @@ this computer stays logged in with or end the current one. Links that would
 connect without encryption (`ws://`) to anything but this computer are
 refused.
 
-Admins get an Admin menu: sign-up requests, who may sign up, accounts, and a
-shortcut to the admin page.
+Admins get an Admin menu: sign-up requests, who may sign up, accounts,
+announcements to everyone, the message of the day, and a shortcut to the
+admin page.
+
+This computer keeps its own history of each conversation, sealed with a
+key only it has, next to its encryption keys; logging out for good deletes
+it.
 
 The window lists your conversations: channels first, then contacts, with
 Echo, the test contact, always there. Talk to Echo and it plays back what you
@@ -182,12 +192,30 @@ said.
   screen reader (NVDA, JAWS and others, via Tolk) and are on by default when
   one is running. Everything announced also lands in the activity log.
 - Ctrl+Shift+O turns solo on or off: only the selected conversation is
-  heard.
+  heard, and only its messages are read out.
+- Ctrl+M writes a message to the selected conversation. Incoming messages
+  play a sound and are read out ("Kim in General: on my way"); the
+  conversation list counts unread messages and missed turns. Options, Read
+  messages out turns reading off; Ctrl+Shift+R reads the newest.
+- Ctrl+G nudges the selected contact, or the selected channel for its
+  admins.
+- The history list, below the conversations, shows what this computer
+  kept of the selected one: messages, and turns heard, sent or missed.
+  Enter plays a turn or replies to a message, Escape stops playing, and
+  the Applications key or Shift+F10 opens its menu (copy, mark unheard,
+  delete from this computer, delete for everyone, clear).
+- Ctrl+P plays the missed turns of the selected conversation one after
+  another, downloading them from the server; live talk comes first.
+  Ctrl+Shift+P plays the last one again.
+- Conversations, How long the server keeps history sets it for a contact
+  (the shorter of your two choices counts); Clear history deletes what this
+  computer kept.
 - Options, Sounds chooses a sound pack, plays every sound in turn, or makes
   a new pack from the built-in sounds (see Sounds below).
 - The Channel menu: Ctrl+I says a channel's admins and rules. Its admins
-  can set the longest turn, kick, ban, make others admins, and choose which
-  servers' accounts may join. An admin who talks while someone else is
+  can set the longest turn, kick, ban, make others admins, choose which
+  servers' accounts may join, how long its history is kept, and its
+  welcome message. An admin who talks while someone else is
   talking takes the floor.
 - F1 lists the keys. Ctrl+L logs out, Ctrl+Q quits.
 
