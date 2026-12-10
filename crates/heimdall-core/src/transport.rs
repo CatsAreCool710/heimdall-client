@@ -237,6 +237,20 @@ impl Link {
             },
             Link::Quic { conn, inc, .. } => loop {
                 tokio::select! {
+                    // Audio that has arrived goes first: the message ending
+                    // a turn is sent after its audio, and must not be taken
+                    // ahead of it when both are waiting.
+                    biased;
+                    d = conn.read_datagram() => return match d {
+                        Ok(d) => Some(Ok(Frame::Binary(d.to_vec()))),
+                        // The connection is over: closed by the server, or
+                        // broken.
+                        Err(
+                            quinn::ConnectionError::ApplicationClosed(_)
+                            | quinn::ConnectionError::LocallyClosed,
+                        ) => None,
+                        Err(e) => Some(Err(e.to_string())),
+                    },
                     f = inc.next() => return match f? {
                         Ok(f) => match f.split_first() {
                             Some((&FRAME_TEXT, body)) => match std::str::from_utf8(body) {
@@ -247,11 +261,6 @@ impl Link {
                             _ => continue,
                         },
                         Err(e) => Some(Err(e.to_string())),
-                    },
-                    d = conn.read_datagram() => match d {
-                        Ok(d) => return Some(Ok(Frame::Binary(d.to_vec()))),
-                        // The stream reports how it ended.
-                        Err(_) => continue,
                     },
                 }
             },

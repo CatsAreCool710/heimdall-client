@@ -1053,6 +1053,9 @@ async fn session<M: Mic, S: Speaker>(
         end: None,
     };
 
+    // However the session ends (the server closing it after a log out, a
+    // broken connection, an error), a log out still deletes the keys.
+    let ended: anyhow::Result<String> = async {
     loop {
         let floor_deadline = s.floor_deadline();
         let out = tokio::select! {
@@ -1096,7 +1099,7 @@ async fn session<M: Mic, S: Speaker>(
 
             command = commands.recv() => {
                 match command {
-                    None | Some(Command::Quit) => break,
+                    None | Some(Command::Quit) => return Ok("Logged out.".into()),
                     Some(command) => s.command(command).await?,
                 }
             }
@@ -1117,6 +1120,8 @@ async fn session<M: Mic, S: Speaker>(
             return Ok(reason);
         }
     }
+    }
+    .await;
 
     link.close().await;
     if s.wipe {
@@ -1126,7 +1131,7 @@ async fn session<M: Mic, S: Speaker>(
             .await
             .context("Deleting this device's encryption keys")?;
     }
-    Ok("Logged out.".into())
+    ended
 }
 
 /// The local part of an address, for when nothing better is known.

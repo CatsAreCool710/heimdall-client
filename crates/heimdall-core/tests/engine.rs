@@ -590,7 +590,9 @@ async fn channel_admins_take_over_set_limits_and_ban() {
 
     // Kim made it, so Kim is its admin; Sam is not.
     sam.send(moderate(Moderate::Show));
-    sam.wait_say("Admins: Kim").await;
+    // "kim" until Sam's app has looked Kim up in the directory.
+    sam.wait(|e| matches!(e, Event::Say(t) if t.to_lowercase().contains("admins: kim")))
+        .await;
     sam.send(moderate(Moderate::TalkLimit(5)));
     sam.wait_say("Only admins of General").await;
 
@@ -1127,6 +1129,27 @@ async fn keys_carry_over_and_logging_out_deletes_them() {
     kim.send(Command::Send(ClientMessage::ForgetDevice));
     kim.wait_say("This device is logged out").await;
     kim.send(Command::Quit);
+    kim.wait(|e| matches!(e, Event::Closed(_))).await;
+    assert!(!store.exists(), "keys deleted");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn logging_out_deletes_the_keys_when_the_server_ends_the_session() {
+    let server = start_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("kim.db");
+    // Staying logged in: logging out revokes the saved login, and the
+    // server then ends the session itself, before the app quits.
+    let mut kim = Client::start_with(Login {
+        server: server.to_string(),
+        username: "Kim".into(),
+        secret: Secret::Password(PASSWORD.into()),
+        remember_as: Some("Test desktop".into()),
+        key_store: Some(store.clone()),
+    });
+    kim.wait(|e| matches!(e, Event::Lists { .. })).await;
+    assert!(store.exists());
+    kim.send(Command::Send(ClientMessage::ForgetDevice));
     kim.wait(|e| matches!(e, Event::Closed(_))).await;
     assert!(!store.exists(), "keys deleted");
 }
