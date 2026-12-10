@@ -13,4 +13,5 @@ pub mod links;
 pub mod logs;
 pub mod oauth;
 pub mod sounds;
+pub mod terminal;
 pub mod transport;

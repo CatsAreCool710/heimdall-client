@@ -1,0 +1,457 @@
+//! Drawing the model. One pane above another, each the full width, so a
+//! screen reader reading a line reads one pane's row and nothing beside
+//! it; no borders, whose line characters would be read out. The terminal's
+//! cursor is put on the focused row, so screen readers follow focus.
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+
+use heimdall_core::engine::{self, printable};
+
+use crate::model::{Focus, Model, Pane, Screen};
+
+/// Marks the selected row of the focused list; other lists' selected rows
+/// get [`OTHER_MARK`]. Never colour alone.
+pub const MARK: &str = "> ";
+pub const OTHER_MARK: &str = "* ";
+const NO_MARK: &str = "  ";
+
+/// How wide a character shows.
+fn char_width(c: char) -> usize {
+    Span::raw(&*c.encode_utf8(&mut [0; 4])).width()
+}
+
+fn text_width(text: &str) -> usize {
+    Span::raw(text).width()
+}
+
+/// Breaks text into rows at most `width` wide, between words where it
+/// can.
+pub fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    let mut row_width = 0;
+    for word in text.split(' ') {
+        let w = text_width(word);
+        let gap = usize::from(!row.is_empty());
+        if row_width + gap + w <= width {
+            if gap == 1 {
+                row.push(' ');
+            }
+            row.push_str(word);
+            row_width += gap + w;
+            continue;
+        }
+        if !row.is_empty() {
+            rows.push(std::mem::take(&mut row));
+            row_width = 0;
+        }
+        // A word too long for a row is split.
+        for c in word.chars() {
+            let cw = char_width(c);
+            if row_width + cw > width && !row.is_empty() {
+                rows.push(std::mem::take(&mut row));
+                row_width = 0;
+            }
+            row.push(c);
+            row_width += cw;
+        }
+    }
+    if !row.is_empty() || rows.is_empty() {
+        rows.push(row);
+    }
+    rows
+}
+
+/// The rows of a list `height` rows high: each entry wrapped, its first
+/// row marked if selected. Moves `pane.top` so the selection shows. Gives
+/// the rows and which of them the selection starts on.
+pub fn list_rows(
+    entries: &[String],
+    pane: &mut Pane,
+    width: usize,
+    height: usize,
+    focused: bool,
+) -> (Vec<(String, bool)>, usize) {
+    if height == 0 || entries.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let inner = width.saturating_sub(MARK.len()).max(1);
+    pane.selected = pane.selected.min(entries.len() - 1);
+    pane.top = pane.top.min(pane.selected);
+    let rows_of = |i: usize| wrap(&entries[i], inner);
+    // Scroll down until the selected entry fits below the top one.
+    loop {
+        let above: usize = (pane.top..pane.selected).map(|i| rows_of(i).len()).sum();
+        let own = rows_of(pane.selected).len().min(height);
+        if above + own <= height || pane.top == pane.selected {
+            break;
+        }
+        pane.top += 1;
+    }
+    let mut rows = Vec::new();
+    let mut cursor = 0;
+    for i in pane.top..entries.len() {
+        if rows.len() >= height {
+            break;
+        }
+        let selected = i == pane.selected;
+        if selected {
+            cursor = rows.len();
+        }
+        for (n, row) in rows_of(i).into_iter().enumerate() {
+            if rows.len() >= height {
+                break;
+            }
+            let mark = match (n, selected, focused) {
+                (0, true, true) => MARK,
+                (0, true, false) => OTHER_MARK,
+                _ => NO_MARK,
+            };
+            rows.push((format!("{mark}{row}"), selected && focused));
+        }
+    }
+    (rows, cursor)
+}
+
+pub fn draw(frame: &mut Frame, model: &mut Model) {
+    match model.screen {
+        Screen::Login => draw_login(frame, model),
+        Screen::Main => draw_main(frame, model),
+    }
+}
+
+fn bold(model: &Model) -> Style {
+    if model.plain {
+        Style::new()
+    } else {
+        Style::new().add_modifier(Modifier::BOLD)
+    }
+}
+
+fn draw_login(frame: &mut Frame, model: &mut Model) {
+    let area = frame.area();
+    let width = usize::from(area.width);
+    let form = &model.login;
+    let mut lines = vec![Line::styled("Heimdall: log in", bold(model)), Line::raw("")];
+    let address = format!("Address: {}", form.address.text);
+    let password = format!(
+        "Password: {}",
+        "*".repeat(form.password.text.chars().count())
+    );
+    lines.push(Line::raw(address));
+    lines.push(Line::raw(password));
+    lines.push(Line::raw(""));
+    for message in &form.message {
+        lines.extend(wrap(message, width).into_iter().map(Line::raw));
+    }
+    lines.push(Line::raw(""));
+    lines.extend(
+        wrap(
+            "Enter goes on. Tab moves between the address and the password. F10 quits.",
+            width,
+        )
+        .into_iter()
+        .map(Line::raw),
+    );
+    frame.render_widget(Paragraph::new(lines), area);
+    let (row, prefix, field) = if form.on_password {
+        (
+            3,
+            "Password: ".to_string(),
+            "*".repeat(form.password.cursor),
+        )
+    } else {
+        (
+            2,
+            "Address: ".to_string(),
+            form.address.before_cursor().to_string(),
+        )
+    };
+    let x = text_width(&prefix) + text_width(&field);
+    set_cursor(frame, area, x, row);
+}
+
+fn set_cursor(frame: &mut Frame, area: Rect, x: usize, y: usize) {
+    let x = (x as u16).min(area.width.saturating_sub(1));
+    let y = (y as u16).min(area.height.saturating_sub(1));
+    frame.set_cursor_position(Position::new(area.x + x, area.y + y));
+}
+
+fn draw_main(frame: &mut Frame, model: &mut Model) {
+    let area = frame.area();
+    let [status, body, command] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    frame.render_widget(Paragraph::new(model.status_line()), status);
+
+    let mut cursor = None;
+    if model.focus == Focus::Help {
+        let lines = model.help_lines();
+        let mut pane = model.help_pane;
+        cursor = draw_pane(
+            frame,
+            body,
+            model,
+            "Help. Escape or F12 closes it.",
+            &lines,
+            &mut pane,
+            true,
+            "",
+        );
+        model.help_pane = pane;
+    } else {
+        let [list, history, log] = Layout::vertical([
+            Constraint::Percentage(30),
+            Constraint::Percentage(35),
+            Constraint::Percentage(35),
+        ])
+        .areas(body);
+
+        let labels: Vec<String> = model.items.iter().map(|i| model.item_label(i)).collect();
+        let heading = format!("Conversations, {}:", labels.len());
+        let mut pane = model.list;
+        let c = draw_pane(
+            frame,
+            list,
+            model,
+            &heading,
+            &labels,
+            &mut pane,
+            model.focus == Focus::List,
+            "No conversations yet.",
+        );
+        model.list = pane;
+        cursor = cursor.or(c);
+
+        let lines: Vec<String> = model.history.iter().map(|i| printable(&i.line())).collect();
+        let heading = match &model.history_of {
+            Some(t) => format!(
+                "History of {}, {}:",
+                printable(engine::target_name(t)),
+                lines.len()
+            ),
+            None => "History:".to_string(),
+        };
+        let empty = if model.history_of.is_some() {
+            "Nothing kept on this computer."
+        } else {
+            "Choose a conversation to see its history."
+        };
+        let mut pane = model.history_pane;
+        let c = draw_pane(
+            frame,
+            history,
+            model,
+            &heading,
+            &lines,
+            &mut pane,
+            model.focus == Focus::History,
+            empty,
+        );
+        model.history_pane = pane;
+        cursor = cursor.or(c);
+
+        let log_lines = std::mem::take(&mut model.log);
+        let mut pane = model.log_pane;
+        let c = draw_pane(
+            frame,
+            log,
+            model,
+            "Activity:",
+            &log_lines,
+            &mut pane,
+            model.focus == Focus::Log,
+            "Nothing yet.",
+        );
+        model.log = log_lines;
+        model.log_pane = pane;
+        cursor = cursor.or(c);
+    }
+
+    // The command line, scrolled sideways to keep the cursor in sight.
+    let prompt = model.prompt();
+    let width = usize::from(command.width);
+    let before = text_width(prompt) + text_width(model.input.before_cursor());
+    let line = format!("{prompt}{}", model.input.text);
+    let skip = before.saturating_sub(width.saturating_sub(1));
+    let shown: String = {
+        let mut skipped = 0;
+        line.chars()
+            .skip_while(|c| {
+                let go = skipped < skip;
+                skipped += char_width(*c);
+                go
+            })
+            .collect()
+    };
+    frame.render_widget(Paragraph::new(shown), command);
+    if model.focus == Focus::Command {
+        cursor = Some(Position::new(
+            command.x + (before - skip).min(width.saturating_sub(1)) as u16,
+            command.y,
+        ));
+    }
+    if let Some(at) = cursor {
+        frame.set_cursor_position(at);
+    }
+}
+
+/// A heading row and a list under it. Gives where the cursor goes, if
+/// focused.
+#[allow(clippy::too_many_arguments)]
+fn draw_pane(
+    frame: &mut Frame,
+    area: Rect,
+    model: &Model,
+    heading: &str,
+    entries: &[String],
+    pane: &mut Pane,
+    focused: bool,
+    empty: &str,
+) -> Option<Position> {
+    if area.height == 0 {
+        return None;
+    }
+    let width = usize::from(area.width);
+    let height = usize::from(area.height - 1);
+    let mut lines = vec![Line::styled(
+        heading.chars().take(width).collect::<String>(),
+        bold(model),
+    )];
+    let (rows, at) = list_rows(entries, pane, width, height, focused);
+    let highlight = if model.plain {
+        Style::new()
+    } else {
+        Style::new().add_modifier(Modifier::REVERSED)
+    };
+    if rows.is_empty() && height > 0 {
+        lines.push(Line::raw(format!("{NO_MARK}{empty}")));
+    }
+    for (row, selected) in rows {
+        lines.push(if selected {
+            Line::styled(row, highlight)
+        } else {
+            Line::raw(row)
+        });
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+    focused.then(|| {
+        let y = if height == 0 { 0 } else { at + 1 };
+        Position::new(area.x, area.y + y as u16)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Model;
+    use heimdall_core::engine::Event;
+    use heimdall_proto::{ChannelInfo, Status};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn wrapping_keeps_words_whole() {
+        assert_eq!(wrap("one two three", 7), vec!["one two", "three"]);
+        assert_eq!(wrap("abcdefgh", 3), vec!["abc", "def", "gh"]);
+        assert_eq!(wrap("", 5), vec![""]);
+    }
+
+    #[test]
+    fn lists_scroll_to_the_selection_and_mark_it() {
+        let entries: Vec<String> = (0..10).map(|i| format!("row {i}")).collect();
+        let mut pane = Pane {
+            selected: 6,
+            top: 0,
+        };
+        let (rows, at) = list_rows(&entries, &mut pane, 20, 3, true);
+        assert_eq!(pane.top, 4);
+        assert_eq!(at, 2);
+        assert_eq!(rows[2].0, "> row 6");
+        assert_eq!(rows[0].0, "  row 4");
+        // Moving up within what shows does not scroll.
+        pane.selected = 5;
+        list_rows(&entries, &mut pane, 20, 3, false);
+        assert_eq!(pane.top, 4);
+        let (rows, _) = list_rows(&entries, &mut pane, 20, 3, false);
+        assert_eq!(rows[1].0, "* row 5");
+    }
+
+    fn screen(model: &mut Model) -> (Vec<String>, Position) {
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        terminal.draw(|f| draw(f, model)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let rows = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect();
+        let cursor = terminal.get_cursor_position().unwrap();
+        (rows, cursor)
+    }
+
+    #[test]
+    fn the_cursor_follows_focus() {
+        let mut m = Model::new(true);
+        m.new_session(false);
+        m.event(Event::Connected {
+            name: "kim".into(),
+            address: "kim@example.org".into(),
+            server: "wss://heimdall.example.org/ws".into(),
+            admin: false,
+            quic: true,
+        });
+        m.event(Event::Lists {
+            channels: vec![ChannelInfo {
+                name: "Lobby".into(),
+                online: 1,
+                admin: false,
+                private: false,
+            }],
+            contacts: vec![heimdall_proto::ContactInfo {
+                name: "Echo".into(),
+                online: true,
+                mutual: true,
+                status: Status::default(),
+                verified: false,
+            }],
+        });
+        let (rows, cursor) = screen(&mut m);
+        assert!(rows[0].starts_with("Connected as kim@example.org."));
+        assert_eq!(rows[1], "Conversations, 2:");
+        assert_eq!(rows[2], "  Lobby: channel, 1 online");
+        assert!(rows[3].starts_with("> Echo: test contact"));
+        assert!(rows[3].ends_with(", chosen"));
+        assert_eq!(cursor, Position::new(0, 3));
+        assert_eq!(rows[19], "Command:");
+
+        m.focus = Focus::Command;
+        m.paste("go Lobby");
+        let (rows, cursor) = screen(&mut m);
+        assert_eq!(rows[19], "Command: go Lobby");
+        assert_eq!(cursor, Position::new(17, 19));
+    }
+
+    #[test]
+    fn the_login_screen_hides_the_password() {
+        let mut m = Model::new(true);
+        m.need_password("kim@example.org");
+        m.paste("secret");
+        let (rows, cursor) = screen(&mut m);
+        assert_eq!(rows[2], "Address: kim@example.org");
+        assert_eq!(rows[3], "Password: ******");
+        assert_eq!(cursor, Position::new(16, 3));
+    }
+}

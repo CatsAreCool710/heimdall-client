@@ -5,6 +5,8 @@
 
 #[cfg(target_os = "linux")]
 mod app;
+#[cfg(target_os = "linux")]
+mod background;
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {

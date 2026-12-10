@@ -1,0 +1,24 @@
+# Heimdall push-to-talk in the background, for a systemd user service.
+#
+# Log in once with heimdall-cli first, so the login is kept. Copy this and
+# heimdall.socket to ~/.config/systemd/user/, then:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now heimdall.service
+# If heimdall-cli is not in /usr/bin or /usr/local/bin (as with cargo
+# install), change ExecStart to its full path, such as
+# %h/.cargo/bin/heimdall-cli daemon.
+
+[Unit]
+Description=Heimdall push-to-talk
+# Sound through PipeWire or PulseAudio, when the user runs one.
+After=pipewire.service pipewire-pulse.service
+Requires=heimdall.socket
+After=heimdall.socket
+
+[Service]
+ExecStart=heimdall-cli daemon
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

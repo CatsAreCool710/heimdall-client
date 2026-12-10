@@ -185,9 +185,48 @@ impl TurnGate {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[path = "audio_openal.rs"]
+mod openal;
+
+/// What keeps sound going: a cpal stream, or on Linux an OpenAL thread.
+enum Running {
+    Cpal(#[allow(dead_code)] cpal::Stream),
+    #[cfg(target_os = "linux")]
+    OpenAl(#[allow(dead_code)] openal::Worker),
+}
+
+/// Whether to use OpenAL Soft: on Linux unless `HEIMDALL_AUDIO=alsa` (or
+/// `cpal`) says to use ALSA through cpal.
+#[cfg(target_os = "linux")]
+fn use_openal() -> bool {
+    !matches!(
+        std::env::var("HEIMDALL_AUDIO").as_deref(),
+        Ok("alsa" | "cpal")
+    )
+}
+
+/// Gets OpenAL Soft ready for a terminal program: it is kept from
+/// printing its own warnings over the screen, unless `ALSOFT_LOGLEVEL`
+/// asks for them, and `driver` (`pipewire`, `pulse`, `alsa`, `oss`)
+/// chooses its sound system. Call it first thing, before any other thread
+/// starts.
+#[cfg(target_os = "linux")]
+pub fn prepare_openal(driver: Option<&str>) {
+    // SAFETY: called before other threads exist, as documented above.
+    unsafe {
+        if std::env::var_os("ALSOFT_LOGLEVEL").is_none() {
+            std::env::set_var("ALSOFT_LOGLEVEL", "0");
+        }
+        if let Some(driver) = driver.filter(|d| !d.trim().is_empty()) {
+            std::env::set_var("ALSOFT_DRIVERS", driver.trim());
+        }
+    }
+}
+
 /// Microphone input. Audio is only encoded while a talk turn is active.
 pub struct Capture {
-    _stream: cpal::Stream,
+    _running: Running,
     gate: Arc<TurnGate>,
     chunks: std_mpsc::Sender<Chunk>,
     pub device_name: String,
@@ -197,6 +236,26 @@ impl Capture {
     /// Starts the default microphone. Each encoded 20 ms Opus packet is sent
     /// on `packets`; an empty packet marks the end of a talk turn.
     pub fn start(packets: tokio::sync::mpsc::UnboundedSender<Vec<u8>>) -> anyhow::Result<Self> {
+        #[cfg(target_os = "linux")]
+        if use_openal() {
+            let gate = Arc::new(TurnGate::default());
+            let (chunks_tx, chunks_rx) = std_mpsc::channel();
+            match openal::capture(gate.clone(), chunks_tx.clone()) {
+                Ok((worker, device_name)) => {
+                    std::thread::Builder::new()
+                        .name("opus-encoder".into())
+                        .spawn(move || encoder_thread(SAMPLE_RATE, chunks_rx, packets))
+                        .context("starting encoder thread")?;
+                    return Ok(Capture {
+                        _running: Running::OpenAl(worker),
+                        gate,
+                        chunks: chunks_tx,
+                        device_name,
+                    });
+                }
+                Err(e) => tracing::info!("microphone through OpenAL: {e:#}; trying ALSA"),
+            }
+        }
         let host = cpal::default_host();
         let device = host
             .default_input_device()
@@ -228,7 +287,7 @@ impl Capture {
         stream.play().context("starting microphone")?;
 
         Ok(Capture {
-            _stream: stream,
+            _running: Running::Cpal(stream),
             gate,
             chunks: chunks_tx,
             device_name,
@@ -598,7 +657,7 @@ impl Playout {
 
 /// Speaker output: a voice queue per incoming turn, plus tones mixed on top.
 pub struct Playback {
-    _stream: cpal::Stream,
+    _running: Running,
     shared: Arc<Mutex<Playout>>,
     pub rate: u32,
     pub device_name: String,
@@ -606,6 +665,25 @@ pub struct Playback {
 
 impl Playback {
     pub fn start() -> anyhow::Result<Self> {
+        #[cfg(target_os = "linux")]
+        if use_openal() {
+            let rate = SAMPLE_RATE;
+            let shared = Arc::new(Mutex::new(Playout {
+                prebuffer: (rate * PREBUFFER_MS / 1000) as usize,
+                ..Default::default()
+            }));
+            match openal::playback(shared.clone()) {
+                Ok((worker, device_name)) => {
+                    return Ok(Playback {
+                        _running: Running::OpenAl(worker),
+                        shared,
+                        rate,
+                        device_name,
+                    });
+                }
+                Err(e) => tracing::info!("speakers through OpenAL: {e:#}; trying ALSA"),
+            }
+        }
         let host = cpal::default_host();
         let device = host
             .default_output_device()
@@ -634,7 +712,7 @@ impl Playback {
         stream.play().context("starting speakers")?;
 
         Ok(Playback {
-            _stream: stream,
+            _running: Running::Cpal(stream),
             shared,
             rate,
             device_name,

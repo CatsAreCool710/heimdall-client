@@ -14,6 +14,8 @@ can host yourself that cannot hear what is said. Early version.
   (wxWidgets through wxDragon) so screen readers work with it out of the
   box. The program is called `heimdall`.
 - `crates/heimdall-cli`: the terminal client for Linux, `heimdall-cli`.
+- `crates/heimdall-tui`: the full-screen terminal app for Linux,
+  `heimdall-tui`.
 - `scripts/`: building on Windows, installing build dependencies on Linux,
   running the tests.
 - `packaging/`: the Arch package and the Linux menu entry.
@@ -86,8 +88,17 @@ cargo build --release -p heimdall-gui
 ```
 
 The program is `target/release/heimdall`. For the terminal client,
-`cargo build --release -p heimdall-cli` makes `target/release/heimdall-cli`;
-it needs only ALSA and OpenSSL of those.
+`cargo build --release -p heimdall-cli` makes `target/release/heimdall-cli`
+and `-p heimdall-tui` makes `target/release/heimdall-tui`; they need only
+ALSA and OpenSSL of those, and no desktop at all.
+
+The terminal clients and the Linux desktop app play and record sound
+through OpenAL Soft when it is installed (`openal` on Arch, `libopenal1`
+on Debian and Ubuntu), as barnard does: it reaches PipeWire, PulseAudio,
+ALSA or OSS, in a text console as well as on a desktop. Without it they use
+ALSA directly. `--audio-driver pipewire` (or `pulse`, `alsa`, `oss`, or the
+`HEIMDALL_AUDIO_DRIVER` variable) chooses the sound system;
+`HEIMDALL_AUDIO=alsa` skips OpenAL.
 
 On Arch, make a package instead: `cd packaging/arch && makepkg -si`. It
 installs `heimdall` with a menu entry that also opens `heimdall://` login
@@ -106,9 +117,10 @@ heimdall-cli 'heimdall://login?...'
 heimdall-cli --browser kim@example.org
 ```
 
-It asks for the password, then stays logged in through the system
-keyring unless `--no-remember` is given (with no keyring, as on a plain
-console, it says so and asks for the password next time).
+It asks for the password, then stays logged in unless `--no-remember` is
+given: in the system keyring, or where there is none, as on a server or a
+plain console, in a file only you can read
+(`~/.local/share/heimdall/tokens`).
 
 With `--browser` it never sees the password: it prints a web address to
 open in any browser, on a phone if you like. Log in there and allow the
@@ -140,6 +152,90 @@ its login back when you quit.
     and more.
   - `sounds`.
 - `help` lists them all.
+
+### One-shot commands
+
+Any of those commands can follow the program's name instead. It then
+works the Heimdall already running here (the daemon below, the terminal
+UI, another `heimdall-cli` or the desktop app), prints what comes of it
+and ends, with exit status 1 if it could not:
+
+```
+heimdall-cli talk Lobby
+heimdall-cli stop
+heimdall-cli msg Sam: running late
+heimdall-cli status away at lunch
+heimdall-cli --yes contact remove sam@example.org
+```
+
+Options go before the command, as `--yes`, which answers yes to a
+command's question. Started with no command while Heimdall already runs,
+`heimdall-cli` is interactive and works that one too, with no login of its
+own.
+
+### In the background
+
+`heimdall-cli daemon` runs Heimdall with no terminal or desktop: it logs in
+with the saved login (log in once with `heimdall-cli` first, or it asks
+for the password if it has a terminal), serves the control socket, prints
+what happens, and connects again if the connection drops. Control+C or
+SIGTERM stops it.
+
+`crates/heimdall-cli/systemd` has a systemd user service and socket for
+it. Copy both to `~/.config/systemd/user/`, then:
+
+```
+systemctl --user daemon-reload
+systemctl --user enable --now heimdall.socket
+```
+
+Heimdall then starts the first time anything uses the socket. Enable
+`heimdall.service` as well to start it when you log in. To keep it running
+while you are not logged in, turn on lingering for your user yourself
+with `loginctl enable-linger`. If `heimdall-cli` is not in `/usr/bin` or
+`/usr/local/bin`, change `ExecStart` in `heimdall.service` to its full
+path.
+
+## Terminal UI
+
+`heimdall-tui` is a full-screen terminal app for Linux, for a console, a
+terminal, a Raspberry Pi or SSH; it needs no desktop. Build it with
+`cargo build --release -p heimdall-tui`.
+
+```
+heimdall-tui kim@example.org
+heimdall-tui --server 127.0.0.1:7373 --address kim@heimdall.test
+heimdall-tui --plain
+```
+
+If another Heimdall program already runs on this computer (the desktop
+app, the line client, `heimdall-cli daemon`), it works that one through
+the control socket and skips logging in; that program keeps the login.
+Otherwise it shows a login screen (address and password, or the saved
+login), runs Heimdall itself and serves the control socket for other
+programs. If the session ends, it says why; `account login` connects again.
+
+The screen, top to bottom, one full-width pane above another and no
+borders: a status line (connected or not, your status, talking or not,
+invitations and missed turns waiting), the conversation list, the chosen
+conversation's history, the activity log (everything said, newest last)
+and the command line, which takes the same commands as `heimdall-cli`. The
+terminal's cursor sits on the focused row, so screen readers follow it, and
+the selected row starts with `> ` as well as being shown in reverse.
+`--plain` leaves out reverse and bold text. The screen is only redrawn when
+a key or an event comes.
+
+- **Tab** and **Shift+Tab** move between the list, the history, the
+  activity log and the command line; arrows, Home, End, Page Up and Page
+  Down move in a list.
+- **Enter** on a conversation chooses it; on a voice turn in the history
+  plays it; on a message starts a reply.
+- **F1** or **Control+T** starts talking to the chosen conversation, and
+  stops on the next press (terminals do not report a key being let go).
+- **F2** goes to the command line, **Escape** stops playback, **F12** (or
+  `help`) shows the keys and commands in a pane to scroll through, and
+  **F10**, **Control+Q** or **Control+C** quits.
+- `--audio-driver pipewire|pulse|alsa|oss` chooses the sound system.
 
 ## Using it
 
@@ -279,6 +375,67 @@ share a pack, zip its folder; to install one, unzip it into `sounds`.
 | `contact_offline` | A contact goes offline |
 | `invitation` | Someone adds you as a contact or makes you an admin |
 | `keys_changed` | A contact's keys changed |
+
+## Scripting and the control socket
+
+While you are logged in, the app serves a control socket: a local
+connection that scripts and other programs of yours use to work it. They
+can press and release talk, send messages and follow everything the app
+hears, such as a foot pedal script or a status light. Only your own user
+account can open it.
+
+- On Windows it is the named pipe `\\.\pipe\heimdall-control-USERNAME`,
+  where USERNAME is your Windows user name with anything but letters and
+  digits turned into `_`. There is no background service on Windows: the
+  socket is there only while the desktop app runs and is logged in.
+- On Linux it is `$XDG_RUNTIME_DIR/heimdall/control.sock`, readable and
+  writable by you only.
+- `HEIMDALL_SOCKET` set to another pipe name or path moves it.
+
+Each line is one JSON value: a command from your program, or an event
+from Heimdall. As soon as you connect, Heimdall sends the current state
+(who you are, your lists, your status, waiting invitations, whether you
+are talking), then every event as it happens, such as `{"Talking":true}`
+or `{"Say":"kim@example.org talking in Lobby."}`. The commands are the ones
+the app itself sends:
+
+```
+{"TalkStart":{"kind":"channel","name":"Lobby"}}
+{"TalkStart":{"kind":"contact","name":"kim@example.org"}}
+"TalkStop"
+{"SendMessage":{"to":{"kind":"channel","name":"Lobby"},"text":"Back in five."}}
+```
+
+A turn a script starts shows in the app too, and the app says so; Ctrl+T
+stops it. This PowerShell script talks in Lobby for three seconds, then
+lets go:
+
+```powershell
+$name = 'heimdall-control-' + ($env:USERNAME -replace '[^A-Za-z0-9]', '_')
+$pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', $name, 'InOut')
+$pipe.Connect(2000)   # fails if Heimdall is not running
+$writer = New-Object System.IO.StreamWriter($pipe)
+$writer.NewLine = "`n"
+$writer.AutoFlush = $true
+try {
+    $writer.WriteLine('{"TalkStart":{"kind":"channel","name":"Lobby"}}')
+    Start-Sleep -Seconds 3
+} finally {
+    # Runs on Ctrl+C too, so the microphone is never left on.
+    $writer.WriteLine('"TalkStop"')
+    $pipe.WaitForPipeDrain()
+    $pipe.Dispose()
+}
+```
+
+On Linux, `heimdall-cli talk Lobby` and `heimdall-cli stop` do the same
+from a shell, through whichever Heimdall serves the socket: the desktop
+app, the terminal UI, the line client or `heimdall-cli daemon`.
+
+Options, "Let scripts and other programs control Heimdall" turns the
+socket off (it is on unless you turn it off). Only one program serves it
+at a time: if another Heimdall already does, this app says so once and
+scripts reach that one.
 
 ## Tests
 

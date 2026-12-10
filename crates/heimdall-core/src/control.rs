@@ -168,11 +168,18 @@ impl State {
     }
 }
 
-/// The serving side: give it every event the engine sends.
+/// The serving side: give it every event the engine sends. Serving stops
+/// when the last clone is dropped: connected clients get the events
+/// already published, then the connection closes.
 #[derive(Clone)]
-pub struct Hub {
-    events: broadcast::Sender<Event>,
+pub struct Hub(Arc<Serving>);
+
+struct Serving {
+    /// `None` once stopping, so clients see the end of the events.
+    events: Option<broadcast::Sender<Event>>,
     state: Arc<Mutex<State>>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Hub {
@@ -182,29 +189,52 @@ impl Hub {
         if matches!(event, Event::DeviceToken(_)) {
             return;
         }
-        self.state.lock().keep(event);
-        let _ = self.events.send(event.clone());
+        self.0.state.lock().keep(event);
+        if let Some(events) = &self.0.events {
+            let _ = events.send(event.clone());
+        }
     }
 }
 
+impl Drop for Serving {
+    fn drop(&mut self) {
+        self.events = None;
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        // Waits for the socket to close, so serving again right after
+        // works.
+        if let Some(thread) = self.thread.take()
+            && thread.thread().id() != std::thread::current().id()
+        {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// How long stopping waits for clients to take the last events.
+const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Serves the socket on a thread of its own: commands from clients go to
 /// `commands`, and events given to the returned [`Hub`] go to them. Fails
-/// if another program serves it already.
+/// if another program serves it already. Dropping the hub (every clone of
+/// it) stops serving.
 pub fn serve(commands: impl Fn(Command) + Send + Sync + 'static) -> io::Result<Hub> {
-    if running() {
+    // Started by systemd for its socket: the socket answers, but it is
+    // this program's to serve.
+    let handed_over = cfg!(unix) && std::env::var_os("LISTEN_FDS").is_some();
+    if !handed_over && running() {
         return Err(io::Error::new(
             io::ErrorKind::AddrInUse,
             "another Heimdall serves the control socket",
         ));
     }
-    let (events, _) = broadcast::channel(EVENTS_KEPT);
-    let hub = Hub {
-        events,
-        state: Arc::default(),
-    };
+    let (events, events_rx) = broadcast::channel(EVENTS_KEPT);
+    let state: Arc<Mutex<State>> = Arc::default();
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-    let served = hub.clone();
-    std::thread::Builder::new()
+    let served = state.clone();
+    let thread = std::thread::Builder::new()
         .name("heimdall-control".into())
         .spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -223,31 +253,46 @@ pub fn serve(commands: impl Fn(Command) + Send + Sync + 'static) -> io::Result<H
                     Err(e) => return drop(ready_tx.send(Err(e))),
                 };
                 let commands = Arc::new(commands);
+                let mut clients = tokio::task::JoinSet::new();
                 loop {
-                    let stream = match listener.accept().await {
-                        Ok(s) => s,
-                        Err(e) => {
-                            tracing::warn!("control socket: {e}");
-                            continue;
-                        }
+                    let stream = tokio::select! {
+                        _ = &mut stop_rx => break,
+                        // Clears away clients that have gone.
+                        Some(_) = clients.join_next(), if !clients.is_empty() => continue,
+                        accepted = listener.accept() => match accepted {
+                            Ok(s) => s,
+                            Err(e) => {
+                                tracing::warn!("control socket: {e}");
+                                continue;
+                            }
+                        },
                     };
                     if !same_user(&stream) {
                         tracing::warn!("control socket: a connection from another user");
                         continue;
                     }
-                    let (hub, commands) = (served.clone(), commands.clone());
-                    tokio::spawn(async move {
-                        if let Err(e) = client(stream, hub, commands).await {
+                    let events = events_rx.resubscribe();
+                    let (state, commands) = (served.clone(), commands.clone());
+                    clients.spawn(async move {
+                        if let Err(e) = client(stream, events, state, commands).await {
                             tracing::debug!("control client: {e}");
                         }
                     });
                 }
+                // No new clients; those connected get what is left.
+                drop(listener);
+                let _ = tokio::time::timeout(STOP_WAIT, clients.join_all()).await;
             });
         })?;
     ready_rx
         .recv()
         .map_err(|_| io::Error::other("the control socket stopped"))??;
-    Ok(hub)
+    Ok(Hub(Arc::new(Serving {
+        events: Some(events),
+        state,
+        stop: Some(stop_tx),
+        thread: Some(thread),
+    })))
 }
 
 /// On Linux, only this user's programs: the socket's mode already says so,
@@ -270,12 +315,12 @@ fn same_user(stream: &Stream) -> bool {
 
 async fn client(
     stream: Stream,
-    hub: Hub,
+    mut events: broadcast::Receiver<Event>,
+    state: Arc<Mutex<State>>,
     commands: Arc<impl Fn(Command) + Send + Sync + 'static>,
 ) -> io::Result<()> {
     let mut write = &stream;
-    let mut events = hub.events.subscribe();
-    let catch_up: Vec<Event> = hub.state.lock().latest.values().cloned().collect();
+    let catch_up: Vec<Event> = state.lock().latest.values().cloned().collect();
     for event in catch_up {
         write_event(&mut write, &event).await?;
     }
@@ -283,6 +328,10 @@ async fn client(
     let mut line = String::new();
     loop {
         tokio::select! {
+            // Commands first: a client that writes its last command and
+            // hangs up still has it done, even if an event for it fails
+            // to go out.
+            biased;
             read = read_line(&mut lines, &mut line) => {
                 if read? == 0 {
                     return Ok(());
@@ -438,5 +487,41 @@ mod tests {
         hub.publish(&Event::Say("hello".into()));
         let next = events_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(next, Event::Say("hello".into()));
+
+        // Dropping the last hub stops serving: the client gets what was
+        // published, then the end, and the socket can be served again.
+        let other = hub.clone();
+        drop(hub);
+        assert!(running());
+        other.publish(&Event::Say("bye".into()));
+        drop(other);
+        let last = events_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(last, Event::Say("bye".into()));
+        let end = events_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(end, Event::Closed(_)));
+        drop(remote);
+        assert!(!running());
+        let again = serve(|_| {}).unwrap();
+        assert!(running());
+        drop(again);
+        assert!(!running());
+    }
+
+    /// The lines scripts write, as the README shows them.
+    #[test]
+    fn command_lines_scripts_write() {
+        let line = |c: &Command| serde_json::to_string(c).unwrap();
+        assert_eq!(
+            line(&Command::TalkStart(Target::Channel("Lobby".into()))),
+            r#"{"TalkStart":{"kind":"channel","name":"Lobby"}}"#
+        );
+        assert_eq!(line(&Command::TalkStop), r#""TalkStop""#);
+        assert_eq!(
+            line(&Command::SendMessage {
+                to: Target::Contact("sam@example.org".into()),
+                text: "hello".into(),
+            }),
+            r#"{"SendMessage":{"to":{"kind":"contact","name":"sam@example.org"},"text":"hello"}}"#
+        );
     }
 }

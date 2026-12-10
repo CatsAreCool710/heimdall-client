@@ -13,7 +13,8 @@ license=('unknown')
 depends=('gtk3' 'alsa-lib' 'speech-dispatcher' 'openssl' 'sdl3' 'mesa' 'glu' 'libsm' 'libice'
          'gcc-libs' 'glibc')
 makedepends=('cargo' 'git' 'clang' 'cmake' 'ninja' 'pkgconf')
-optdepends=('orca: screen reader'
+optdepends=('openal: sound through PipeWire or PulseAudio, also in a text console'
+            'orca: screen reader'
             'gnome-keyring: stay logged in (any Secret Service provider works)')
 options=('!lto')
 

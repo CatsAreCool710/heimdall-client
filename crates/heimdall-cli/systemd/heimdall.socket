@@ -1,0 +1,20 @@
+# Heimdall's control socket, for a systemd user service.
+#
+# Copy this and heimdall.service to ~/.config/systemd/user/, then:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now heimdall.socket
+# Heimdall then starts the first time anything uses the socket, such as
+# `heimdall-cli talk Lobby`. To start it at login instead, enable
+# heimdall.service too. To keep it running when you are not logged in,
+# turn on lingering for your user: loginctl enable-linger
+
+[Unit]
+Description=Heimdall push-to-talk control socket
+
+[Socket]
+ListenStream=%t/heimdall/control.sock
+SocketMode=0600
+DirectoryMode=0700
+
+[Install]
+WantedBy=sockets.target

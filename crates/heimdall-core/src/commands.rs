@@ -1,7 +1,7 @@
 //! What the user types in a terminal client, turned into what to do: the
 //! line client, its one-shot commands and the terminal UI share it.
 
-use crate::engine::{Command, Moderate, describe_status};
+use crate::engine::{Command, InvitationInfo, Moderate, describe_status};
 use heimdall_proto::moderation::Domains;
 use heimdall_proto::{
     AdminRequest, Availability, ChannelInfo, ClientMessage, ContactInfo, Retention, SignupMode,
@@ -71,6 +71,8 @@ impl Item {
 pub enum Input {
     /// Start talking to the chosen conversation, or stop if talking.
     Toggle,
+    /// Choose a conversation and start talking to it.
+    TalkTo(Target),
     Stop,
     Go(Target),
     List,
@@ -203,6 +205,10 @@ fn command(group: &str, word: &str, rest: &str, ctx: &Context) -> Input {
     };
     let need = |what: &str| Input::Say(format!("Type {shown} followed by {what}."));
     match word {
+        "talk" | "t" if !rest.is_empty() => match find(rest, ctx.items) {
+            Ok(item) => Input::TalkTo(item.target()),
+            Err(e) => Input::Say(e),
+        },
         "" | "talk" | "t" => Input::Toggle,
         "stop" | "s" => Input::Stop,
         "list" | "l" | "ls" => Input::List,
@@ -629,6 +635,66 @@ fn or_list<'a>(names: impl Iterator<Item = &'a str>) -> String {
         Some((last, [])) => last.to_string(),
         Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
         None => String::new(),
+    }
+}
+
+/// The invitations command: lists them, answers one, or sets joining at
+/// once. Gives the command to send, or what to say.
+pub fn invitations(
+    arg: &str,
+    waiting: &[InvitationInfo],
+    auto_join: bool,
+) -> Result<Command, String> {
+    let words: Vec<&str> = arg.split_whitespace().collect();
+    let pick = |n: Option<&&str>| -> Result<String, String> {
+        n.and_then(|n| n.parse::<usize>().ok())
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|n| waiting.get(n))
+            .map(|i| i.id.clone())
+            .ok_or_else(|| "Give the invitation's number from channel invitations.".to_string())
+    };
+    match words.first().map(|w| w.to_lowercase()).as_deref() {
+        None | Some("list") => {
+            let mut lines: Vec<String> = waiting
+                .iter()
+                .enumerate()
+                .map(|(n, i)| {
+                    let kind = if i.private {
+                        "the invite-only channel "
+                    } else {
+                        ""
+                    };
+                    let stranger = if i.contact {
+                        ""
+                    } else {
+                        " (not in your contacts)"
+                    };
+                    format!(
+                        "{}: {}{stranger} invites you to {kind}{}.",
+                        n + 1,
+                        i.from,
+                        i.channel
+                    )
+                })
+                .collect();
+            if lines.is_empty() {
+                lines.push("No invitations waiting.".into());
+            }
+            lines.push(if auto_join {
+                "Invitations from verified contacts join you at once.".into()
+            } else {
+                "Invitations wait for you to join or decline them.".into()
+            });
+            Err(lines.join("\n"))
+        }
+        Some("join" | "accept") => Ok(Command::AcceptInvitation(pick(words.get(1))?)),
+        Some("decline" | "reject") => Ok(Command::DeclineInvitation(pick(words.get(1))?)),
+        Some("auto") => match words.get(1).map(|w| w.to_lowercase()).as_deref() {
+            Some("on") => Ok(Command::SetAutoJoin(true)),
+            Some("off") => Ok(Command::SetAutoJoin(false)),
+            _ => Err("Type channel invitations auto on, or channel invitations auto off.".into()),
+        },
+        _ => Err("Type channel invitations, then join N, decline N, or auto on or off.".into()),
     }
 }
 

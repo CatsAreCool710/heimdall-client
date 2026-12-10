@@ -1,8 +1,7 @@
 //! The terminal: logging in, the input line, and printing what the engine
 //! says.
 
-use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::collections::HashSet;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -10,10 +9,13 @@ use std::sync::mpsc;
 use parking_lot::Mutex;
 use std::time::Duration;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
+use heimdall_core::control;
 use heimdall_core::engine::{
-    self, Command, Event, Handle, InvitationInfo, Login, Secret, describe_status, printable,
+    self, Command, CommandSender, Event, Handle, InvitationInfo, Login, Secret, describe_status,
+    printable,
 };
+use heimdall_core::terminal::Saved;
 use heimdall_core::{links, logs, sounds};
 use heimdall_proto::{AdminRequest, ClientMessage, Target, is_echo};
 use rustyline::error::ReadlineError;
@@ -21,111 +23,140 @@ use rustyline::{
     Cmd, ConditionalEventHandler, DefaultEditor, EventContext, EventHandler, ExternalPrinter,
     KeyCode, KeyEvent, Modifiers, RepeatCount,
 };
-use serde::{Deserialize, Serialize};
 
 use heimdall_core::commands::{self, Context, Input, Item};
 
 /// Heimdall push-to-talk in a terminal.
+///
+/// With no command, or only an address, it is interactive: type commands,
+/// F1 or Enter talks. With a command after it, such as `heimdall-cli
+/// contact add sam@example.org` or `heimdall-cli talk Lobby`, it does that
+/// through the Heimdall already running (`heimdall-cli daemon`, the
+/// terminal UI, or another heimdall-cli) and ends. `heimdall-cli daemon`
+/// runs Heimdall in the background, without a terminal or a desktop.
 #[derive(Parser, Debug)]
-#[command(version, about)]
-struct Args {
+#[command(version, about, disable_help_subcommand = true)]
+pub(crate) struct Args {
     /// Your address, name@domain, or a heimdall://login link from the
     /// account page. Without one, the last address used.
-    address: Option<String>,
+    #[arg(long, short, global = true)]
+    pub(crate) address: Option<String>,
+    /// Answer yes to a one-shot command's question, such as removing a
+    /// contact.
+    #[arg(long, short, global = true)]
+    pub(crate) yes: bool,
+    /// The sound system for OpenAL: pipewire, pulse, alsa or oss. Without
+    /// one, the first that works.
+    #[arg(long, env = "HEIMDALL_AUDIO_DRIVER", global = true)]
+    pub(crate) audio_driver: Option<String>,
     /// The server, if it cannot be found from the address's domain: a host,
     /// host:port, or a ws:// or wss:// URL.
-    #[arg(long, short)]
-    server: Option<String>,
+    #[arg(long, short, global = true)]
+    pub(crate) server: Option<String>,
     /// Do not stay logged in on this computer.
-    #[arg(long)]
-    no_remember: bool,
+    #[arg(long, global = true)]
+    pub(crate) no_remember: bool,
     /// Log in by allowing this app on the server's web page, in any
     /// browser, instead of typing your password here.
-    #[arg(long, short)]
-    browser: bool,
+    #[arg(long, short, global = true)]
+    pub(crate) browser: bool,
+    #[command(subcommand)]
+    mode: Option<Mode>,
+    /// The command to run and end, as its words; empty when interactive.
+    #[arg(skip)]
+    pub(crate) words: Vec<String>,
 }
 
-/// What is kept between runs, in the data folder. No secrets: the login
-/// token is in the system keyring.
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct Saved {
-    #[serde(default)]
-    address: String,
-    /// The server each address last got in at.
-    #[serde(default)]
-    servers: BTreeMap<String, String>,
-    #[serde(default)]
-    log: String,
-}
-
-impl Saved {
-    fn path() -> Option<PathBuf> {
-        links::data_dir().map(|d| d.join("cli.json"))
-    }
-
-    fn load() -> Saved {
-        Saved::path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
-    }
-
-    fn store(&self) {
-        let Some(path) = Saved::path() else { return };
-        if let Ok(text) = serde_json::to_string_pretty(self) {
-            let _ = links::write_private(&path, &text);
-        }
-    }
+#[derive(Subcommand, Debug)]
+enum Mode {
+    /// Runs Heimdall in the background with the saved login, for scripts,
+    /// one-shot commands and other terminals, until stopped. It needs no
+    /// terminal or desktop; systemd can run it as a user service.
+    Daemon {
+        /// Your address. Without one, the last address used.
+        address: Option<String>,
+    },
+    /// Any command typed in heimdall-cli, such as `contact add
+    /// sam@example.org` or `talk Lobby`, or your address to log in as.
+    #[command(external_subcommand)]
+    Command(Vec<String>),
 }
 
 /// Where the session stands, shared with the engine's thread and the keys.
 #[derive(Default)]
-struct State {
-    items: Vec<Item>,
+pub(crate) struct State {
+    pub(crate) items: Vec<Item>,
     /// The conversation F1 talks to.
-    current: Option<Target>,
+    pub(crate) current: Option<Target>,
     /// Turns waiting to be played, per conversation.
-    missed: Vec<(Target, u32)>,
-    talking: bool,
-    connected: bool,
+    pub(crate) missed: Vec<(Target, u32)>,
+    pub(crate) talking: bool,
+    pub(crate) connected: bool,
     /// Our own address, once logged in.
-    address: String,
-    remember: bool,
+    pub(crate) address: String,
+    pub(crate) remember: bool,
     /// A token the server gave, saved once logged in.
-    new_token: Option<String>,
+    pub(crate) new_token: Option<String>,
     /// Logged in with a saved token: forget it if it is refused.
-    saved_login: Option<String>,
-    refused: bool,
+    pub(crate) saved_login: Option<String>,
+    pub(crate) refused: bool,
     /// Show the admin state when it comes, as it was asked for.
-    show_admin: bool,
+    pub(crate) show_admin: bool,
     /// A server admin, as of the last word from the server.
-    admin: bool,
-    pending_seen: HashSet<String>,
-    lists_seen: bool,
+    pub(crate) admin: bool,
+    pub(crate) pending_seen: HashSet<String>,
+    pub(crate) lists_seen: bool,
     /// Invitations to channels waiting for an answer.
-    invitations: Vec<InvitationInfo>,
-    auto_join: bool,
+    pub(crate) invitations: Vec<InvitationInfo>,
+    pub(crate) auto_join: bool,
     /// The user is leaving: no hint to log in again.
-    quitting: bool,
+    pub(crate) quitting: bool,
+    /// Working a Heimdall that runs elsewhere, through the control socket.
+    pub(crate) attached: bool,
 }
 
-type Printer = Arc<Mutex<Box<dyn ExternalPrinter + Send>>>;
+/// Where lines go: above the input line, or plainly to the output.
+pub(crate) type Printer = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Prints a line. Text from the server or other people may hold control
 /// characters that would move the cursor or recolour the terminal: they
 /// are taken out.
-fn print(printer: &Printer, text: impl Into<String>) {
-    let text = printable(&text.into());
-    let mut p = printer.lock();
-    if p.print(format!("{text}\n")).is_err() {
-        println!("{text}");
+pub(crate) fn print(printer: &Printer, text: impl Into<String>) {
+    printer(&printable(&text.into()));
+}
+
+/// Prints above the input line as it is being typed.
+fn line_printer(external: impl ExternalPrinter + Send + 'static) -> Printer {
+    let external = Mutex::new(external);
+    Arc::new(move |text: &str| {
+        if external.lock().print(format!("{text}\n")).is_err() {
+            println!("{text}");
+        }
+    })
+}
+
+/// What commands go to: the engine running here, or the Heimdall running
+/// elsewhere.
+pub(crate) enum Backend {
+    Here(Handle),
+    Remote(control::Remote),
+}
+
+impl Backend {
+    fn send(&self, command: Command) {
+        match self {
+            Backend::Here(h) => h.send(command),
+            Backend::Remote(r) => r.send(command),
+        }
     }
 }
+
+type Engine = Arc<Mutex<Option<Backend>>>;
 
 /// F1: start or stop talking, without leaving the input line.
 struct TalkKey {
     state: Arc<Mutex<State>>,
-    engine: Arc<Mutex<Option<Handle>>>,
+    engine: Engine,
     printer: Printer,
 }
 
@@ -142,7 +173,7 @@ impl ConditionalEventHandler for TalkKey {
     }
 }
 
-fn toggle(state: &Arc<Mutex<State>>, engine: &Arc<Mutex<Option<Handle>>>, printer: &Printer) {
+fn toggle(state: &Arc<Mutex<State>>, engine: &Engine, printer: &Printer) {
     let command = {
         let mut s = state.lock();
         if !s.connected {
@@ -170,18 +201,41 @@ fn toggle(state: &Arc<Mutex<State>>, engine: &Arc<Mutex<Option<Handle>>>, printe
     }
 }
 
-fn send(engine: &Arc<Mutex<Option<Handle>>>, command: Command) {
+fn send(engine: &Engine, command: Command) {
     if let Some(e) = engine.lock().as_ref() {
         e.send(command);
     }
 }
 
 pub fn main() -> ExitCode {
-    let args = Args::parse();
+    let mut args = Args::parse();
+    // First, before any other thread starts.
+    heimdall_core::audio::prepare_openal(args.audio_driver.as_deref());
     let mut saved = Saved::load();
     logs::init(logs::Level::from_name(&saved.log));
     for problem in sounds::restore() {
         eprintln!("{}", printable(&problem));
+    }
+    match args.mode.take() {
+        None => {}
+        Some(Mode::Daemon { address }) => {
+            if address.is_some() {
+                args.address = address;
+            }
+            return crate::background::daemon(&args, &mut saved);
+        }
+        // A lone address or login link is who to log in as, not a command.
+        Some(Mode::Command(words))
+            if args.address.is_none()
+                && words.len() == 1
+                && (words[0].contains('@') || words[0].starts_with("heimdall:")) =>
+        {
+            args.address = words.into_iter().next();
+        }
+        Some(Mode::Command(words)) => {
+            args.words = words;
+            return crate::background::one_shot(&args);
+        }
     }
     match run(args, &mut saved) {
         Ok(()) => ExitCode::SUCCESS,
@@ -194,9 +248,9 @@ pub fn main() -> ExitCode {
 
 fn run(args: Args, saved: &mut Saved) -> anyhow::Result<()> {
     let mut rl = DefaultEditor::new()?;
-    let printer: Printer = Arc::new(Mutex::new(Box::new(rl.create_external_printer()?)));
+    let printer = line_printer(rl.create_external_printer()?);
     let state = Arc::new(Mutex::new(State::default()));
-    let engine: Arc<Mutex<Option<Handle>>> = Arc::new(Mutex::new(None));
+    let engine: Engine = Arc::new(Mutex::new(None));
     let talk = || {
         EventHandler::Conditional(Box::new(TalkKey {
             state: state.clone(),
@@ -210,6 +264,25 @@ fn run(args: Args, saved: &mut Saved) -> anyhow::Result<()> {
         KeyEvent(KeyCode::F(10), Modifiers::NONE),
         EventHandler::Simple(Cmd::Interrupt),
     );
+
+    // Heimdall already runs here, as the daemon or in another terminal:
+    // this one works it, with no login of its own.
+    if control::running() {
+        return attached(&mut rl, &state, &engine, &printer, saved);
+    }
+    // Scripts and other terminals reach this one through the control
+    // socket while it runs.
+    let sender: Arc<Mutex<Option<CommandSender>>> = Arc::default();
+    let hub = {
+        let sender = sender.clone();
+        control::serve(move |command| {
+            if let Some(s) = sender.lock().as_ref() {
+                s.send(command);
+            }
+        })
+        .inspect_err(|e| tracing::info!("no control socket: {e}"))
+        .ok()
+    };
 
     let mut link = args.address.as_deref().and_then(engine::parse_login_link);
     // As in the desktop app: never a link that would send its token in the
@@ -308,133 +381,18 @@ fn run(args: Args, saved: &mut Saved) -> anyhow::Result<()> {
             // What is kept goes under the address typed, not the one the
             // server answers with (the engine checks they agree anyway).
             let typed = address.clone();
+            let hub = hub.clone();
             engine::start(login, move |event| {
+                if let Some(hub) = &hub {
+                    hub.publish(&event);
+                }
                 on_event(event, &typed, &state, &printer, &closed_tx);
             })
         };
-        *engine.lock() = Some(handle);
+        *sender.lock() = Some(handle.sender());
+        *engine.lock() = Some(Backend::Here(handle));
 
-        // --- the input line ---------------------------------------------------
-        let again = loop {
-            let line = match rl.readline("") {
-                Ok(line) => line,
-                Err(ReadlineError::Interrupted | ReadlineError::Eof) => break false,
-                Err(e) => return Err(e.into()),
-            };
-            if !line.trim().is_empty() {
-                let _ = rl.add_history_entry(line.trim());
-            }
-            let input = {
-                let s = state.lock();
-                commands::parse(
-                    &line,
-                    &Context {
-                        items: &s.items,
-                        current: s.current.as_ref(),
-                    },
-                )
-            };
-            match input {
-                Input::Toggle => toggle(&state, &engine, &printer),
-                Input::Stop => {
-                    state.lock().talking = false;
-                    send(&engine, Command::TalkStop);
-                }
-                Input::Go(target) => {
-                    println!("Talking goes to {}.", engine::target_name(&target));
-                    state.lock().current = Some(target);
-                }
-                Input::List => list(&state.lock()),
-                Input::Help => {
-                    let s = state.lock();
-                    let channel_admin = s
-                        .items
-                        .iter()
-                        .any(|i| matches!(i, Item::Channel(c) if c.admin));
-                    println!("{}", commands::help(s.admin, channel_admin));
-                }
-                Input::Sounds(arg) => println!("{}", printable(&sounds::command(&arg))),
-                Input::Invitations(arg) => {
-                    let s = state.lock();
-                    match invitations(&arg, &s.invitations, s.auto_join) {
-                        Ok(command) => send(&engine, command),
-                        Err(text) => println!("{}", printable(&text)),
-                    }
-                }
-                Input::Say(text) => println!("{}", printable(&text)),
-                Input::Missed => {
-                    let s = state.lock();
-                    if s.missed.is_empty() {
-                        println!("No missed turns.");
-                    }
-                    for (target, n) in &s.missed {
-                        println!(
-                            "{}: {n} missed turn{}.",
-                            engine::target_name(target),
-                            if *n == 1 { "" } else { "s" }
-                        );
-                    }
-                }
-                Input::Engine(command) => {
-                    if state.lock().connected {
-                        send(&engine, command);
-                    } else {
-                        println!("Not connected. Type account login.");
-                    }
-                }
-                Input::Confirm(command, question) => {
-                    match rl.readline(&format!("{question} Type yes to go ahead: ")) {
-                        Ok(a) if a.trim().eq_ignore_ascii_case("yes") => send(&engine, command),
-                        Ok(_) => println!("Left as it was."),
-                        Err(_) => break false,
-                    }
-                }
-                Input::AdminShow if !state.lock().connected => {
-                    println!("Not connected. Type account login.");
-                }
-                Input::AdminShow => {
-                    state.lock().show_admin = true;
-                    send(
-                        &engine,
-                        Command::Send(ClientMessage::Admin(AdminRequest::State)),
-                    );
-                }
-                Input::Log(level) => {
-                    logs::set_level(level);
-                    saved.log = level.name().to_string();
-                    saved.store();
-                    println!("Diagnostic log {}.", level.name());
-                }
-                Input::Logout => {
-                    let address = state.lock().address.clone();
-                    if !address.is_empty() && links::saved_token(&address).is_some() {
-                        // This deletes the account's keys on this computer.
-                        match rl.readline(
-                            "Log out for good? This computer's encryption keys for the account are deleted too, so using it here again needs another of your devices or your recovery key. Type yes to go ahead: ",
-                        ) {
-                            Ok(a) if a.trim().eq_ignore_ascii_case("yes") => {}
-                            Ok(_) => {
-                                println!("Still logged in.");
-                                continue;
-                            }
-                            Err(_) => break false,
-                        }
-                        send(&engine, Command::Send(ClientMessage::ForgetDevice));
-                        links::forget_token(&address);
-                    }
-                    println!("Logged out on this computer.");
-                    break false;
-                }
-                Input::Login => {
-                    if state.lock().connected {
-                        println!("Already logged in.");
-                    } else {
-                        break true;
-                    }
-                }
-                Input::Quit => break false,
-            }
-        };
+        let again = input_loop(&mut rl, &state, &engine, &printer, saved)?;
 
         // --- end of the session -----------------------------------------------
         state.lock().quitting = !again;
@@ -446,6 +404,7 @@ fn run(args: Args, saved: &mut Saved) -> anyhow::Result<()> {
             send(&engine, Command::GiveBackLogin);
         }
         let got_in = state.lock().address.clone();
+        *sender.lock() = None;
         *engine.lock() = None;
         if connected {
             let _ = closed_rx.recv_timeout(Duration::from_secs(3));
@@ -460,7 +419,182 @@ fn run(args: Args, saved: &mut Saved) -> anyhow::Result<()> {
     }
 }
 
-fn list(s: &State) {
+/// Works the Heimdall that runs elsewhere, through the control socket.
+fn attached(
+    rl: &mut DefaultEditor,
+    state: &Arc<Mutex<State>>,
+    engine: &Engine,
+    printer: &Printer,
+    saved: &mut Saved,
+) -> anyhow::Result<()> {
+    println!("Heimdall is already running on this computer; this terminal works it.");
+    state.lock().attached = true;
+    let (closed_tx, _closed_rx) = mpsc::channel();
+    let remote = {
+        let (state, printer) = (state.clone(), printer.clone());
+        control::connect(move |event| on_event(event, "", &state, &printer, &closed_tx))?
+    };
+    *engine.lock() = Some(Backend::Remote(remote));
+    input_loop(rl, state, engine, printer, saved)?;
+    state.lock().quitting = true;
+    *engine.lock() = None;
+    Ok(())
+}
+
+/// The input line, until the user leaves (false) or asks to log in again
+/// (true).
+fn input_loop(
+    rl: &mut DefaultEditor,
+    state: &Arc<Mutex<State>>,
+    engine: &Engine,
+    printer: &Printer,
+    saved: &mut Saved,
+) -> anyhow::Result<bool> {
+    let (state, engine) = (state.clone(), engine.clone());
+    let again = loop {
+        let line = match rl.readline("") {
+            Ok(line) => line,
+            Err(ReadlineError::Interrupted | ReadlineError::Eof) => break false,
+            Err(e) => return Err(e.into()),
+        };
+        if !line.trim().is_empty() {
+            let _ = rl.add_history_entry(line.trim());
+        }
+        let input = {
+            let s = state.lock();
+            commands::parse(
+                &line,
+                &Context {
+                    items: &s.items,
+                    current: s.current.as_ref(),
+                },
+            )
+        };
+        match input {
+            Input::Toggle => toggle(&state, &engine, printer),
+            Input::TalkTo(target) => {
+                {
+                    let mut s = state.lock();
+                    s.current = Some(target);
+                    s.talking = false;
+                }
+                toggle(&state, &engine, printer);
+            }
+            Input::Stop => {
+                state.lock().talking = false;
+                send(&engine, Command::TalkStop);
+            }
+            Input::Go(target) => {
+                println!("Talking goes to {}.", engine::target_name(&target));
+                state.lock().current = Some(target);
+            }
+            Input::List => list(&state.lock()),
+            Input::Help => {
+                let s = state.lock();
+                let channel_admin = s
+                    .items
+                    .iter()
+                    .any(|i| matches!(i, Item::Channel(c) if c.admin));
+                println!("{}", commands::help(s.admin, channel_admin));
+            }
+            Input::Sounds(arg) => println!("{}", printable(&sounds::command(&arg))),
+            Input::Invitations(arg) => {
+                let s = state.lock();
+                match commands::invitations(&arg, &s.invitations, s.auto_join) {
+                    Ok(command) => send(&engine, command),
+                    Err(text) => println!("{}", printable(&text)),
+                }
+            }
+            Input::Say(text) => println!("{}", printable(&text)),
+            Input::Missed => missed(&state.lock()),
+            Input::Engine(command) => {
+                if state.lock().connected {
+                    send(&engine, command);
+                } else {
+                    println!("Not connected. Type account login.");
+                }
+            }
+            Input::Confirm(command, question) => {
+                match rl.readline(&format!("{question} Type yes to go ahead: ")) {
+                    Ok(a) if a.trim().eq_ignore_ascii_case("yes") => send(&engine, command),
+                    Ok(_) => println!("Left as it was."),
+                    Err(_) => break false,
+                }
+            }
+            Input::AdminShow if !state.lock().connected => {
+                println!("Not connected. Type account login.");
+            }
+            Input::AdminShow => {
+                state.lock().show_admin = true;
+                send(
+                    &engine,
+                    Command::Send(ClientMessage::Admin(AdminRequest::State)),
+                );
+            }
+            Input::Log(level) => {
+                logs::set_level(level);
+                saved.log = level.name().to_string();
+                saved.store();
+                println!("Diagnostic log {}.", level.name());
+            }
+            Input::Logout if state.lock().attached => {
+                println!(
+                    "This terminal works the Heimdall running in the background. To log out, stop it (systemctl --user stop heimdall), then run heimdall-cli and type account logout."
+                );
+            }
+            Input::Login if state.lock().attached => {
+                println!(
+                    "This terminal works the Heimdall running in the background, which logs in by itself."
+                );
+            }
+            Input::Logout => {
+                let address = state.lock().address.clone();
+                if !address.is_empty() && links::saved_token(&address).is_some() {
+                    // This deletes the account's keys on this computer.
+                    match rl.readline(
+                            "Log out for good? This computer's encryption keys for the account are deleted too, so using it here again needs another of your devices or your recovery key. Type yes to go ahead: ",
+                        ) {
+                            Ok(a) if a.trim().eq_ignore_ascii_case("yes") => {}
+                            Ok(_) => {
+                                println!("Still logged in.");
+                                continue;
+                            }
+                            Err(_) => break false,
+                        }
+                    send(&engine, Command::Send(ClientMessage::ForgetDevice));
+                    links::forget_token(&address);
+                }
+                println!("Logged out on this computer.");
+                break false;
+            }
+            Input::Login => {
+                if state.lock().connected {
+                    println!("Already logged in.");
+                } else {
+                    break true;
+                }
+            }
+            Input::Quit => break false,
+        }
+    };
+    Ok(again)
+}
+
+/// Says how many turns wait to be played, where.
+pub(crate) fn missed(s: &State) {
+    if s.missed.is_empty() {
+        println!("No missed turns.");
+    }
+    for (target, n) in &s.missed {
+        println!(
+            "{}: {n} missed turn{}.",
+            engine::target_name(target),
+            if *n == 1 { "" } else { "s" }
+        );
+    }
+}
+
+pub(crate) fn list(s: &State) {
     if s.items.is_empty() {
         println!("No conversations yet.");
         return;
@@ -509,7 +643,7 @@ fn browser_login(rl: &mut DefaultEditor, server: &str, address: &str) -> Option<
 
 /// An event from the engine, on its thread. `typed` is the address the
 /// login was for.
-fn on_event(
+pub(crate) fn on_event(
     event: Event,
     typed: &str,
     state: &Mutex<State>,
@@ -519,8 +653,18 @@ fn on_event(
     let say = |text: String| print(printer, text);
     match event {
         Event::DeviceToken(token) => state.lock().new_token = Some(token),
-        Event::Connected { server, admin, .. } => {
-            let address = typed.to_string();
+        Event::Connected {
+            server,
+            admin,
+            address: theirs,
+            ..
+        } => {
+            // Attached to a Heimdall running elsewhere: its address.
+            let address = if typed.is_empty() {
+                theirs
+            } else {
+                typed.to_string()
+            };
             let mut s = state.lock();
             s.connected = true;
             s.admin = admin;
@@ -741,11 +885,15 @@ fn on_event(
             let mut s = state.lock();
             let refused = s.refused;
             let quitting = s.quitting;
+            let attached = s.attached;
             s.connected = false;
             s.talking = false;
             drop(s);
             say(reason);
-            if quitting {
+            if attached && !quitting {
+                say("Press Control+D to leave, and start Heimdall again.".into());
+            }
+            if quitting || attached {
                 let _ = closed.send(());
                 return;
             }
@@ -756,61 +904,5 @@ fn on_event(
             });
             let _ = closed.send(());
         }
-    }
-}
-
-/// The invitations command: lists them, answers one, or sets joining at
-/// once. Gives the command to send, or what to say.
-fn invitations(arg: &str, waiting: &[InvitationInfo], auto_join: bool) -> Result<Command, String> {
-    let words: Vec<&str> = arg.split_whitespace().collect();
-    let pick = |n: Option<&&str>| -> Result<String, String> {
-        n.and_then(|n| n.parse::<usize>().ok())
-            .and_then(|n| n.checked_sub(1))
-            .and_then(|n| waiting.get(n))
-            .map(|i| i.id.clone())
-            .ok_or_else(|| "Give the invitation's number from channel invitations.".to_string())
-    };
-    match words.first().map(|w| w.to_lowercase()).as_deref() {
-        None | Some("list") => {
-            let mut lines: Vec<String> = waiting
-                .iter()
-                .enumerate()
-                .map(|(n, i)| {
-                    let kind = if i.private {
-                        "the invite-only channel "
-                    } else {
-                        ""
-                    };
-                    let stranger = if i.contact {
-                        ""
-                    } else {
-                        " (not in your contacts)"
-                    };
-                    format!(
-                        "{}: {}{stranger} invites you to {kind}{}.",
-                        n + 1,
-                        i.from,
-                        i.channel
-                    )
-                })
-                .collect();
-            if lines.is_empty() {
-                lines.push("No invitations waiting.".into());
-            }
-            lines.push(if auto_join {
-                "Invitations from verified contacts join you at once.".into()
-            } else {
-                "Invitations wait for you to join or decline them.".into()
-            });
-            Err(lines.join("\n"))
-        }
-        Some("join" | "accept") => Ok(Command::AcceptInvitation(pick(words.get(1))?)),
-        Some("decline" | "reject") => Ok(Command::DeclineInvitation(pick(words.get(1))?)),
-        Some("auto") => match words.get(1).map(|w| w.to_lowercase()).as_deref() {
-            Some("on") => Ok(Command::SetAutoJoin(true)),
-            Some("off") => Ok(Command::SetAutoJoin(false)),
-            _ => Err("Type channel invitations auto on, or channel invitations auto off.".into()),
-        },
-        _ => Err("Type channel invitations, then join N, decline N, or auto on or off.".into()),
     }
 }

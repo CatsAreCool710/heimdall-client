@@ -12,18 +12,18 @@ set -eu
 have_rust() { command -v cargo >/dev/null; }
 
 if command -v pacman >/dev/null; then
-    sudo pacman -S --needed $(have_rust || echo rust) git gtk3 alsa-lib speech-dispatcher openssl \
+    sudo pacman -S --needed $(have_rust || echo rust) git gtk3 alsa-lib openal speech-dispatcher openssl \
         mesa glu libsm libice clang cmake ninja pkgconf
 elif command -v apt-get >/dev/null; then
-    sudo apt-get install -y $(have_rust || echo cargo) git libgtk-3-dev libasound2-dev libspeechd-dev \
+    sudo apt-get install -y $(have_rust || echo cargo) git libgtk-3-dev libasound2-dev libopenal1 libspeechd-dev \
         libssl-dev libgl1-mesa-dev libglu1-mesa-dev libsm-dev libice-dev \
         clang libclang-dev cmake ninja-build pkg-config
 elif command -v dnf >/dev/null; then
-    sudo dnf install -y $(have_rust || echo cargo) git gtk3-devel alsa-lib-devel speech-dispatcher-devel \
+    sudo dnf install -y $(have_rust || echo cargo) git gtk3-devel alsa-lib-devel openal-soft speech-dispatcher-devel \
         openssl-devel mesa-libGL-devel mesa-libGLU-devel libSM-devel libICE-devel \
         clang clang-devel cmake ninja-build pkgconf-pkg-config
 elif command -v zypper >/dev/null; then
-    sudo zypper install -y $(have_rust || echo cargo) git gtk3-devel alsa-devel speech-dispatcher-devel \
+    sudo zypper install -y $(have_rust || echo cargo) git gtk3-devel alsa-devel libopenal1 speech-dispatcher-devel \
         libopenssl-devel Mesa-libGL-devel glu-devel libSM-devel libICE-devel \
         clang clang-devel cmake ninja pkg-config
 else
