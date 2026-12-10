@@ -43,6 +43,12 @@ foreach ($f in $files) {
         throw "Missing $f in $source. Build first: scripts\build-windows.ps1"
     }
 }
+# The licences of the screen reader DLLs, shipped with them.
+$licenses = Join-Path $root 'crates\heimdall-gui\windows'
+$licenseFiles = 'LICENSE-NVDA.txt', 'LICENSE-Tolk.txt'
+foreach ($f in $licenseFiles) {
+    if (-not (Test-Path (Join-Path $licenses $f))) { throw "Missing $f in $licenses." }
+}
 
 function Find-Makensis {
     $cmd = Get-Command makensis -ErrorAction SilentlyContinue
@@ -63,7 +69,7 @@ New-Item -ItemType Directory -Force $dist | Out-Null
 
 # The installer.
 $setup = Join-Path $dist "heimdall-$version-windows-setup.exe"
-& $makensis /V2 /INPUTCHARSET UTF8 "/DVERSION=$version" "/DSOURCE=$source" "/DOUTFILE=$setup" `
+& $makensis /V2 /INPUTCHARSET UTF8 "/DVERSION=$version" "/DSOURCE=$source" "/DLICENSES=$licenses" "/DOUTFILE=$setup" `
     (Join-Path $root 'packaging\windows\heimdall.nsi')
 if ($LASTEXITCODE) { throw "makensis failed ($LASTEXITCODE)" }
 
@@ -74,6 +80,9 @@ if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 $folder = Join-Path $stage 'Heimdall'
 New-Item -ItemType Directory -Force $folder | Out-Null
 foreach ($f in $files) { Copy-Item (Join-Path $source $f) $folder }
+$licenseFolder = Join-Path $folder 'licenses'
+New-Item -ItemType Directory -Force $licenseFolder | Out-Null
+foreach ($f in $licenseFiles) { Copy-Item (Join-Path $licenses $f) $licenseFolder }
 Copy-Item (Join-Path $root 'packaging\windows\portable.txt') $folder
 $zip = Join-Path $dist "heimdall-$version-windows-portable.zip"
 if (Test-Path $zip) { Remove-Item -Force $zip }
