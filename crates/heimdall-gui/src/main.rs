@@ -9,7 +9,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::mpsc;
 
 use heimdall_core::engine::{
@@ -26,7 +26,7 @@ use heimdall_proto::{
     PendingSignup, SignupMode, Status, Target, is_echo,
 };
 use speech::Speech;
-use wxdragon::ipc::{IPCClient, IPCConnection, IPCServer};
+use wxdragon::ipc::{IPCClient, IPCConnection, IPCFormat, IPCServer};
 use wxdragon::prelude::*;
 use wxdragon::widgets::SimpleBook;
 
@@ -85,11 +85,83 @@ Ctrl+Shift+V shows the safety words to compare with the selected contact, to ver
 Ctrl+Shift+L links a new device to your account, with the code it shows.\n\
 Ctrl+1, Ctrl+2 and Ctrl+3 set your status to available, away or busy. Ctrl+Shift+M sets a status message.\n\
 Ctrl+Shift+S turns spoken announcements on or off. Ctrl+L logs out. Ctrl+Q quits.\n\
+Talking stops by itself when the window loses focus, such as when you switch to another window or a dialog opens.\n\
 The activity log below the buttons keeps everything that was announced.";
+
+type Job = Box<dyn FnOnce(&mut App)>;
 
 thread_local! {
     /// Handles queued engine events and links on the UI thread.
     static PUMP: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
+    /// The app, for work put off until it is no longer borrowed.
+    static APP: RefCell<Weak<RefCell<App>>> = const { RefCell::new(Weak::new()) };
+    /// That work, in order.
+    static LATER: RefCell<Vec<Job>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with the app now, or, if the app is borrowed (an event handler
+/// called from inside another, such as losing focus when the app moves
+/// it), as soon as it is free.
+fn with_app(app: &Shared, f: impl FnOnce(&mut App) + 'static) {
+    match app.try_borrow_mut() {
+        Ok(mut a) => f(&mut a),
+        Err(_) => later(f),
+    }
+}
+
+/// Runs `f` with the app once it is no longer borrowed.
+fn later(f: impl FnOnce(&mut App) + 'static) {
+    LATER.with(|l| l.borrow_mut().push(Box::new(f)));
+    wxdragon::app::call_after(Box::new(run_later));
+    wxdragon::app::wake_up_idle();
+}
+
+fn run_later() {
+    let Some(app) = APP.with(|a| a.borrow().upgrade()) else {
+        return;
+    };
+    let jobs = LATER.with(|l| std::mem::take(&mut *l.borrow_mut()));
+    if jobs.is_empty() {
+        return;
+    }
+    match app.try_borrow_mut() {
+        Ok(mut a) => {
+            for job in jobs {
+                job(&mut a);
+            }
+        }
+        Err(_) => {
+            // Still busy: try again, ahead of anything queued meanwhile.
+            LATER.with(|l| {
+                let mut l = l.borrow_mut();
+                let newer = std::mem::replace(&mut *l, jobs);
+                l.extend(newer);
+            });
+            wxdragon::app::call_after(Box::new(run_later));
+            wxdragon::app::wake_up_idle();
+        }
+    }
+}
+
+/// The text another copy of the app sent. Windows passes it as UTF-16
+/// (wxIPC_UNICODETEXT), other systems as UTF-8; it may end in NULs.
+fn ipc_text(data: &[u8], format: IPCFormat) -> String {
+    let text = if format == IPCFormat::UnicodeText {
+        let units: Vec<u16> = data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(data).into_owned()
+    };
+    text.split('\0')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string()
 }
 
 /// Runs the pump; queued from other threads with `call_after`.
@@ -219,6 +291,8 @@ struct App {
     saved_login: Option<String>,
     /// Verified contacts whose keys changed, until accepted.
     keys_changed: Vec<String>,
+    /// This session was started by a login link.
+    link_login: bool,
 }
 
 type Shared = Rc<RefCell<App>>;
@@ -269,6 +343,25 @@ impl App {
         }
     }
 
+    /// Ends a turn the talk key started: the key was let go, or letting
+    /// it go could no longer be seen.
+    fn release_held(&mut self) {
+        if self.key_held {
+            self.key_held = false;
+            self.talk_stop();
+        }
+    }
+
+    /// Ends any turn, held or started with Ctrl+T, and says why, so the
+    /// microphone is never left on unnoticed.
+    fn stop_talking_because(&mut self, why: &str) {
+        self.key_held = false;
+        if self.talking {
+            self.talk_stop();
+            self.say(&format!("Stopped talking: {why}"));
+        }
+    }
+
     fn show_talking(&self) {
         self.w
             .talk_button
@@ -299,6 +392,7 @@ impl App {
         self.config.write_bool("remember", remember);
         self.config.flush(false);
         self.saved_login = None;
+        self.link_login = false;
         self.start(Login {
             server,
             username,
@@ -317,15 +411,17 @@ impl App {
         let Some(token) = links::saved_token(&username) else {
             return false;
         };
-        // Connect where we last got in, so a server found by discovery
-        // does not need finding again.
+        // Connect where this address last got in, so a server found by
+        // discovery does not need finding again.
         let server = self.config.read_string("connected_server", "");
-        let server = if server.is_empty() {
+        let server_of = self.config.read_string("connected_address", "");
+        let server = if server.is_empty() || !server_of.eq_ignore_ascii_case(&username) {
             self.w.server.get_value().trim().to_string()
         } else {
             server
         };
         self.saved_login = Some(username.clone());
+        self.link_login = false;
         self.start(Login {
             server,
             username,
@@ -336,13 +432,13 @@ impl App {
         true
     }
 
-    /// Logs in with a link from the account web page.
+    /// Logs in with a link from the account web page, once the user has
+    /// said yes to it. Nothing is saved unless the login works.
     fn login_link(&mut self, link: LoginLink) {
         self.w.username.set_value(&link.address);
-        self.config.write_string("username", &link.address);
-        self.config.flush(false);
         let remember = self.w.remember.is_checked();
         self.saved_login = None;
+        self.link_login = true;
         self.say(&format!("Logging in as {} from a link.", link.address));
         self.start(Login {
             server: link.server,
@@ -391,15 +487,27 @@ impl App {
             } => {
                 self.address = address;
                 self.server_url = server;
-                if let Some(token) = self.new_token.take()
-                    && let Err(e) = links::save_token(&self.address, &token)
-                {
-                    self.say(&format!("Could not save the login on this computer: {e}"));
+                // A talk key chosen on the login page was let go there,
+                // where nothing listens for it.
+                self.key_held = false;
+                let mut saved = false;
+                if let Some(token) = self.new_token.take() {
+                    match links::save_token(&self.address, &token) {
+                        Ok(()) => saved = true,
+                        Err(e) => {
+                            self.say(&format!("Could not save the login on this computer: {e}"))
+                        }
+                    }
                 }
-                self.config.write_string("username", &self.address);
-                self.config
-                    .write_string("connected_server", &self.server_url);
-                self.config.flush(false);
+                // A link's login changes what this computer remembers only
+                // when it is the one remembered from now on.
+                if !self.link_login || saved {
+                    self.config.write_string("username", &self.address);
+                    self.config
+                        .write_string("connected_server", &self.server_url);
+                    self.config.write_string("connected_address", &self.address);
+                    self.config.flush(false);
+                }
                 self.admin = admin.then(AdminView::default);
                 self.status = Status::default();
                 build_menus(&self.w.frame, self.speech.enabled, admin, &self.status);
@@ -456,31 +564,40 @@ impl App {
             }
             event @ Event::SafetyWords { .. } => return Some(event),
             Event::Closed(reason) => {
-                self.engine = None;
-                self.address.clear();
-                self.admin = None;
-                self.new_token = None;
-                self.talking = false;
-                self.solo = false;
-                self.key_held = false;
-                self.keys_changed.clear();
-                self.show_talking();
-                self.items.clear();
-                self.w.list.clear();
-                build_menus(
-                    &self.w.frame,
-                    self.speech.enabled,
-                    false,
-                    &Status::default(),
-                );
-                self.w.frame.set_title("Heimdall");
-                self.w.book.set_selection(0);
-                self.w.login_button.enable(true);
+                self.reset_session();
                 self.status_line(&reason);
                 self.w.password.set_focus();
+                // The screen reader announcing the password field cuts off
+                // why the session ended; say it again after.
+                self.speech.focus_moved();
             }
         }
         None
+    }
+
+    /// Ends the session, if there is one, and goes back to the login page.
+    fn reset_session(&mut self) {
+        self.engine = None;
+        self.address.clear();
+        self.admin = None;
+        self.new_token = None;
+        self.talking = false;
+        self.solo = false;
+        self.key_held = false;
+        self.link_login = false;
+        self.keys_changed.clear();
+        self.show_talking();
+        self.items.clear();
+        self.w.list.clear();
+        build_menus(
+            &self.w.frame,
+            self.speech.enabled,
+            false,
+            &Status::default(),
+        );
+        self.w.frame.set_title("Heimdall");
+        self.w.book.set_selection(0);
+        self.w.login_button.enable(true);
     }
 
     fn set_lists(&mut self, channels: Vec<ChannelInfo>, contacts: Vec<ContactInfo>) {
@@ -1199,7 +1316,16 @@ fn choose_talk_key(app: &Shared) {
                 event.skip(true);
                 return;
             };
-            if code == WXK_ESCAPE || code == WXK_TAB {
+            let plain = !key.control_down() && !key.alt_down();
+            // Keys that work the dialog: Escape, Tab, Alt+F4, and Space or
+            // Enter on Cancel. A modifier alone, such as Control to quiet
+            // the screen reader, is let through without a word.
+            if code == WXK_ESCAPE
+                || code == WXK_TAB
+                || talk_key::is_modifier(code)
+                || (key.alt_down() && code == WXK_F4)
+                || (plain && matches!(code, WXK_SPACE | WXK_RETURN | WXK_NUMPAD_ENTER))
+            {
                 event.skip(true);
                 return;
             }
@@ -1220,11 +1346,12 @@ fn choose_talk_key(app: &Shared) {
                         "{reason} Press another key, or Escape to keep it."
                     ));
                     // Said even with announcements off: it answers a key press.
-                    let mut a = app.borrow_mut();
-                    let on = a.speech.enabled;
-                    a.speech.enabled = true;
-                    a.speech.say(reason);
-                    a.speech.enabled = on;
+                    with_app(&app, move |a| {
+                        let on = a.speech.enabled;
+                        a.speech.enabled = true;
+                        a.speech.say(reason);
+                        a.speech.enabled = on;
+                    });
                 }
             }
         });
@@ -1237,8 +1364,10 @@ fn choose_talk_key(app: &Shared) {
     };
     let mut a = app.borrow_mut();
     a.talk_key = code;
-    // The key is still down: its repeats must not start a turn.
-    a.key_held = true;
+    // The key is still down: its repeats must not start a turn. Its
+    // release is only seen on the conversation page; Connected clears it
+    // for a key chosen on the login page.
+    a.key_held = a.logged_in();
     a.config.write_long("talk_key", code as i64);
     a.config.flush(false);
     a.w.list_label.set_label(&list_label_text(code));
@@ -1437,7 +1566,7 @@ fn build_menus(frame: &Frame, speak: bool, admin: bool, status: &Status) {
         .append(file, "&File")
         .append(talk, "&Talk")
         .append(lists, "&Conversations")
-        .append(channel, "C&hannel")
+        .append(channel, "Cha&nnel")
         .append(status_menu, "&Status")
         .append(options, "&Options");
     if admin {
@@ -1485,29 +1614,34 @@ fn check_status(frame: &Frame, status: &Status) {
 /// Stops talking when the talk key is let go on `control`, or when focus
 /// leaves it while the key is held (tabbing away, switching windows), so
 /// the microphone is never left on.
+///
+/// These events can come from inside another handler that has the app
+/// borrowed, as when it moves the focus; the stop then waits until the
+/// app is free, but is never lost.
 fn release_talk_on<W: WindowEvents>(control: &W, app: &Shared) {
     let up = app.clone();
     control.on_key_up(move |event| {
         if let WindowEventData::Keyboard(key) = &event
-            && key.get_key_code() == Some(up.borrow().talk_key)
+            && let Some(code) = key.get_key_code()
         {
-            let mut a = up.borrow_mut();
-            if a.key_held {
-                a.key_held = false;
-                a.talk_stop();
+            match up.try_borrow().map(|a| a.talk_key) {
+                Ok(talk_key) if talk_key == code => {
+                    with_app(&up, App::release_held);
+                    return;
+                }
+                Ok(_) => {}
+                Err(_) => later(move |a| {
+                    if a.talk_key == code {
+                        a.release_held();
+                    }
+                }),
             }
-            return;
         }
         event.skip(true);
     });
     let lost = app.clone();
     control.on_kill_focus(move |event| {
-        let mut a = lost.borrow_mut();
-        if a.key_held {
-            a.key_held = false;
-            a.talk_stop();
-        }
-        drop(a);
+        with_app(&lost, App::release_held);
         event.skip(true);
     });
 }
@@ -1538,7 +1672,7 @@ fn settings() -> Config {
     let Some(dir) = links::data_dir() else {
         return Config::new("Heimdall", None, None, None, ConfigStyle::empty());
     };
-    let _ = std::fs::create_dir_all(&dir);
+    let _ = links::create_private_dir(&dir);
     let file = dir.join("settings.ini");
     // Earlier versions kept them in wxWidgets' default place.
     if links::portable_dir().is_none() && !file.exists() {
@@ -1567,8 +1701,8 @@ fn link_argument() -> Option<String> {
         .find(|a| a.starts_with("heimdall:"))
 }
 
-/// Handles a message from another copy of the app: a login link, or a
-/// request to come to the front.
+/// Handles a message from another copy of the app, or a link the app was
+/// started with: a login link, or a request to come to the front.
 fn incoming(app: &Shared, text: &str) {
     let frame = app.borrow().w.frame;
     if frame.is_iconized() {
@@ -1576,7 +1710,7 @@ fn incoming(app: &Shared, text: &str) {
     }
     frame.show(true);
     frame.raise();
-    if text == IPC_SHOW {
+    if text == IPC_SHOW || text.is_empty() {
         return;
     }
     let Some(link) = engine::parse_login_link(text) else {
@@ -1584,27 +1718,66 @@ fn incoming(app: &Shared, text: &str) {
             .say("Got a link that is not a Heimdall login link; ignored it.");
         return;
     };
-    let (busy, current) = {
-        let a = app.borrow();
-        (a.engine.is_some(), a.address.clone())
+    let host = match links::link_server_host(&link.server, &link.address) {
+        Ok(host) => host,
+        Err(why) => {
+            app.borrow_mut()
+                .say(&format!("Did not use the login link. {why}"));
+            return;
+        }
     };
+    let (busy, current, remember, saved_server) = {
+        let a = app.borrow();
+        let saved_server = a
+            .config
+            .read_string("connected_address", "")
+            .eq_ignore_ascii_case(&link.address)
+            .then(|| a.config.read_string("connected_server", ""))
+            .and_then(|s| links::link_server_host(&s, &link.address).ok());
+        (
+            a.engine.is_some(),
+            a.address.clone(),
+            a.w.remember.is_checked(),
+            saved_server,
+        )
+    };
+    // Any web page can open a link: never log in from one, or switch
+    // accounts, without the user saying yes, knowing where it goes.
+    let mut question = format!(
+        "Log in as {} on the server at {host}, from a login link?\n\n\
+Say yes only if you just asked for this link on your own account page.",
+        link.address
+    );
     if busy {
-        // Never switch accounts behind the user's back.
         let who = if current.is_empty() {
-            "the current login".to_string()
+            "the login in progress".to_string()
         } else {
             current
         };
-        let question = format!(
-            "Log out of {who} and log in as {} from the link?",
-            link.address
-        );
-        if !confirm(&frame, &question, "Login link") {
-            return;
-        }
-        app.borrow_mut().engine = None;
+        question += &format!("\n\nThis ends {who}.");
     }
-    app.borrow_mut().login_link(link);
+    if remember && links::saved_token(&link.address).is_some() {
+        question += &format!(
+            "\n\nThis computer already stays logged in as {}{}. Logging in from the link replaces that.",
+            link.address,
+            match saved_server {
+                Some(s) if s != host => format!(", on the server at {s}"),
+                _ => String::new(),
+            }
+        );
+    }
+    if !confirm(&frame, &question, "Login link") {
+        app.borrow_mut().say("Did not use the login link.");
+        return;
+    }
+    let mut a = app.borrow_mut();
+    // The old session's Closed event is dropped as stale, so clear up
+    // after it here.
+    if a.engine.is_some() {
+        a.reset_session();
+    }
+    a.w.username.set_focus();
+    a.login_link(link);
 }
 
 fn main() {
@@ -1612,7 +1785,7 @@ fn main() {
     let _ = wxdragon::main(|_| {
         // One copy per user. A second copy (say, opened by a login link)
         // hands its link to the first and quits.
-        let checker = SingleInstanceChecker::new("HeimdallPushToTalk", None);
+        let checker = SingleInstanceChecker::new(&links::instance_name(), None);
         if let Some(checker) = &checker
             && checker.is_another_running()
         {
@@ -1767,7 +1940,9 @@ fn main() {
             new_token: None,
             saved_login: None,
             keys_changed: Vec::new(),
+            link_login: false,
         }));
+        APP.with(|a| *a.borrow_mut() = Rc::downgrade(&app));
 
         // Engine events and links from other copies, on the UI thread.
         let (links_tx, links_rx) = mpsc::channel::<String>();
@@ -1796,6 +1971,10 @@ fn main() {
             });
         }
 
+        // A link the app was started with goes through the pump too, so
+        // its question is asked once the window is up.
+        let start_link = links_tx.clone();
+
         // Listen for other copies of the app.
         let service = links::ipc_service();
         if !cfg!(windows) {
@@ -1809,12 +1988,8 @@ fn main() {
             let tx = links_tx.clone();
             Some(
                 IPCConnection::builder()
-                    .on_execute(move |_topic, data, _format| {
-                        let text = String::from_utf8_lossy(data)
-                            .trim_end_matches('\0')
-                            .trim()
-                            .to_string();
-                        let _ = tx.send(text);
+                    .on_execute(move |_topic, data, format| {
+                        let _ = tx.send(ipc_text(data, format));
                         wake_pump();
                         true
                     })
@@ -1852,20 +2027,58 @@ fn main() {
         {
             let app = app.clone();
             frame.on_char_hook(move |event| {
-                if let WindowEventData::Keyboard(key) = &event
-                    && key.get_key_code() == Some(app.borrow().talk_key)
+                let WindowEventData::Keyboard(key) = &event else {
+                    event.skip(true);
+                    return;
+                };
+                let code = key.get_key_code();
+                let Ok(mut a) = app.try_borrow_mut() else {
+                    event.skip(true);
+                    return;
+                };
+                // Alt and F10 hand the keyboard to the menu bar, which
+                // keeps the talk key's release from us.
+                if a.key_held && matches!(code, Some(WXK_ALT | WXK_MENU | WXK_F10)) {
+                    a.stop_talking_because("the menu bar took the keyboard.");
+                }
+                if code == Some(a.talk_key)
                     && !key.control_down()
                     && !key.alt_down()
+                    && a.logged_in()
                 {
-                    let mut a = app.borrow_mut();
-                    if a.logged_in() {
-                        if !a.key_held {
-                            a.key_held = true;
-                            a.talk_start();
-                        }
-                        return; // swallow key repeat while held
+                    if !a.key_held {
+                        a.key_held = true;
+                        a.talk_start();
                     }
+                    return; // swallow key repeat while held
                 }
+                drop(a);
+                event.skip(true);
+            });
+        }
+        // The microphone never stays on behind the user's back: switching
+        // to another window, minimising, or a dialog opening ends any
+        // turn, Ctrl+T's too. Opening a menu ends a held one, since the
+        // menu keeps the key's release from us.
+        {
+            let app = app.clone();
+            frame.on_activate(move |event| {
+                if let WindowEventData::Activate(data) = &event
+                    && !data.is_active()
+                {
+                    with_app(&app, |a| a.stop_talking_because("the window lost focus."));
+                }
+                event.skip(true);
+            });
+        }
+        {
+            let app = app.clone();
+            frame.on_menu_opened(move |event| {
+                with_app(&app, |a| {
+                    if a.key_held {
+                        a.stop_talking_because("the menu opened.");
+                    }
+                });
                 event.skip(true);
             });
         }
@@ -1900,16 +2113,51 @@ fn main() {
         frame.centre();
         frame.show(true);
 
-        // Log in by itself where possible: a link we were opened with, or
-        // the login saved last time.
-        if let Some(link) = link_argument() {
-            incoming(&app, &link);
-        } else if !app.borrow_mut().login_saved() {
+        // Log in by itself where possible: a link we were opened with,
+        // once the user says yes to it, or the login saved last time.
+        let link = link_argument();
+        if link.is_some() || !app.borrow_mut().login_saved() {
             if username.get_value().is_empty() {
                 username.set_focus();
             } else {
                 password.set_focus();
             }
         }
+        if let Some(link) = link {
+            let _ = start_link.send(link);
+            wake_pump();
+        }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn utf16(text: &str) -> Vec<u8> {
+        text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn ipc_text_from_windows_is_utf16() {
+        let link = "heimdall://login?address=kim%40example.org&token=abc";
+        let mut data = utf16(link);
+        data.extend([0, 0]);
+        assert_eq!(ipc_text(&data, IPCFormat::UnicodeText), link);
+        assert_eq!(ipc_text(&utf16("show"), IPCFormat::UnicodeText), "show");
+        assert_eq!(
+            ipc_text(&utf16("Bjørn ✓"), IPCFormat::UnicodeText),
+            "Bjørn ✓"
+        );
+        // An odd last byte is dropped, not a panic.
+        assert_eq!(ipc_text(&[b's', 0, b'h'], IPCFormat::UnicodeText), "s");
+    }
+
+    #[test]
+    fn ipc_text_elsewhere_is_utf8() {
+        assert_eq!(ipc_text(b"show\0", IPCFormat::Utf8Text), "show");
+        assert_eq!(ipc_text(b" show \0\0junk", IPCFormat::Text), "show");
+        assert_eq!(ipc_text("Bjørn".as_bytes(), IPCFormat::Utf8Text), "Bjørn");
+        assert_eq!(ipc_text(&[], IPCFormat::UnicodeText), "");
+    }
 }

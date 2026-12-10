@@ -2,8 +2,10 @@
 //!
 //! Backtick by default. Keys a screen reader user needs for other things
 //! are refused: Insert and Caps Lock (the NVDA and JAWS keys), Tab, Enter,
-//! Space, Escape and the arrows (moving around), F1 (the keys help) and F10
-//! (the menu bar), lock keys, and modifier keys alone.
+//! Space, Escape, the arrows, Home, End, Page Up and Page Down (moving
+//! around), letters and digits (jumping through the list by typing), F1
+//! (the keys help) and F10 (the menu bar), lock keys, and modifier keys
+//! alone.
 
 use wxdragon::keycode::*;
 
@@ -21,13 +23,16 @@ pub fn check(code: i32) -> Result<String, &'static str> {
         | WXK_NUMPAD_DOWN | WXK_NUMPAD_TAB | WXK_NUMPAD_SPACE => {
             Some("That key moves around the app, so it cannot be the talk key.")
         }
+        WXK_HOME | WXK_END | WXK_PAGEUP | WXK_PAGEDOWN | WXK_NUMPAD_HOME | WXK_NUMPAD_END
+        | WXK_NUMPAD_PAGEUP | WXK_NUMPAD_PAGEDOWN => {
+            Some("That key moves around the list, so it cannot be the talk key.")
+        }
+        0x30..=0x39 | 0x41..=0x5A => Some(
+            "Letters and digits jump through the list as you type them, so they cannot be the talk key.",
+        ),
         WXK_F1 => Some("F1 is kept for the list of keys."),
         WXK_F10 => Some("F10 is kept for the menu bar."),
-        // Raw Control is Control itself outside macOS.
-        c if c == WXK_RAW_CONTROL => {
-            Some("Shift, Control, Alt and Windows cannot be the talk key on their own.")
-        }
-        WXK_SHIFT | WXK_CONTROL | WXK_ALT | WXK_MENU | WXK_WINDOWS_LEFT | WXK_WINDOWS_RIGHT => {
+        c if is_modifier(c) => {
             Some("Shift, Control, Alt and Windows cannot be the talk key on their own.")
         }
         WXK_NUMLOCK | WXK_SCROLL => Some("Lock keys cannot be the talk key."),
@@ -55,10 +60,6 @@ fn name(code: i32) -> Option<String> {
         0x2F => "slash",
         WXK_BACK => "Backspace",
         WXK_DELETE | WXK_NUMPAD_DELETE => "Delete",
-        WXK_HOME | WXK_NUMPAD_HOME => "Home",
-        WXK_END | WXK_NUMPAD_END => "End",
-        WXK_PAGEUP | WXK_NUMPAD_PAGEUP => "Page Up",
-        WXK_PAGEDOWN | WXK_NUMPAD_PAGEDOWN => "Page Down",
         WXK_PAUSE => "Pause",
         WXK_WINDOWS_MENU => "the Applications key",
         WXK_MULTIPLY | WXK_NUMPAD_MULTIPLY => "numpad star",
@@ -74,11 +75,20 @@ fn name(code: i32) -> Option<String> {
         return Some(named.to_string());
     }
     match code {
-        0x30..=0x39 | 0x41..=0x5A => char::from_u32(code as u32).map(|c| c.to_string()),
         WXK_F2..=WXK_F24 => Some(format!("F{}", code - WXK_F1 + 1)),
         WXK_NUMPAD0..=WXK_NUMPAD9 => Some(format!("numpad {}", code - WXK_NUMPAD0)),
         _ => None,
     }
+}
+
+/// Shift, Control, Alt or Windows on its own.
+pub fn is_modifier(code: i32) -> bool {
+    // Raw Control is Control itself outside macOS.
+    code == WXK_RAW_CONTROL
+        || matches!(
+            code,
+            WXK_SHIFT | WXK_CONTROL | WXK_ALT | WXK_MENU | WXK_WINDOWS_LEFT | WXK_WINDOWS_RIGHT
+        )
 }
 
 /// The saved talk key, or the default if it is not one that may be used.
@@ -94,10 +104,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn modifiers() {
+        for code in [WXK_SHIFT, WXK_CONTROL, WXK_ALT, WXK_WINDOWS_LEFT] {
+            assert!(is_modifier(code), "{code}");
+        }
+        assert!(!is_modifier(DEFAULT));
+        assert!(!is_modifier(WXK_F4));
+    }
+
+    #[test]
     fn names() {
         assert_eq!(check(DEFAULT).unwrap(), "backtick (`)");
-        assert_eq!(check('A' as i32).unwrap(), "A");
-        assert_eq!(check('7' as i32).unwrap(), "7");
+        assert_eq!(check(WXK_DELETE).unwrap(), "Delete");
         assert_eq!(check(WXK_F5).unwrap(), "F5");
         assert_eq!(check(WXK_F24).unwrap(), "F24");
         assert_eq!(check(WXK_NUMPAD3).unwrap(), "numpad 3");
@@ -122,6 +140,14 @@ mod tests {
             WXK_ALT,
             WXK_NUMLOCK,
             WXK_VOLUME_UP,
+            WXK_HOME,
+            WXK_END,
+            WXK_PAGEUP,
+            WXK_NUMPAD_PAGEDOWN,
+            'A' as i32,
+            'Z' as i32,
+            '0' as i32,
+            '7' as i32,
         ] {
             assert!(check(code).is_err(), "{code}");
         }
@@ -131,6 +157,7 @@ mod tests {
     fn bad_saved_keys_fall_back() {
         assert_eq!(from_saved(WXK_F8 as i64), WXK_F8);
         assert_eq!(from_saved(WXK_TAB as i64), DEFAULT);
+        assert_eq!(from_saved('A' as i64), DEFAULT);
         assert_eq!(from_saved(i64::MAX), DEFAULT);
     }
 }
