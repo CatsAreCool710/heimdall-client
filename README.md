@@ -183,6 +183,8 @@ said.
   one is running. Everything announced also lands in the activity log.
 - Ctrl+Shift+O turns solo on or off: only the selected conversation is
   heard.
+- Options, Sounds chooses a sound pack, plays every sound in turn, or makes
+  a new pack from the built-in sounds (see Sounds below).
 - The Channel menu: Ctrl+I says a channel's admins and rules. Its admins
   can set the longest turn, kick, ban, make others admins, and choose which
   servers' accounts may join. An admin who talks while someone else is
@@ -190,6 +192,37 @@ said.
 - F1 lists the keys. Ctrl+L logs out, Ctrl+Q quits.
 
 Your address, and the server if you gave one, are remembered for next time.
+
+## Sounds
+
+Every sound the apps play can be changed. A sound pack is a folder in the
+`sounds` folder of the app's data folder (`%APPDATA%\Heimdall\sounds` on
+Windows, `~/.local/share/heimdall/sounds` on Linux, `data\sounds` in a
+portable copy), with one file per sound, named after it. WAV, OGG Vorbis,
+FLAC and MP3 work; up to three seconds of each is played. A sound the pack
+has no file for plays the built-in one, so a pack can change only a few.
+
+The easiest start is Options, Sounds, "Make a new pack from the built-in
+sounds" (in the terminal client: `sounds new NAME`): it writes the built-in
+sounds out as WAV files, with a README listing them, and opens the folder.
+Replace the files you want, then choose the pack again to reload it. To
+share a pack, zip its folder; to install one, unzip it into `sounds`.
+
+| File | Plays when |
+|------|------------|
+| `granted` | You can talk |
+| `own_end` | You stop talking |
+| `busy` | You cannot talk: someone else is, or it was refused |
+| `cut_off` | Your turn is ended for you: time limit, admin or room |
+| `time_warning` | Five seconds of your turn are left |
+| `incoming_start` | Someone starts talking |
+| `incoming_end` | Someone stops talking |
+| `connected` | Logged in |
+| `connection_lost` | The connection is lost or the session ends |
+| `contact_online` | A contact comes online |
+| `contact_offline` | A contact goes offline |
+| `invitation` | Someone adds you as a contact or makes you an admin |
+| `keys_changed` | A contact's keys changed |
 
 ## Tests
 

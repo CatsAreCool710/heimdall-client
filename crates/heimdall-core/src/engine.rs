@@ -756,6 +756,8 @@ struct Room {
     /// audio go to it. A member who should not be there could otherwise
     /// listen until they are taken out.
     clean: bool,
+    /// The longest turn here, in seconds; 0 for none known.
+    talk_limit: u32,
     /// For a channel: its admin key and rules.
     channel: Option<moderation::ChannelInfo>,
 }
@@ -922,6 +924,8 @@ struct Session<'a, M: Mic, S: Speaker> {
     early: Vec<(Instant, Vec<u8>)>,
     /// Our turn's id, for sealing its audio.
     turn: Turn,
+    /// When to sound that our turn is nearly at its time limit.
+    warn_at: Option<tokio::time::Instant>,
     /// The id of our last Echo turn: only its playback opens.
     echo_turn: Turn,
     /// Others' turn ids seen lately, so a note sent again is ignored.
@@ -947,11 +951,23 @@ pub async fn run<M: Mic, S: Speaker>(
         }
     };
     tracing::info!("closed: {reason}");
+    let lost = reason != LOGGED_OUT;
+    if lost {
+        speaker.tone(Tone::ConnectionLost);
+    }
     events(Event::Closed(reason));
+    if lost {
+        // Long enough for the sound to play before the speakers close.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+    }
 }
 
 /// How long to wait for the server to give us the floor.
 const FLOOR_WAIT: Duration = Duration::from_secs(5);
+/// How long before a turn's time limit to sound a warning.
+const TIME_WARNING: Duration = Duration::from_secs(5);
+/// What a session ended by quitting says.
+const LOGGED_OUT: &str = "Logged out.";
 /// How long audio may wait for its turn's start message.
 const EARLY_KEEP: Duration = Duration::from_secs(1);
 /// At most a second of it.
@@ -1060,6 +1076,7 @@ async fn session<M: Mic, S: Speaker>(
         wipe: false,
         early: Vec::new(),
         turn: new_turn(),
+        warn_at: None,
         echo_turn: new_turn(),
         seen_turns: HashMap::new(),
         end: None,
@@ -1070,9 +1087,16 @@ async fn session<M: Mic, S: Speaker>(
     let ended: anyhow::Result<String> = async {
     loop {
         let floor_deadline = s.floor_deadline();
+        let warn_at = s.warn_at;
         let out = tokio::select! {
             _ = sleep_until(floor_deadline) => {
                 s.floor_timeout();
+                Vec::new()
+            }
+
+            _ = sleep_until(warn_at) => {
+                s.warn_at = None;
+                s.speaker.tone(Tone::TimeWarning);
                 Vec::new()
             }
 
@@ -1111,7 +1135,7 @@ async fn session<M: Mic, S: Speaker>(
 
             command = commands.recv() => {
                 match command {
-                    None | Some(Command::Quit) => return Ok("Logged out.".into()),
+                    None | Some(Command::Quit) => return Ok(LOGGED_OUT.into()),
                     Some(command) => s.command(command).await?,
                 }
             }
@@ -1263,12 +1287,14 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
 
     /// Says when contacts come online or go.
     fn presence_changed(&mut self) {
+        let (mut came, mut went) = (false, false);
         for c in self.vault.contacts.clone().into_iter().filter(|c| c.added) {
             let address = self.contact_address(&c.name);
             let online = c
                 .room_key()
                 .is_some_and(|k| self.here(&k.id()).contains(&address));
             if online && self.online.insert(address.clone()) {
+                came = true;
                 let status = self.statuses.get(&address).cloned().unwrap_or_default();
                 if status.availability == Availability::Available && status.message.is_empty() {
                     self.say(format!("{} is online.", c.name));
@@ -1276,8 +1302,16 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     self.say(format!("{} is {}.", c.name, describe_status(&status)));
                 }
             } else if !online && self.online.remove(&address) {
+                went = true;
                 self.say(format!("{} is offline.", c.name));
             }
+        }
+        // One sound for all who came or went at once (on logging in, say).
+        if came {
+            self.speaker.tone(Tone::ContactOnline);
+        }
+        if went {
+            self.speaker.tone(Tone::ContactOffline);
         }
         self.lists_changed();
     }
@@ -1454,6 +1488,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     secured: false,
                     warned: false,
                     clean: false,
+                    talk_limit: 0,
                     channel: None,
                 },
             );
@@ -2010,6 +2045,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
 
     /// Tells the user someone's keys changed.
     fn keys_changed(&mut self, name: &str, verified: bool) {
+        self.speaker.tone(Tone::KeysChanged);
         self.say(if verified {
             format!(
                 "Warning: {name}'s keys changed since you verified them. Their audio is held until you accept the new keys. Compare safety words with {name} first, in person or by phone."
@@ -2219,6 +2255,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         let key = heimdall_proto::to_b64(&invite.identity.identity_key);
         match self.contact(&name).cloned() {
             None => {
+                self.speaker.tone(Tone::Invitation);
                 self.say(format!(
                     "{name} added you as a contact. Add {name} back to talk to each other."
                 ));
@@ -2269,6 +2306,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 {
                     out.push(room(RoomRequest::Close { room: mine }));
                 } else {
+                    self.speaker.tone(Tone::Invitation);
                     self.say(format!(
                         "{name} added you as a contact. Add {name} back to talk to each other."
                     ));
@@ -2325,6 +2363,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
 
     /// Our turn is over: nothing of it is left.
     fn turn_over(&mut self) {
+        self.warn_at = None;
         self.talk = Talk::Idle;
         self.held.clear();
         self.talk_to = None;
@@ -2558,6 +2597,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         self.talk = match was {
             Talk::Requesting => {
                 self.speaker.tone(Tone::Granted);
+                self.warn_at = self
+                    .turn_limit(&source)
+                    .map(|limit| tokio::time::Instant::now() + limit.saturating_sub(TIME_WARNING));
                 Talk::Talking
             }
             Talk::Releasing { granted: false } => Talk::Releasing { granted: true },
@@ -2577,6 +2619,17 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             self.turn_over();
         }
         out
+    }
+
+    /// How long a turn may be where `source` is, when it is long enough to
+    /// be worth a warning before the end.
+    fn turn_limit(&self, source: &Source) -> Option<Duration> {
+        let Source::Room(id) = source else {
+            return None;
+        };
+        let seconds = self.rooms.get(id)?.talk_limit;
+        let limit = Duration::from_secs(seconds.into());
+        (limit > 2 * TIME_WARNING).then_some(limit)
     }
 
     /// When to give up waiting for the floor, if we are waiting.
@@ -2619,7 +2672,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     fn cut_off(&mut self, reason: Option<String>) {
         self.mic.end_turn();
         if self.talk != Talk::Idle {
-            self.speaker.tone(Tone::OwnEnd);
+            self.speaker.tone(Tone::CutOff);
             self.emit(Event::Talking(false));
         }
         self.turn_over();
@@ -3200,6 +3253,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 if let Some(token) = device_token {
                     self.emit(Event::DeviceToken(token));
                 }
+                self.speaker.tone(Tone::Connected);
                 self.emit(Event::Connected {
                     name: name.clone(),
                     address,

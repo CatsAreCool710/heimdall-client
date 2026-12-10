@@ -17,6 +17,7 @@ use heimdall_core::engine::{
 };
 use heimdall_core::links;
 use heimdall_core::logs;
+use heimdall_core::sounds;
 mod speech;
 mod talk_key;
 
@@ -66,6 +67,7 @@ const ID_CH_ADMIN: i32 = 1037;
 const ID_CH_UNADMIN: i32 = 1038;
 const ID_CH_SERVERS: i32 = 1039;
 const ID_TALK_KEY: i32 = 1040;
+const ID_SOUNDS: i32 = 1041;
 const ID_LOG_OFF: i32 = 1025;
 const ID_LOG_NORMAL: i32 = 1026;
 const ID_LOG_DETAILED: i32 = 1027;
@@ -1061,6 +1063,7 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
             a.speech.enabled = on;
         }
         ID_TALK_KEY => choose_talk_key(app),
+        ID_SOUNDS => choose_sounds(app),
         ID_KEYS => {
             let help = format!(
                 "Hold {}, to talk to the selected conversation, and let go to stop. Options, Talk key changes it.\n{KEYS_HELP}",
@@ -1375,6 +1378,74 @@ fn choose_talk_key(app: &Shared) {
     a.say(&format!("The talk key is now {name}."));
 }
 
+/// Options, Sounds: choose a sound pack, play the sounds, make a pack.
+fn choose_sounds(app: &Shared) {
+    let frame = app.borrow().w.frame;
+    let packs = sounds::packs();
+    let current = sounds::current();
+    let mut choices = vec!["Built-in sounds".to_string()];
+    choices.extend(packs.iter().map(|p| format!("Sound pack: {p}")));
+    let play = choices.len();
+    choices.push("Play every sound in turn".into());
+    choices.push("Make a new pack from the built-in sounds...".into());
+    choices.push("Open the sound packs folder".into());
+    let selected = current
+        .as_ref()
+        .and_then(|c| packs.iter().position(|p| p == c))
+        .map_or(0, |i| i + 1);
+    let question = format!(
+        "Sounds now: {}. A sound pack is a folder of sound files, one per event; the built-in sound plays for any it leaves out.",
+        current.as_deref().unwrap_or("built in")
+    );
+    let Some(index) = choose(&frame, &question, "Sounds", &choices, selected) else {
+        return;
+    };
+    let said = if index == 0 {
+        match sounds::choose(None) {
+            Ok(p) => sounds::chosen_text(None, &p),
+            Err(e) => format!("Could not change the sounds: {e:#}."),
+        }
+    } else if index < play {
+        let name = &packs[index - 1];
+        match sounds::choose(Some(name)) {
+            Ok(p) => sounds::chosen_text(Some(name), &p),
+            Err(e) => format!("Could not use {name}: {e:#}."),
+        }
+    } else if index == play {
+        sounds::command("play")
+    } else if index == play + 1 {
+        let Some(name) = ask_with(
+            &frame,
+            "A name for the new sound pack. It starts as a copy of the built-in sounds, as WAV files to replace with your own.",
+            "New sound pack",
+            "My sounds",
+        )
+        .filter(|n| !n.is_empty()) else {
+            return;
+        };
+        let said = sounds::command(&format!("new {name}"));
+        if let Some(dir) = sounds::sounds_dir().map(|d| d.join(&name))
+            && dir.is_dir()
+        {
+            let _ = webbrowser::open(&dir.to_string_lossy());
+        }
+        said
+    } else {
+        match sounds::sounds_dir() {
+            Some(dir) => {
+                let _ = links::create_private_dir(&dir);
+                if webbrowser::open(&dir.to_string_lossy()).is_err() {
+                    format!("Sound packs are in {}.", dir.display())
+                } else {
+                    return;
+                }
+            }
+            None => "There is no folder for sound packs on this computer.".into(),
+        }
+    };
+    app.borrow_mut().say(&said);
+}
+
 /// Ticks the diagnostic log level in the Options menu.
 fn check_log_level(frame: &Frame) {
     if let Some(bar) = frame.get_menu_bar() {
@@ -1540,6 +1611,11 @@ fn build_menus(frame: &Frame, speak: bool, admin: bool, status: &Status) {
             ID_TALK_KEY,
             "&Talk key...",
             "Choose the key you hold to talk",
+        )
+        .append_item(
+            ID_SOUNDS,
+            "S&ounds...",
+            "Choose a sound pack, play the sounds or make your own pack",
         )
         .append_separator()
         .append_check_item(ID_LOG_OFF, "Diagnostic log &off", "Keep no log")
@@ -1808,6 +1884,7 @@ fn main() {
             &config.read_string("log_level", "normal"),
         ));
         let speak = config.read_bool("speak", Speech::screen_reader_running());
+        let sound_problems = sounds::restore();
         let talk_key = talk_key::from_saved(config.read_long("talk_key", talk_key::DEFAULT as i64));
 
         let frame = Frame::builder()
@@ -1943,6 +2020,9 @@ fn main() {
             link_login: false,
         }));
         APP.with(|a| *a.borrow_mut() = Rc::downgrade(&app));
+        for problem in sound_problems {
+            app.borrow_mut().say(&problem);
+        }
 
         // Engine events and links from other copies, on the UI thread.
         let (links_tx, links_rx) = mpsc::channel::<String>();

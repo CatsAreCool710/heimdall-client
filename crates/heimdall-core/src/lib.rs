@@ -9,4 +9,5 @@ pub mod engine;
 pub mod links;
 pub mod logs;
 pub mod oauth;
+pub mod sounds;
 pub mod transport;

@@ -14,7 +14,7 @@ use clap::Parser;
 use heimdall_core::engine::{
     self, Command, Event, Handle, Login, Secret, describe_status, printable,
 };
-use heimdall_core::{links, logs};
+use heimdall_core::{links, logs, sounds};
 use heimdall_proto::{AdminRequest, ClientMessage, Target, is_echo};
 use rustyline::error::ReadlineError;
 use rustyline::{
@@ -176,6 +176,9 @@ pub fn main() -> ExitCode {
     let args = Args::parse();
     let mut saved = Saved::load();
     logs::init(logs::Level::from_name(&saved.log));
+    for problem in sounds::restore() {
+        eprintln!("{}", printable(&problem));
+    }
     match run(args, &mut saved) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -331,6 +334,7 @@ fn run(args: Args, saved: &mut Saved) -> anyhow::Result<()> {
                 }
                 Input::List => list(&state.lock()),
                 Input::Help => println!("{HELP}"),
+                Input::Sounds(arg) => println!("{}", printable(&sounds::command(&arg))),
                 Input::Say(text) => println!("{}", printable(&text)),
                 Input::Engine(command) => {
                     if state.lock().connected {

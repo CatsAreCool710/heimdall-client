@@ -77,6 +77,8 @@ pub enum Input {
     /// Ask the server for its admin state and show it.
     AdminShow,
     Log(heimdall_core::logs::Level),
+    /// The sounds command, with what followed it.
+    Sounds(String),
     /// Log out for good on this computer.
     Logout,
     Login,
@@ -101,6 +103,7 @@ Contacts: words NAME shows the safety words; verify NAME, unverify NAME; accept 
 Devices and keys: link CODE links a new device. recovery makes a new recovery key. recover WORDS restores keys on an unlinked device. startover makes new keys on an unlinked device. changekeys shuts out every other device.
 Channel admins: mod [CHANNEL] show, limit SECONDS, kick NAME, ban NAME, unban NAME, admin NAME, unadmin NAME, servers open, servers allow DOMAIN..., servers block DOMAIN....
 Server admins: admin shows sign-ups and accounts. signups closed, approval or open. approve NAME, reject NAME, disable NAME, enable NAME.
+Sounds: sounds lists the sound packs. sounds NAME uses one; sounds built-in goes back to the built-in sounds. sounds new NAME makes a pack from the built-in sounds, to change. sounds play plays them all.
 Other: log off, normal or detailed. login after a disconnect. logout forgets this computer's login and its keys for the account, after asking. quit, or F10.";
 
 /// Reads one line.
@@ -119,6 +122,7 @@ pub fn parse(line: &str, ctx: &Context) -> Input {
         "help" | "h" | "?" => Input::Help,
         "quit" | "exit" | "q" => Input::Quit,
         "login" => Input::Login,
+        "sounds" | "sound" => Input::Sounds(rest.to_string()),
         "logout" => Input::Logout,
         "go" | "g" => match find(rest, ctx.items) {
             Ok(item) => Input::Go(item.target()),

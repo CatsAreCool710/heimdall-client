@@ -355,7 +355,9 @@ impl StreamDecoder {
 // Playback
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
+/// A sound the app plays for something that happened. Each can come from
+/// a sound pack (see [`crate::sounds`]); the built-in ones are beeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tone {
     /// Someone else started talking.
     IncomingStart,
@@ -367,10 +369,109 @@ pub enum Tone {
     OwnEnd,
     /// Someone else has the floor.
     Busy,
+    /// Logged in and connected.
+    Connected,
+    /// The connection was lost, or the server ended the session.
+    ConnectionLost,
+    /// One or more contacts came online.
+    ContactOnline,
+    /// One or more contacts went offline.
+    ContactOffline,
+    /// The server ended your turn: its time limit, an admin taking over,
+    /// or the conversation going away.
+    CutOff,
+    /// A few seconds of your turn are left.
+    TimeWarning,
+    /// Someone added you as a contact, or made you a channel admin.
+    Invitation,
+    /// A contact's keys changed.
+    KeysChanged,
 }
 
-/// The most tones waiting to play, in seconds.
-const MAX_TONES_SECONDS: usize = 2;
+impl Tone {
+    /// Every sound, in the order they are listed to the user.
+    pub const ALL: [Tone; 13] = [
+        Tone::Granted,
+        Tone::OwnEnd,
+        Tone::Busy,
+        Tone::CutOff,
+        Tone::TimeWarning,
+        Tone::IncomingStart,
+        Tone::IncomingEnd,
+        Tone::Connected,
+        Tone::ConnectionLost,
+        Tone::ContactOnline,
+        Tone::ContactOffline,
+        Tone::Invitation,
+        Tone::KeysChanged,
+    ];
+
+    /// Its file name in a sound pack, without the extension.
+    pub fn name(self) -> &'static str {
+        match self {
+            Tone::IncomingStart => "incoming_start",
+            Tone::IncomingEnd => "incoming_end",
+            Tone::Granted => "granted",
+            Tone::OwnEnd => "own_end",
+            Tone::Busy => "busy",
+            Tone::Connected => "connected",
+            Tone::ConnectionLost => "connection_lost",
+            Tone::ContactOnline => "contact_online",
+            Tone::ContactOffline => "contact_offline",
+            Tone::CutOff => "cut_off",
+            Tone::TimeWarning => "time_warning",
+            Tone::Invitation => "invitation",
+            Tone::KeysChanged => "keys_changed",
+        }
+    }
+
+    /// When it plays, for the user.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Tone::IncomingStart => "Someone starts talking",
+            Tone::IncomingEnd => "Someone stops talking",
+            Tone::Granted => "You can talk",
+            Tone::OwnEnd => "You stop talking",
+            Tone::Busy => "You cannot talk: someone else is, or it was refused",
+            Tone::Connected => "Logged in",
+            Tone::ConnectionLost => "The connection is lost or the session ends",
+            Tone::ContactOnline => "A contact comes online",
+            Tone::ContactOffline => "A contact goes offline",
+            Tone::CutOff => "Your turn is ended for you: time limit, admin or room",
+            Tone::TimeWarning => "Five seconds of your turn are left",
+            Tone::Invitation => "Someone adds you as a contact or makes you an admin",
+            Tone::KeysChanged => "A contact's keys changed",
+        }
+    }
+}
+
+/// Plays sounds one after another on speakers of their own, to try out a
+/// sound pack. Returns at once.
+pub fn preview(tones: Vec<Tone>) {
+    let spawned = std::thread::Builder::new()
+        .name("sound preview".into())
+        .spawn(move || {
+            let playback = match Playback::start() {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!("no speakers to preview sounds: {e:#}");
+                    return;
+                }
+            };
+            for tone in tones {
+                let len = crate::sounds::samples(tone, playback.rate).len() as u64;
+                playback.tone(tone);
+                let ms = len * 1000 / u64::from(playback.rate.max(1));
+                std::thread::sleep(std::time::Duration::from_millis(ms + 400));
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!("could not preview sounds: {e}");
+    }
+}
+
+/// The most sound waiting to play, in seconds.
+const MAX_TONES_SECONDS: usize = 4;
 
 /// One incoming talk turn's audio.
 struct VoiceStream {
@@ -484,7 +585,7 @@ impl Playback {
 
     /// The incoming talk turn ended: play what is left, then the end tone.
     pub fn voice_ended(&self, stream: u32) {
-        let tone = make_tone(Tone::IncomingEnd, self.rate);
+        let tone = crate::sounds::samples(Tone::IncomingEnd, self.rate);
         let mut p = self.shared.lock();
         if let Some(v) = p.voices.get_mut(&stream) {
             v.samples.extend(tone);
@@ -494,7 +595,7 @@ impl Playback {
 
     /// Plays a tone right away, mixed over any voice.
     pub fn tone(&self, tone: Tone) {
-        let samples = make_tone(tone, self.rate);
+        let samples = crate::sounds::samples(tone, self.rate);
         let mut p = self.shared.lock();
         // A flood of turns starting cannot queue tones without end: past
         // a couple of seconds of them, more are skipped.
@@ -576,13 +677,41 @@ where
 
 /// Builds a tone as a list of (frequency in Hz, length in ms) beeps, with
 /// frequency 0 meaning a gap.
-fn make_tone(tone: Tone, rate: u32) -> Vec<f32> {
+pub(crate) fn make_tone(tone: Tone, rate: u32) -> Vec<f32> {
     let beeps: &[(f32, u32)] = match tone {
         Tone::IncomingStart => &[(880.0, 50), (1320.0, 70)],
         Tone::IncomingEnd => &[(1320.0, 50), (880.0, 70)],
         Tone::Granted => &[(1046.5, 90)],
         Tone::OwnEnd => &[(784.0, 60)],
         Tone::Busy => &[(420.0, 140), (0.0, 80), (420.0, 140)],
+        // A rising chord, and the same falling further.
+        Tone::Connected => &[(523.3, 60), (659.3, 60), (784.0, 100)],
+        Tone::ConnectionLost => &[(784.0, 60), (659.3, 60), (523.3, 60), (392.0, 140)],
+        // Two short notes apart, so they do not sound like someone talking.
+        Tone::ContactOnline => &[(740.0, 40), (0.0, 30), (987.8, 60)],
+        Tone::ContactOffline => &[(987.8, 40), (0.0, 30), (740.0, 60)],
+        Tone::CutOff => &[(784.0, 70), (0.0, 30), (523.3, 70), (0.0, 30), (392.0, 120)],
+        Tone::TimeWarning => &[
+            (1568.0, 40),
+            (0.0, 50),
+            (1568.0, 40),
+            (0.0, 50),
+            (1568.0, 40),
+        ],
+        Tone::Invitation => &[
+            (1318.5, 60),
+            (0.0, 30),
+            (1568.0, 60),
+            (0.0, 30),
+            (2093.0, 90),
+        ],
+        Tone::KeysChanged => &[
+            (330.0, 120),
+            (0.0, 40),
+            (330.0, 120),
+            (0.0, 40),
+            (262.0, 200),
+        ],
     };
     let mut out = Vec::new();
     for &(freq, ms) in beeps {
@@ -754,6 +883,12 @@ mod tests {
         let t = make_tone(Tone::Busy, 48_000);
         assert_eq!(t.len(), 48 * (140 + 80 + 140));
         assert!(t.iter().all(|s| s.abs() <= TONE_VOLUME));
+        // Every tone is short, so a few fit in the queue.
+        for tone in Tone::ALL {
+            let t = make_tone(tone, 48_000);
+            assert!(!t.is_empty() && t.len() <= 48_000, "{tone:?}");
+            assert!(t.iter().all(|s| s.abs() <= TONE_VOLUME), "{tone:?}");
+        }
     }
 
     #[test]

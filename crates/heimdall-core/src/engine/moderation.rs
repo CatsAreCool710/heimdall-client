@@ -166,6 +166,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         state: Option<ChannelState>,
         talk_limit: u32,
     ) -> Vec<Out> {
+        if let Some(r) = self.rooms.get_mut(id) {
+            r.talk_limit = talk_limit;
+        }
         let Some(Target::Channel(name)) = self.rooms.get(id).map(|r| r.conversation.clone()) else {
             return Vec::new();
         };
