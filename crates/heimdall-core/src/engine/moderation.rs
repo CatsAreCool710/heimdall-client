@@ -113,7 +113,7 @@ pub enum Moderate {
 }
 
 impl<M: Mic, S: Speaker> Session<'_, M, S> {
-    fn channel_id(&self, channel: &str) -> String {
+    pub(super) fn channel_id(&self, channel: &str) -> String {
         RoomKey::for_channel(channel, &self.domain).id()
     }
 
@@ -165,6 +165,17 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         let info = self.rooms.get(id)?.channel.as_ref()?;
         (info.admin_key.as_ref() == Some(&admin.public()))
             .then(|| admin.sign_action(challenge, id, action))
+    }
+
+    /// This device's admin signature deleting item `uid` of a channel for
+    /// everyone, which members check with the channel's admin key.
+    pub(super) fn removal_signature(&self, id: &str, uid: &str) -> Option<Vec<u8>> {
+        let Target::Channel(name) = &self.rooms.get(id)?.conversation else {
+            return None;
+        };
+        let admin = self.admin_of(name)?;
+        let info = self.rooms.get(id)?.channel.as_ref()?;
+        (info.admin_key.as_ref() == Some(&admin.public())).then(|| admin.sign_removal(id, uid))
     }
 
     /// A new channel: its admin key, kept until the server says it exists.

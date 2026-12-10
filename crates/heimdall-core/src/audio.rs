@@ -126,8 +126,9 @@ pub fn resample_all(from: u32, to: u32, input: &[f32]) -> Vec<f32> {
         Ok(out)
     })();
     result.unwrap_or_else(|e| {
+        // Heard at the wrong pitch rather than not at all.
         tracing::warn!("could not resample a sound: {e:#}");
-        Vec::new()
+        input.to_vec()
     })
 }
 

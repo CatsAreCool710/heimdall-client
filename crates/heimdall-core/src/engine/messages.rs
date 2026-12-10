@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use heimdall_e2ee::{Member, Turn};
+use heimdall_proto::Availability;
 use heimdall_proto::{
     MAX_HISTORY_BATCH, MAX_TEXT_CHARS, Retention, RoomRequest, StoredMessage, Target, TurnInfo,
     from_b64, to_b64,
@@ -18,10 +19,11 @@ use heimdall_proto::{
 use tokio::time::Instant;
 
 use super::{
-    Event, Mic, Note, Out, Session, SignedNote, Speaker, Stamped, one_line, room, unix_now,
+    Event, Mic, NOTE_FRESH_SECONDS, Note, Out, Session, SignedNote, Speaker, Stamped, one_line,
+    room, unix_now,
 };
 use crate::audio::Tone;
-use crate::history::{HistoryItem, ItemKind, NewContent, NewItem};
+use crate::history::{HistoryItem, ItemKind, Kept, NewContent, NewItem};
 
 /// The stream number stored turns play on: apart from rooms' and Echo's.
 pub(super) const REPLAY_STREAM: u32 = u32::MAX - 1;
@@ -41,6 +43,12 @@ pub(super) const MAX_RECORDED: usize = 60_000;
 const PAD: usize = 256;
 /// A message id longer than this is not one of ours.
 const MAX_UID: usize = 64;
+/// The longest past epochs' keys are kept for reading stored history,
+/// whatever the server says: text, then voice.
+const MOST_TEXT_DAYS: u32 = 90;
+const MOST_VOICE_HOURS: u32 = 7 * 24;
+/// How long to wait for a turn being downloaded.
+const DOWNLOAD_WAIT: Duration = Duration::from_secs(30);
 
 /// A stored turn being played.
 pub(super) struct Replay {
@@ -54,6 +62,8 @@ pub(super) struct Replay {
     started: bool,
     /// Go on to the next missed turn of the room afterwards.
     chain: bool,
+    /// While its audio is being downloaded: when it was asked for.
+    asked: Option<Instant>,
 }
 
 /// What a stored or live note said, once checked.
@@ -61,6 +71,20 @@ struct Checked {
     note: Note,
     member: Member,
     at: u64,
+}
+
+/// A message as opened: its id, its text, and who and when.
+enum Opened {
+    Text {
+        uid: String,
+        body: String,
+        checked: Checked,
+    },
+    Remove {
+        uid: String,
+        admin: Option<Vec<u8>>,
+        checked: Checked,
+    },
 }
 
 fn days(n: u32) -> Duration {
@@ -123,28 +147,88 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         })
     }
 
-    /// Opens a text message.
-    fn open_message(&mut self, id: &str, data: &[u8]) -> Option<(String, String, Checked)> {
-        let opened = self.keys.open_text(id, data).ok()?;
-        let checked = self.check_signed(id, &opened.payload, opened.sender?)?;
-        let Note::Text { id: uid, body } = &checked.note else {
-            return None;
+    /// Opens a message: live ones only with the keys live audio uses,
+    /// stored ones with keys kept for history too. One signed after its
+    /// epoch ended was made by someone who kept that epoch's keys, and one
+    /// signed before the server could have kept it is an old one sent
+    /// again: both are refused.
+    fn open_message(&mut self, id: &str, data: &[u8], live: bool) -> Option<Opened> {
+        let opened = if live {
+            self.keys.open_text(id, data).ok()?
+        } else {
+            self.keys.open_stored_text(id, data).ok()?
         };
-        if uid.is_empty() || uid.len() > MAX_UID {
+        let checked = self.check_signed(id, &opened.payload, opened.sender?)?;
+        if !self.in_window(checked.at, opened.ended, false) {
+            tracing::debug!("a message signed outside its epoch or the server's window");
             return None;
         }
-        Some((uid.clone(), one_line(body, MAX_TEXT_CHARS), checked))
+        match &checked.note {
+            Note::Text { id: uid, body } if !uid.is_empty() && uid.len() <= MAX_UID => {
+                Some(Opened::Text {
+                    uid: uid.clone(),
+                    body: one_line(body, MAX_TEXT_CHARS),
+                    checked,
+                })
+            }
+            Note::Remove { id: uid, admin } if !uid.is_empty() && uid.len() <= MAX_UID => {
+                Some(Opened::Remove {
+                    uid: uid.clone(),
+                    admin: admin.as_deref().and_then(from_b64),
+                    checked,
+                })
+            }
+            _ => None,
+        }
     }
 
-    /// Opens a stored turn's talk note: who talked, and the turn's id.
+    /// Whether a note signed at `at`, opened with keys of an epoch that
+    /// ended at `ended`, could be what it claims: signed before its epoch
+    /// was over, and recently enough that the server may still keep it.
+    fn in_window(&self, at: u64, ended: Option<i64>, voice: bool) -> bool {
+        let slack = NOTE_FRESH_SECONDS as i64;
+        let at = at as i64;
+        if ended.is_some_and(|ended| at > ended + slack) {
+            return false;
+        }
+        let r = self.server_retention;
+        let window = if voice {
+            hours(r.voice_hours.min(MOST_VOICE_HOURS))
+        } else {
+            days(r.text_days.min(MOST_TEXT_DAYS))
+        };
+        at + window.as_secs() as i64 + slack >= unix_now() as i64
+    }
+
+    /// Opens a stored turn's talk note: who talked, the turn's id and when.
     fn open_turn_note(&mut self, id: &str, epoch: u64, note: &[u8]) -> Option<(Member, Turn, u64)> {
         let opened = self.keys.open_stored_note(id, epoch, note)?;
         let checked = self.check_signed(id, &opened.payload, opened.sender?)?;
+        if !self.in_window(checked.at, opened.ended, true) {
+            tracing::debug!("a stored turn signed outside its epoch or the server's window");
+            return None;
+        }
         let Note::Talk { turn } = checked.note else {
             return None;
         };
         let turn: Turn = from_b64(&turn)?.try_into().ok()?;
         Some((checked.member, turn, checked.at))
+    }
+
+    /// When an item was sent, for the list: the sender's clock, but never
+    /// in the future, where it would stay the newest and outlive the rest.
+    fn sent_at(at: u64) -> i64 {
+        i64::try_from(at.min(unix_now())).unwrap_or(0)
+    }
+
+    /// Whether a sound and reading out are wanted for a conversation now:
+    /// not when busy, nor for another conversation while solo is on.
+    fn wants_alerts(&self, id: &str) -> bool {
+        let solo_elsewhere = self
+            .solo
+            .as_ref()
+            .is_some_and(|s| self.conversation_of(id).as_ref() != Some(s));
+        !solo_elsewhere && self.vault.status.availability != Availability::Busy
     }
 
     /// The token that deletes an item this device sent from the server's
@@ -183,21 +267,28 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
 
     /// Keeps an item and tells the UI. Returns it if it was new.
     fn keep(&mut self, id: &str, item: NewItem<'_>, live: bool) -> Option<HistoryItem> {
-        let kept = match self.history.add(item) {
-            Ok(kept) => kept?,
+        let (kept, new) = match self.history.add(item) {
+            Ok(Kept::New(item)) => (item, true),
+            Ok(Kept::Numbered(item)) => (item, false),
+            Ok(Kept::Copy) => return None,
             Err(e) => {
                 tracing::warn!("could not keep a history item: {e:#}");
                 return None;
             }
         };
+        self.item_changed(id, kept.clone(), live && new);
+        new.then_some(kept)
+    }
+
+    /// Tells the UI about an item, new or changed.
+    fn item_changed(&mut self, id: &str, item: HistoryItem, live: bool) {
         if let Some(conversation) = self.conversation_of(id) {
             self.emit(Event::Item {
                 conversation,
-                item: self.named(kept.clone()),
+                item: self.named(item),
                 live,
             });
         }
-        Some(kept)
     }
 
     /// Says how many turns wait to be played, per conversation.
@@ -216,8 +307,22 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     /// to open it are kept as long, and no longer.
     pub(super) fn server_history(&mut self, history: Retention) {
         self.server_retention = history;
-        self.keys
-            .keep_history_keys(days(history.text_days), hours(history.voice_hours));
+        self.keys.keep_history_keys(
+            days(history.text_days.min(MOST_TEXT_DAYS)),
+            hours(history.voice_hours.min(MOST_VOICE_HOURS)),
+        );
+    }
+
+    /// A conversation is gone from this device: so are its history and
+    /// the keys kept to read what the server stored of it.
+    pub(super) fn forget_history(&mut self, id: &str) {
+        if self.replay.as_ref().is_some_and(|r| r.room == id) {
+            self.stop_replay();
+        }
+        if let Err(e) = self.history.drop_room(id) {
+            tracing::warn!("deleting a conversation's history: {e:#}");
+        }
+        self.keys.drop_history_keys(id);
     }
 
     pub(super) fn announcement(&mut self, at: i64, text: String) {
@@ -283,6 +388,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         messages: Vec<StoredMessage>,
         more: bool,
     ) -> Vec<Out> {
+        let (before, _) = self.history.cursor(&id);
         let mut new = 0;
         let mut last = None;
         for m in messages {
@@ -291,6 +397,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 new += 1;
             }
         }
+        // Only forward: a server sending the same page again gets no more
+        // requests for it.
+        let last = last.filter(|l| *l > before);
         if let Some(last) = last {
             let _ = self.history.advance(&id, last, 0);
         }
@@ -314,7 +423,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     }
 
     /// A message, live (`live`) or from the server's store. Returns it if
-    /// it was new here.
+    /// it was new here, with whether it is new enough to announce.
     fn stored_message(
         &mut self,
         id: &str,
@@ -322,16 +431,30 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         data: &[u8],
         live: bool,
     ) -> Option<HistoryItem> {
-        let Some((uid, body, checked)) = self.open_message(id, data) else {
+        let Some(opened) = self.open_message(id, data, live) else {
             tracing::debug!(seq, "a message that does not open");
             return None;
         };
-        // Someone still in the group who should not be is not heard live.
-        if live && !self.policy(id).keep(&checked.member) {
+        let (uid, body, checked) = match opened {
+            Opened::Text { uid, body, checked } => (uid, body, checked),
+            Opened::Remove {
+                uid,
+                admin,
+                checked,
+            } => {
+                self.removal(id, &uid, admin.as_deref(), &checked.member);
+                return None;
+            }
+        };
+        // Someone in the group who should not be is not heard, live or
+        // stored.
+        if !self.policy(id).keep(&checked.member) {
             return None;
         }
+        // Sent again long after: kept, but not as news.
+        let live = live && checked.at.abs_diff(unix_now()) <= NOTE_FRESH_SECONDS;
         let own = checked.member.address == self.address;
-        let at = i64::try_from(checked.at).unwrap_or(0);
+        let at = Self::sent_at(checked.at);
         self.keep(
             id,
             NewItem {
@@ -352,20 +475,66 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         if !self.rooms.get(&id).is_some_and(|r| r.opened) {
             return;
         }
-        let Some(item) = self.stored_message(&id, seq, &data, true) else {
-            return;
-        };
+        let item = self.stored_message(&id, seq, &data, true);
         if seq > 0 && self.rooms.get(&id).is_some_and(|r| r.caught_up) {
             let _ = self.history.advance(&id, seq, 0);
         }
-        if !item.own {
+        if item.is_some_and(|i| !i.own && i.at.abs_diff(unix_now() as i64) <= NOTE_FRESH_SECONDS)
+            && self.wants_alerts(&id)
+        {
             self.speaker.tone(Tone::Message);
         }
     }
 
+    /// A signed note deleting a message or turn for everyone: done here
+    /// if its sender sent it, or a channel admin signed it.
+    fn removal(&mut self, id: &str, uid: &str, admin: Option<&[u8]>, by: &Member) {
+        let kept = self.history.by_uid(id, uid).ok().flatten();
+        let by_sender = kept.as_ref().is_some_and(|i| i.from == by.address);
+        let by_admin = admin.is_some_and(|sig| {
+            self.rooms
+                .get(id)
+                .and_then(|r| r.channel.as_ref())
+                .and_then(|c| c.admin_key.as_ref())
+                .is_some_and(|key| {
+                    heimdall_proto::keys::verify(
+                        key,
+                        &heimdall_proto::keys::item_removal_message(id, uid),
+                        sig,
+                    )
+                })
+        });
+        if !by_sender && !by_admin {
+            tracing::debug!("a deletion by someone who may not");
+            return;
+        }
+        let _ = self.history.forget(id, uid);
+        let Some(item) = kept else {
+            return;
+        };
+        let _ = self.history.remove(item.id);
+        if self.replay.as_ref().is_some_and(|r| r.item == item.id) {
+            self.stop_replay();
+        }
+        if let Some(conversation) = self.conversation_of(id) {
+            self.emit(Event::ItemRemoved {
+                conversation,
+                id: item.id,
+            });
+        }
+        if item.is_missed() {
+            self.missed_changed();
+        }
+    }
+
     /// Stored turns this device has not heard: they wait to be played.
-    pub(super) fn missed_turns(&mut self, id: String, turns: Vec<TurnInfo>) -> Vec<Out> {
-        let full = turns.len() >= MAX_HISTORY_BATCH as usize;
+    pub(super) fn missed_turns(
+        &mut self,
+        id: String,
+        turns: Vec<TurnInfo>,
+        more: bool,
+    ) -> Vec<Out> {
+        let (_, before) = self.history.cursor(&id);
         let mut new = 0;
         let mut last = None;
         for t in turns {
@@ -374,11 +543,14 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 new += 1;
             }
         }
+        let last = last.filter(|l| *l > before);
         if let Some(last) = last {
             let _ = self.history.advance(&id, 0, last);
         }
         if new > 0 {
-            self.speaker.tone(Tone::Missed);
+            if self.wants_alerts(&id) {
+                self.speaker.tone(Tone::Missed);
+            }
             if let Some(conversation) = self.conversation_of(&id) {
                 let name = super::target_name(&conversation).to_string();
                 self.say(match new {
@@ -388,7 +560,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             }
             self.missed_changed();
         }
-        match (full, last) {
+        match (more, last) {
             (true, Some(after)) => vec![room(RoomRequest::Missed { room: id, after })],
             _ => Vec::new(),
         }
@@ -398,9 +570,14 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     /// otherwise kept as missed. Returns the item if it is new here.
     fn stored_turn(&mut self, id: &str, t: &TurnInfo) -> Option<HistoryItem> {
         let (member, turn, at) = self.open_turn_note(id, t.epoch, &t.note)?;
+        if !self.policy(id).keep(&member) {
+            return None;
+        }
         let uid = to_b64(&turn);
         if self.history.has(id, &uid) {
-            let _ = self.history.set_seq(id, &uid, t.seq);
+            if let Ok(Some(item)) = self.history.number(id, &uid, t.seq) {
+                self.item_changed(id, item, false);
+            }
             return None;
         }
         let own = member.address == self.address;
@@ -409,7 +586,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             NewItem {
                 room: id,
                 seq: t.seq,
-                at: i64::try_from(at).unwrap_or(t.at),
+                at: Self::sent_at(at),
                 from: &member.address,
                 own,
                 uid: &uid,
@@ -458,7 +635,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             NewItem {
                 room: id,
                 seq: 0,
-                at: i64::try_from(at).unwrap_or(0),
+                at: Self::sent_at(at),
                 from,
                 own: from == self.address,
                 uid: &uid,
@@ -472,11 +649,23 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         );
     }
 
-    /// Someone removed a stored item, or it is gone.
+    /// The server deleted a stored item. A turn not downloaded can no
+    /// longer be played, so it goes; anything this device has a copy of
+    /// stays, unless its sender or an admin says otherwise in a signed note
+    /// (see [`Session::removal`]).
     pub(super) fn removed(&mut self, id: String, seq: u64) {
         let Ok(Some(item)) = self.history.by_seq(&id, seq) else {
             return;
         };
+        if !matches!(
+            item.kind,
+            ItemKind::Voice {
+                downloaded: false,
+                ..
+            }
+        ) {
+            return;
+        }
         let _ = self.history.remove(item.id);
         if self.replay.as_ref().is_some_and(|r| r.item == item.id) {
             self.stop_replay();
@@ -645,9 +834,11 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         let now = std::time::Instant::now();
         self.nudges
             .retain(|_, at| now.duration_since(*at) < NUDGE_QUIET);
-        if self.nudges.insert(member.address.clone(), now).is_some() {
+        // One ignored does not make the quiet time longer.
+        if self.nudges.contains_key(&member.address) {
             return;
         }
+        self.nudges.insert(member.address.clone(), now);
         if self.solo.as_ref().is_some_and(|s| *s != conversation) {
             return;
         }
@@ -712,13 +903,14 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             return Vec::new();
         }
         let mut out = Vec::new();
-        if everywhere && found.seq > 0 {
-            let token = found.own.then(|| self.deletion_token(&id, &found.uid));
-            let admin = if found.own {
+        if everywhere {
+            // Others' devices are told in a signed note: the sender's own, or
+            // with a channel admin's signature they can check.
+            let removal = if found.own {
                 None
             } else {
-                match self.admin_signature(&id, &format!("remove {}", found.seq)) {
-                    Some(sig) => Some(sig),
+                match self.removal_signature(&id, &found.uid) {
+                    Some(sig) => Some(to_b64(&sig)),
                     None => {
                         self.say(
                             "Only its sender, or a channel's admins, can delete it for everyone.",
@@ -727,12 +919,39 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     }
                 }
             };
-            out.push(room(RoomRequest::Remove {
-                room: id.clone(),
-                seq: found.seq,
-                admin,
-                token,
-            }));
+            let note = Note::Remove {
+                id: found.uid.clone(),
+                admin: removal,
+            };
+            match self
+                .signed_plain(&id, &note)
+                .and_then(|plain| self.keys.seal_text(&id, &plain).ok())
+            {
+                Some(data) => out.push(room(RoomRequest::Message {
+                    room: id.clone(),
+                    data,
+                    owner: None,
+                })),
+                None => {
+                    self.say(
+                        "Encryption for this conversation is not ready. Try again in a moment.",
+                    );
+                    return out;
+                }
+            }
+            // And the server deletes its copy.
+            if found.seq > 0 {
+                let token = found.own.then(|| self.deletion_token(&id, &found.uid));
+                let admin = (!found.own)
+                    .then(|| self.admin_signature(&id, &format!("remove {}", found.seq)))
+                    .flatten();
+                out.push(room(RoomRequest::Remove {
+                    room: id.clone(),
+                    seq: found.seq,
+                    admin,
+                    token,
+                }));
+            }
         }
         let _ = self.history.remove(item);
         if self.replay.as_ref().is_some_and(|r| r.item == item) {
@@ -765,6 +984,21 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     Some(t) => format!("Cleared the history of {}.", super::target_name(t)),
                     None => "Cleared the history of every conversation.".into(),
                 });
+                // Lists showing it are emptied.
+                let cleared: Vec<Target> = match &of {
+                    Some(t) => vec![t.clone()],
+                    None => self
+                        .rooms
+                        .values()
+                        .map(|r| r.conversation.clone())
+                        .collect(),
+                };
+                for conversation in cleared {
+                    self.emit(Event::History {
+                        conversation,
+                        items: Vec::new(),
+                    });
+                }
                 self.missed_changed();
             }
             Err(e) => self.say(format!("Could not clear the history: {e:#}")),
@@ -830,13 +1064,32 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
 
     /// Plays a stored turn, downloading it first if need be.
     fn play(&mut self, id: String, item: HistoryItem, chain: bool, paused: bool) -> Vec<Out> {
+        self.play_frames(id, item, chain, paused, None)
+    }
+
+    /// Plays a stored turn: `frames` if given (just downloaded), else those
+    /// kept here, else downloads them.
+    fn play_frames(
+        &mut self,
+        id: String,
+        item: HistoryItem,
+        chain: bool,
+        paused: bool,
+        fetched: Option<Vec<Vec<u8>>>,
+    ) -> Vec<Out> {
         let ItemKind::Voice { millis, .. } = item.kind else {
             return Vec::new();
         };
         self.stop_replay();
-        let frames = match self.history.frames(item.id) {
+        // Downloaded already: never asked for again from here.
+        let paused_download = fetched.is_some();
+        let kept = match fetched {
+            Some(frames) => Ok(Some(frames)),
+            None => self.history.frames(item.id),
+        };
+        let frames = match kept {
             Ok(Some(frames)) => frames,
-            _ if item.seq > 0 => {
+            _ if item.seq > 0 && !paused_download => {
                 self.say("Downloading the turn.");
                 self.replay = Some(Replay {
                     room: id.clone(),
@@ -846,6 +1099,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     next: Instant::now(),
                     started: false,
                     chain,
+                    asked: Some(Instant::now()),
                 });
                 self.downloading = Some((id.clone(), item.seq));
                 return vec![room(RoomRequest::FetchTurn {
@@ -874,6 +1128,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             next: Instant::now() + wait + LEAD,
             started: false,
             chain,
+            asked: None,
         });
         Vec::new()
     }
@@ -891,7 +1146,16 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             return Vec::new();
         }
         self.downloading = None;
-        let Some((member, turn, _)) = self.open_turn_note(&id, epoch, &note) else {
+        let Ok(Some(item)) = self.history.by_seq(&id, seq) else {
+            self.stop_replay();
+            return Vec::new();
+        };
+        // It must be the turn asked for: the same id and talker as the one
+        // listed, not another the server swapped in.
+        let Some((member, turn, _)) = self
+            .open_turn_note(&id, epoch, &note)
+            .filter(|(m, t, _)| to_b64(t) == item.uid && m.address == item.from)
+        else {
             self.say("That turn would not open.");
             self.stop_replay();
             return Vec::new();
@@ -907,22 +1171,22 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             })
             .map(|o| (o.counter, o.payload))
             .collect();
+        // In order, each frame once.
         opened.sort_by_key(|(n, _)| *n);
+        opened.dedup_by_key(|(n, _)| *n);
         let frames: Vec<Vec<u8>> = opened.into_iter().map(|(_, f)| f).collect();
-        let Ok(Some(item)) = self.history.by_seq(&id, seq) else {
-            return Vec::new();
-        };
         if frames.is_empty() {
             self.say("That turn would not open.");
             self.stop_replay();
             return Vec::new();
         }
-        let _ = self.history.set_frames(item.id, &frames);
+        if let Err(e) = self.history.set_frames(item.id, &frames) {
+            tracing::warn!("could not keep a downloaded turn: {e:#}");
+        }
         let chain = self.replay.as_ref().is_some_and(|r| r.chain);
-        if self.replay.as_ref().is_some_and(|r| r.item == item.id)
-            && let Ok(Some(item)) = self.history.item(item.id)
-        {
-            return self.play(id, item, chain, false);
+        if self.replay.as_ref().is_some_and(|r| r.item == item.id) {
+            let item = self.history.item(item.id).ok().flatten().unwrap_or(item);
+            return self.play_frames(id, item, chain, false, Some(frames));
         }
         Vec::new()
     }
@@ -939,9 +1203,13 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     /// When the replay next needs the engine.
     pub(super) fn replay_due(&self) -> Option<Instant> {
         let r = self.replay.as_ref()?;
-        if !r.started && r.frames.is_empty() {
-            // Waiting for its download.
-            return None;
+        if let Some(asked) = r.asked {
+            // Waiting for its download, but not for ever.
+            return Some(asked + DOWNLOAD_WAIT);
+        }
+        if r.frames.is_empty() {
+            // All sent to the speakers: done when the last is heard.
+            return Some(r.next);
         }
         Some(r.next.checked_sub(LEAD).unwrap_or(r.next))
     }
@@ -954,6 +1222,13 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             return Vec::new();
         };
         let now = Instant::now();
+        if let Some(asked) = r.asked {
+            if now >= asked + DOWNLOAD_WAIT {
+                self.stop_replay();
+                self.say("The turn did not come from the server.");
+            }
+            return Vec::new();
+        }
         if live {
             r.next = now + LEAD + FRAME;
             return Vec::new();

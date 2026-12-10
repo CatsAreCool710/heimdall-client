@@ -17,6 +17,26 @@ use zeroize::Zeroizing;
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
+/// How long the ids of deleted items are remembered: longer than any
+/// room's keys are kept for history, so no copy can come back after.
+const REMEMBER_REMOVED: i64 = 400 * 86_400;
+
+/// Sizes of text are kept rounded up to this, like the padding they were
+/// sent with.
+const SIZE_STEP: usize = 256;
+
+/// What [`History::add`] did.
+#[derive(Debug)]
+pub enum Kept {
+    /// A new item.
+    New(HistoryItem),
+    /// A copy of one kept already, which had no number from the server
+    /// and now has.
+    Numbered(HistoryItem),
+    /// A copy, or one deleted before: nothing changed.
+    Copy,
+}
+
 /// What one item is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ItemKind {
@@ -157,13 +177,23 @@ pub fn path_for(key_store: &Path) -> PathBuf {
 }
 
 /// Deletes a device's history file, as logging out for good does.
-pub fn destroy(key_store: &Path) {
+pub fn destroy(key_store: &Path) -> anyhow::Result<()> {
     let path = path_for(key_store);
     for end in ["", "-wal", "-shm"] {
         let mut file = path.clone().into_os_string();
         file.push(end);
-        let _ = std::fs::remove_file(file);
+        match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("deleting {}", file.display()));
+            }
+            _ => {}
+        }
     }
+    Ok(())
+}
+
+fn unix_now() -> i64 {
+    jiff::Timestamp::now().as_second()
 }
 
 /// Runs a database call from code that is not async, as the key store does.
@@ -174,8 +204,21 @@ fn block<F: std::future::Future>(task: F) -> F::Output {
 fn codec() -> LengthDelimitedCodec {
     LengthDelimitedCodec::builder()
         .length_field_length(4)
-        .max_frame_length(64 * 1024)
+        .max_frame_length(1 << 20)
         .new_codec()
+}
+
+/// What a sealed column is bound to: its room, its item and which column,
+/// so sealed values cannot be moved between items or columns.
+fn aad(room: &str, uid: &str, column: &str) -> Vec<u8> {
+    [
+        room.as_bytes(),
+        b"\0",
+        uid.as_bytes(),
+        b"\0",
+        column.as_bytes(),
+    ]
+    .concat()
 }
 
 fn pack(frames: &[Vec<u8>]) -> anyhow::Result<Vec<u8>> {
@@ -215,7 +258,9 @@ impl History {
                     .create_if_missing(true)
                     .journal_mode(SqliteJournalMode::Wal),
                 None => SqliteConnectOptions::new().in_memory(true),
-            };
+            }
+            // What is deleted is overwritten, not left in free pages.
+            .pragma("secure_delete", "ON");
             let mut conn = options
                 .connect()
                 .await
@@ -223,6 +268,11 @@ impl History {
             // Blocking in place: its future trips the compiler's check that
             // ours is `Send`.
             block(MIGRATOR.run(&mut conn))?;
+            block(
+                sqlx::query("DELETE FROM removed WHERE at < ?")
+                    .bind(unix_now() - REMEMBER_REMOVED)
+                    .execute(&mut conn),
+            )?;
             Ok(History {
                 conn,
                 cipher: XChaCha20Poly1305::new((&*key).into()),
@@ -235,49 +285,47 @@ impl History {
         self.limits = limits;
     }
 
-    fn seal(&self, room: &str, plain: &[u8]) -> anyhow::Result<Vec<u8>> {
+    /// Closes the file, waiting until it is, so it can be deleted.
+    pub async fn close(self) -> anyhow::Result<()> {
+        use sqlx::Connection;
+        Ok(self.conn.close().await?)
+    }
+
+    fn seal(&self, aad: &[u8], plain: &[u8]) -> anyhow::Result<Vec<u8>> {
         let nonce = XChaCha20Poly1305::generate_nonce(&mut chacha20poly1305::aead::OsRng);
         let sealed = self
             .cipher
-            .encrypt(
-                &nonce,
-                Payload {
-                    msg: plain,
-                    aad: room.as_bytes(),
-                },
-            )
+            .encrypt(&nonce, Payload { msg: plain, aad })
             .map_err(|_| anyhow::anyhow!("could not seal a history item"))?;
         Ok([nonce.as_slice(), &sealed].concat())
     }
 
-    fn open_sealed(&self, room: &str, sealed: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    fn open_sealed(&self, aad: &[u8], sealed: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
         if sealed.len() < 24 {
             return None;
         }
         let (nonce, rest) = sealed.split_at(24);
         self.cipher
-            .decrypt(
-                XNonce::from_slice(nonce),
-                Payload {
-                    msg: rest,
-                    aad: room.as_bytes(),
-                },
-            )
+            .decrypt(XNonce::from_slice(nonce), Payload { msg: rest, aad })
             .ok()
             .map(Zeroizing::new)
     }
 
-    /// Keeps an item, unless one with its uid is kept already. Returns it
-    /// as kept, or `None` for a copy.
-    pub fn add(&mut self, item: NewItem<'_>) -> anyhow::Result<Option<HistoryItem>> {
-        let who = self.seal(item.room, item.from.as_bytes())?;
+    /// Keeps an item, unless one with its uid is kept already or was
+    /// deleted.
+    pub fn add(&mut self, item: NewItem<'_>) -> anyhow::Result<Kept> {
+        if self.was_removed(item.room, item.uid) {
+            return Ok(Kept::Copy);
+        }
+        let who = self.seal(&aad(item.room, item.uid, "who"), item.from.as_bytes())?;
+        let body_aad = aad(item.room, item.uid, "body");
         let (kind, body, millis, heard, size) = match item.content {
             NewContent::Text(text) => (
                 0,
-                Some(self.seal(item.room, text.as_bytes())?),
+                Some(self.seal(&body_aad, text.as_bytes())?),
                 0,
                 true,
-                text.len(),
+                text.len().div_ceil(SIZE_STEP) * SIZE_STEP,
             ),
             NewContent::Voice {
                 millis,
@@ -285,7 +333,7 @@ impl History {
                 heard,
             } => {
                 let body = match frames {
-                    Some(frames) => Some(self.seal(item.room, &pack(frames)?)?),
+                    Some(frames) => Some(self.seal(&body_aad, &pack(frames)?)?),
                     None => None,
                 };
                 let size = body.as_ref().map_or(0, Vec::len);
@@ -312,35 +360,39 @@ impl History {
         )?;
         if done.rows_affected() == 0 {
             // Kept already: it may have its number from the server now.
-            if item.seq > 0 {
-                block(
-                    sqlx::query("UPDATE items SET seq = ? WHERE room = ? AND uid = ? AND seq = 0")
-                        .bind(item.seq as i64)
-                        .bind(item.room)
-                        .bind(item.uid)
-                        .execute(&mut self.conn),
-                )?;
-            }
-            return Ok(None);
+            return Ok(match self.number(item.room, item.uid, item.seq)? {
+                Some(item) => Kept::Numbered(item),
+                None => Kept::Copy,
+            });
         }
         let id = done.last_insert_rowid();
-        self.prune(item.room)?;
-        self.item(id)
+        self.prune(item.room, Some(id))?;
+        Ok(match self.item(id)? {
+            Some(item) => Kept::New(item),
+            None => Kept::Copy,
+        })
     }
 
-    /// Sets a turn's number from the server, by its uid. Returns the item.
-    pub fn set_seq(
+    /// Gives an item its number from the server, by its uid, if it has
+    /// none yet: a number is never changed, so the server cannot point one
+    /// item's number at another. Returns the item if it changed.
+    pub fn number(
         &mut self,
         room: &str,
         uid: &str,
         seq: u64,
     ) -> anyhow::Result<Option<HistoryItem>> {
+        if seq == 0 {
+            return Ok(None);
+        }
         let id: Option<i64> = block(
-            sqlx::query_scalar("UPDATE items SET seq = ? WHERE room = ? AND uid = ? RETURNING id")
-                .bind(seq as i64)
-                .bind(room)
-                .bind(uid)
-                .fetch_optional(&mut self.conn),
+            sqlx::query_scalar(
+                "UPDATE items SET seq = ? WHERE room = ? AND uid = ? AND seq = 0 RETURNING id",
+            )
+            .bind(seq as i64)
+            .bind(room)
+            .bind(uid)
+            .fetch_optional(&mut self.conn),
         )?;
         match id {
             Some(id) => self.item(id),
@@ -348,10 +400,23 @@ impl History {
         }
     }
 
-    /// Whether an item with this uid is kept.
+    /// Whether an item with this uid is kept, or was deleted.
     pub fn has(&mut self, room: &str, uid: &str) -> bool {
+        self.was_removed(room, uid)
+            || block(
+                sqlx::query_scalar::<_, i64>("SELECT id FROM items WHERE room = ? AND uid = ?")
+                    .bind(room)
+                    .bind(uid)
+                    .fetch_optional(&mut self.conn),
+            )
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    fn was_removed(&mut self, room: &str, uid: &str) -> bool {
         block(
-            sqlx::query_scalar::<_, i64>("SELECT id FROM items WHERE room = ? AND uid = ?")
+            sqlx::query_scalar::<_, i64>("SELECT at FROM removed WHERE room = ? AND uid = ?")
                 .bind(room)
                 .bind(uid)
                 .fetch_optional(&mut self.conn),
@@ -361,20 +426,35 @@ impl History {
         .is_some()
     }
 
-    fn row_item(&self, row: &sqlx::sqlite::SqliteRow) -> HistoryItem {
+    /// The item kept by this uid, if any.
+    pub fn by_uid(&mut self, room: &str, uid: &str) -> anyhow::Result<Option<HistoryItem>> {
+        let row = block(
+            sqlx::query(&format!(
+                "SELECT {} FROM items WHERE room = ? AND uid = ?",
+                Self::COLUMNS
+            ))
+            .bind(room)
+            .bind(uid)
+            .fetch_optional(&mut self.conn),
+        )?;
+        Ok(row.and_then(|r| self.row_item(&r)))
+    }
+
+    /// An item as kept, or `None` if this device's key does not open it
+    /// (a history file from another install).
+    fn row_item(&self, row: &sqlx::sqlite::SqliteRow) -> Option<HistoryItem> {
         let room: String = row.get("room");
+        let uid: String = row.get("uid");
         let who: Vec<u8> = row.get("who");
         let from = self
-            .open_sealed(&room, &who)
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .unwrap_or_default();
+            .open_sealed(&aad(&room, &uid, "who"), &who)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())?;
         let body: Option<Vec<u8>> = row.get("body");
         let kind = if row.get::<i64, _>("kind") == 0 {
             ItemKind::Text {
                 text: body
-                    .and_then(|b| self.open_sealed(&room, &b))
-                    .map(|b| String::from_utf8_lossy(&b).into_owned())
-                    .unwrap_or_default(),
+                    .and_then(|b| self.open_sealed(&aad(&room, &uid, "body"), &b))
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())?,
             }
         } else {
             ItemKind::Voice {
@@ -383,17 +463,17 @@ impl History {
                 downloaded: body.is_some(),
             }
         };
-        HistoryItem {
+        Some(HistoryItem {
             id: row.get("id"),
             room,
             seq: row.get::<i64, _>("seq") as u64,
-            uid: row.get("uid"),
+            uid,
             at: row.get("at"),
             name: from.clone(),
             from,
             own: row.get("own"),
             kind,
-        }
+        })
     }
 
     const COLUMNS: &str = "id, room, seq, uid, at, kind, own, who, body, millis, heard";
@@ -404,11 +484,15 @@ impl History {
                 .bind(id)
                 .fetch_optional(&mut self.conn),
         )?;
-        Ok(row.map(|r| self.row_item(&r)))
+        Ok(row.and_then(|r| self.row_item(&r)))
     }
 
-    /// The item the server numbered `seq` in a room.
+    /// The item the server numbered `seq` in a room (never 0: those were
+    /// not stored there).
     pub fn by_seq(&mut self, room: &str, seq: u64) -> anyhow::Result<Option<HistoryItem>> {
+        if seq == 0 {
+            return Ok(None);
+        }
         let row = block(
             sqlx::query(&format!(
                 "SELECT {} FROM items WHERE room = ? AND seq = ?",
@@ -418,7 +502,7 @@ impl History {
             .bind(seq as i64)
             .fetch_optional(&mut self.conn),
         )?;
-        Ok(row.map(|r| self.row_item(&r)))
+        Ok(row.and_then(|r| self.row_item(&r)))
     }
 
     /// A room's newest `limit` items, oldest first.
@@ -433,7 +517,7 @@ impl History {
             .bind(i64::from(limit))
             .fetch_all(&mut self.conn),
         )?;
-        Ok(rows.iter().map(|r| self.row_item(r)).collect())
+        Ok(rows.iter().filter_map(|r| self.row_item(r)).collect())
     }
 
     /// The first turn not heard yet in a room after item `after`, oldest
@@ -449,7 +533,7 @@ impl History {
             .bind(after)
             .fetch_optional(&mut self.conn),
         )?;
-        Ok(row.map(|r| self.row_item(&r)))
+        Ok(row.and_then(|r| self.row_item(&r)))
     }
 
     /// Turns not heard yet, per room.
@@ -465,15 +549,15 @@ impl History {
 
     /// A turn's frames, if they are on this device.
     pub fn frames(&mut self, id: i64) -> anyhow::Result<Option<Vec<Vec<u8>>>> {
-        let row: Option<(String, Option<Vec<u8>>)> = block(
-            sqlx::query_as("SELECT room, body FROM items WHERE id = ? AND kind = 1")
+        let row: Option<(String, String, Option<Vec<u8>>)> = block(
+            sqlx::query_as("SELECT room, uid, body FROM items WHERE id = ? AND kind = 1")
                 .bind(id)
                 .fetch_optional(&mut self.conn),
         )?;
-        let Some((room, Some(body))) = row else {
+        let Some((room, uid, Some(body))) = row else {
             return Ok(None);
         };
-        match self.open_sealed(&room, &body) {
+        match self.open_sealed(&aad(&room, &uid, "body"), &body) {
             Some(plain) => Ok(Some(unpack(&plain)?)),
             None => Ok(None),
         }
@@ -484,7 +568,7 @@ impl History {
         let Some(item) = self.item(id)? else {
             return Ok(());
         };
-        let body = self.seal(&item.room, &pack(frames)?)?;
+        let body = self.seal(&aad(&item.room, &item.uid, "body"), &pack(frames)?)?;
         block(
             sqlx::query("UPDATE items SET body = ?, size = ? WHERE id = ?")
                 .bind(&body)
@@ -492,7 +576,8 @@ impl History {
                 .bind(id)
                 .execute(&mut self.conn),
         )?;
-        self.prune(&item.room)
+        // Not the one just downloaded: it is about to play.
+        self.prune(&item.room, Some(id))
     }
 
     pub fn set_heard(&mut self, id: i64, heard: bool) -> anyhow::Result<()> {
@@ -505,17 +590,34 @@ impl History {
         Ok(())
     }
 
-    /// Deletes one item from this device.
+    /// Deletes one item from this device, and remembers its id so that a
+    /// copy sent again is not kept again.
     pub fn remove(&mut self, id: i64) -> anyhow::Result<()> {
-        block(
-            sqlx::query("DELETE FROM items WHERE id = ?")
+        let row: Option<(String, String)> = block(
+            sqlx::query_as("DELETE FROM items WHERE id = ? RETURNING room, uid")
                 .bind(id)
+                .fetch_optional(&mut self.conn),
+        )?;
+        if let Some((room, uid)) = row {
+            self.forget(&room, &uid)?;
+        }
+        Ok(())
+    }
+
+    /// Remembers that the item `uid` was deleted, kept here or not.
+    pub fn forget(&mut self, room: &str, uid: &str) -> anyhow::Result<()> {
+        block(
+            sqlx::query("INSERT OR REPLACE INTO removed (room, uid, at) VALUES (?, ?, ?)")
+                .bind(room)
+                .bind(uid)
+                .bind(unix_now())
                 .execute(&mut self.conn),
         )?;
         Ok(())
     }
 
-    /// Deletes a room's items, or every room's for `None`.
+    /// Deletes a room's items, or every room's for `None`. What the server
+    /// still keeps can be caught up on again.
     pub fn clear(&mut self, room: Option<&str>) -> anyhow::Result<()> {
         match room {
             Some(room) => block(
@@ -569,9 +671,22 @@ impl History {
         Ok(())
     }
 
+    /// A room is gone from this device: its items, cursors and what was
+    /// deleted in it.
+    pub fn drop_room(&mut self, room: &str) -> anyhow::Result<()> {
+        for table in ["items", "cursors", "removed"] {
+            block(
+                sqlx::query(&format!("DELETE FROM {table} WHERE room = ?"))
+                    .bind(room)
+                    .execute(&mut self.conn),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Deletes what a room keeps beyond the limits, oldest first, and voice
-    /// beyond the total size.
-    fn prune(&mut self, room: &str) -> anyhow::Result<()> {
+    /// beyond the total size, sparing item `spare`.
+    fn prune(&mut self, room: &str, spare: Option<i64>) -> anyhow::Result<()> {
         for (kind, most) in [(0, self.limits.texts), (1, self.limits.turns)] {
             block(
                 sqlx::query(
@@ -595,8 +710,10 @@ impl History {
             // The oldest voice first: drop its audio, keep that it was.
             let oldest: Vec<(i64, i64)> = block(
                 sqlx::query_as(
-                    "SELECT id, size FROM items WHERE kind = 1 AND body IS NOT NULL ORDER BY at, id",
+                    "SELECT id, size FROM items WHERE kind = 1 AND body IS NOT NULL AND id != ?
+                     ORDER BY at, id",
                 )
+                .bind(spare.unwrap_or(-1))
                 .fetch_all(&mut self.conn),
             )?;
             let mut over = over;
@@ -639,10 +756,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn items_are_kept_once_sealed_and_listed_in_order() {
         let mut h = open().await;
-        let a = h.add(text("r", "a", 20, "second")).unwrap().unwrap();
-        h.add(text("r", "b", 10, "first")).unwrap().unwrap();
+        let Kept::New(a) = h.add(text("r", "a", 20, "second")).unwrap() else {
+            panic!()
+        };
+        h.add(text("r", "b", 10, "first")).unwrap();
         assert!(
-            h.add(text("r", "a", 20, "again")).unwrap().is_none(),
+            matches!(h.add(text("r", "a", 20, "again")).unwrap(), Kept::Copy),
             "a copy"
         );
         let items = h.items("r", 10).unwrap();
@@ -666,14 +785,24 @@ mod tests {
         // A copy with a number from the server gives the kept one its number.
         let mut again = text("r", "a", 20, "second");
         again.seq = 9;
-        h.add(again).unwrap();
+        assert!(matches!(h.add(again).unwrap(), Kept::Numbered(_)));
         assert_eq!(h.by_seq("r", 9).unwrap().unwrap().id, a.id);
+        // But never another: the server cannot move a number.
+        assert!(h.number("r", "a", 12).unwrap().is_none());
+        assert!(h.by_seq("r", 0).unwrap().is_none());
+        // Deleted, it is not kept again when the server sends it again.
+        h.remove(a.id).unwrap();
+        assert!(matches!(
+            h.add(text("r", "a", 20, "second")).unwrap(),
+            Kept::Copy
+        ));
+        assert!(h.has("r", "a"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn turns_are_missed_until_played_and_their_audio_kept() {
         let mut h = open().await;
-        let turn = h
+        let Kept::New(turn) = h
             .add(NewItem {
                 room: "r",
                 seq: 3,
@@ -688,7 +817,9 @@ mod tests {
                 },
             })
             .unwrap()
-            .unwrap();
+        else {
+            panic!()
+        };
         assert!(turn.is_missed());
         assert_eq!(h.missed_counts().unwrap(), [("r".to_string(), 1)]);
         assert_eq!(h.next_missed("r", 0).unwrap().unwrap().id, turn.id);
@@ -735,13 +866,24 @@ mod tests {
             h.add(text("r", "a", 1, "secret")).unwrap();
         }
         let mut other = History::open(Some(path), [2; 32]).await.unwrap();
-        let items = other.items("r", 10).unwrap();
-        assert_eq!(
-            items[0].kind,
-            ItemKind::Text {
-                text: String::new()
-            }
-        );
-        assert_eq!(items[0].from, "");
+        assert!(other.items("r", 10).unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sealed_values_stay_with_their_item() {
+        let mut h = open().await;
+        h.add(text("r", "a", 1, "one")).unwrap();
+        h.add(text("r", "b", 2, "two")).unwrap();
+        // Someone with the file swaps the bodies: neither opens.
+        block(
+            sqlx::query(
+                "UPDATE items SET body = (SELECT body FROM items WHERE uid = 'b') WHERE uid = 'a'",
+            )
+            .execute(&mut h.conn),
+        )
+        .unwrap();
+        let items = h.items("r", 10).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].uid, "b");
     }
 }

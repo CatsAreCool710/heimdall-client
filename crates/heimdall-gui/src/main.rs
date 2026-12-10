@@ -106,7 +106,7 @@ Ctrl+N makes a new channel. Ctrl+Shift+A adds an existing channel. Ctrl+K adds a
 Ctrl+D removes the selected conversation. Ctrl+W says who is online in the selected channel.\n\
 Ctrl+Shift+V shows the safety words to compare with the selected contact, to verify them.\n\
 Ctrl+M writes a message to the selected conversation. Ctrl+G nudges the selected contact, or the selected channel for its admins.\n\
-Ctrl+P plays the missed turns of the selected conversation; Ctrl+Shift+P plays the last one again. Ctrl+Shift+R reads the newest unread message.\n\
+Ctrl+P plays the missed turns of the selected conversation; Ctrl+Shift+P plays the last one again; Ctrl+Shift+X stops playing. Ctrl+Shift+R reads the newest unread message.\n\
 The history list below the conversations shows what this computer kept of the selected one. Enter plays a turn or replies to a message, Escape stops playing, and the Applications key or Shift+F10 opens its menu.\n\
 Ctrl+Shift+L links a new device to your account, with the code it shows.\n\
 Ctrl+1, Ctrl+2 and Ctrl+3 set your status to available, away or busy. Ctrl+Shift+M sets a status message.\n\
@@ -2043,7 +2043,11 @@ fn build_menus(
             "Play the last turn &again\tCtrl+Shift+P",
             "Play the last turn played again",
         )
-        .append_item(ID_STOP_PLAYING, "Stop pla&ying", "Stop playing a turn")
+        .append_item(
+            ID_STOP_PLAYING,
+            "Stop pla&ying\tCtrl+Shift+X",
+            "Stop playing a turn",
+        )
         .append_item(
             ID_READ_UNREAD,
             "&Read the newest unread message\tCtrl+Shift+R",
@@ -2547,7 +2551,7 @@ fn main() {
         let history = labelled(
             &main_page,
             &ms,
-            "&History of the selected conversation",
+            "Histor&y of the selected conversation",
             |p| ListBox::builder(p).build(),
             2,
         );

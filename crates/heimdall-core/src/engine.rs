@@ -679,6 +679,14 @@ enum Note {
     Text { id: String, body: String },
     /// Get the others' attention.
     Nudge,
+    /// Delete a message or turn (`id`, its own id) for everyone: sent by
+    /// its sender, or by a channel admin with `admin`, a signature with the
+    /// channel's admin key. The server's word alone deletes nothing here.
+    Remove {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admin: Option<String>,
+    },
 }
 
 /// A note as sealed: its body, stamped with the time, and the sending
@@ -1311,7 +1319,9 @@ async fn session<M: Mic, S: Speaker>(
     // Not waiting long on a server that has stopped answering.
     let _ = tokio::time::timeout(Duration::from_secs(3), link.close()).await;
     // The history file is closed before it may be deleted.
-    drop(s.history);
+    if let Err(e) = s.history.close().await {
+        tracing::warn!("closing the history: {e:#}");
+    }
     if s.wipe {
         // Logged out for good: this install's keys and history go too.
         s.keys
@@ -1319,7 +1329,7 @@ async fn session<M: Mic, S: Speaker>(
             .await
             .context("Deleting this device's encryption keys")?;
         if let Some(key_store) = &key_store {
-            crate::history::destroy(key_store);
+            crate::history::destroy(key_store).context("Deleting this device's history")?;
         }
     }
     ended
@@ -3352,6 +3362,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             }
             Command::AddContact(name) => self.add_contact(&name),
             Command::Remove(Target::Channel(name)) => {
+                let id = self.channel_id(&name);
+                self.forget_history(&id);
                 self.say(format!("Removed {name}."));
                 self.edit(move |v| v.channels.retain(|c| !c.eq_ignore_ascii_case(&name)))
             }
@@ -3363,6 +3375,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 let mut out = Vec::new();
                 if let Some(key) = self.contact(&name).and_then(SavedContact::room_key) {
                     let id = key.id();
+                    self.forget_history(&id);
                     let opened = self.rooms.get(&id).is_some_and(|r| r.opened);
                     // The server only closes a room this connection opened.
                     let open = match (&self.challenge, opened) {
@@ -3830,7 +3843,11 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 messages,
                 more,
             } => out.extend(self.history_page(id, messages, more)),
-            RoomEvent::Missed { room: id, turns } => out.extend(self.missed_turns(id, turns)),
+            RoomEvent::Missed {
+                room: id,
+                turns,
+                more,
+            } => out.extend(self.missed_turns(id, turns, more)),
             RoomEvent::Turn {
                 room: id,
                 seq,

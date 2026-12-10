@@ -296,14 +296,21 @@ fn status(rest: &str) -> Input {
     }))
 }
 
-/// `msg TEXT` for the chosen conversation, or `msg NAME: TEXT`.
+/// `msg TEXT` for the chosen conversation, or `msg NAME: TEXT`. The name
+/// must be a conversation's whole name, or a contact's without its server,
+/// so a message that starts "re:" does not go to someone called Rebecca.
 fn message(rest: &str, ctx: &Context) -> Input {
-    let (to, text) = match rest.split_once(':') {
-        Some((name, text)) if find(name, ctx.items).is_ok() => {
-            (find(name, ctx.items).map(Item::target), text.trim())
-        }
-        _ => (chosen("", ctx), rest),
-    };
+    let named = rest.split_once(':').and_then(|(name, text)| {
+        let item = ctx.items.iter().find(|i| {
+            let whole = i.name();
+            let local = whole.split('@').next().unwrap_or(whole);
+            [whole, local]
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(name.trim()))
+        })?;
+        Some((Ok(item.target()), text.trim()))
+    });
+    let (to, text) = named.unwrap_or_else(|| (chosen("", ctx), rest));
     if text.is_empty() {
         return Input::Say("Type msg followed by the message.".into());
     }
@@ -560,6 +567,14 @@ mod tests {
             Input::Engine(Command::SendMessage { to, text }) => {
                 assert_eq!(to, Target::Contact("Sam@example.org".into()));
                 assert_eq!(text, "hello");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Not a shortened name: that is part of the message.
+        match run("msg s: hi", Some(&current)) {
+            Input::Engine(Command::SendMessage { to, text }) => {
+                assert_eq!(to, current);
+                assert_eq!(text, "s: hi");
             }
             other => panic!("{other:?}"),
         }

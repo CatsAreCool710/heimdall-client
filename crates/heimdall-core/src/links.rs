@@ -150,12 +150,18 @@ pub fn data_dir() -> Option<PathBuf> {
     if let Some(dir) = portable_dir() {
         return Some(dir.to_path_buf());
     }
-    let name = if cfg!(windows) {
-        "Heimdall"
-    } else {
-        "heimdall"
-    };
-    dirs::data_dir().map(|d| d.join(name))
+    if cfg!(windows) {
+        // As the app has always found it, even if %APPDATA% was moved.
+        return std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(dirs::data_dir)
+            .map(|d| d.join("Heimdall"));
+    }
+    if cfg!(target_os = "macos") {
+        // Where earlier versions kept it, not ~/Library/Application Support.
+        return dirs::home_dir().map(|h| h.join(".local/share/heimdall"));
+    }
+    dirs::data_dir().map(|d| d.join("heimdall"))
 }
 
 /// A name for this device on the account page: the computer's name.

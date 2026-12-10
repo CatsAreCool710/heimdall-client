@@ -204,9 +204,12 @@ said.
   Enter plays a turn or replies to a message, Escape stops playing, and
   the Applications key or Shift+F10 opens its menu (copy, mark unheard,
   delete from this computer, delete for everyone, clear).
+  Deleting for everyone sends a signed note: other devices delete their
+  copy only if it comes from the sender or carries a channel admin's
+  signature, never on the server's word alone.
 - Ctrl+P plays the missed turns of the selected conversation one after
   another, downloading them from the server; live talk comes first.
-  Ctrl+Shift+P plays the last one again.
+  Ctrl+Shift+P plays the last one again; Ctrl+Shift+X stops playing.
 - Conversations, How long the server keeps history sets it for a contact
   (the shorter of your two choices counts); Clear history deletes what this
   computer kept.
