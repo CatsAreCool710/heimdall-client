@@ -574,6 +574,9 @@ struct Incoming {
     talker: Option<(String, String)>,
     /// The turn's id: only audio sealed for this turn opens.
     turn: Turn,
+    /// The first frame's authenticated counter: frames are put in order
+    /// by their counters from it, not by the server's numbers.
+    base: Option<u64>,
     /// A verified contact whose keys changed: not played until accepted.
     held: bool,
     /// Not heard (solo on another conversation): its audio is dropped.
@@ -1010,9 +1013,15 @@ async fn session<M: Mic, S: Speaker>(
 ) -> anyhow::Result<String> {
     let (url, quic) = connect_route(&login, events).await?;
     tracing::info!(key_store = ?login.key_store, username = %login.username, "opening keys");
-    let keys = Device::open(login.key_store.as_deref())
-        .await
-        .context("Could not open this device's encryption keys")?;
+    let keys = match Device::open(login.key_store.as_deref()).await {
+        Ok(keys) => keys,
+        Err(e) if e.downcast_ref::<heimdall_e2ee::KeyStoreInUse>().is_some() => {
+            anyhow::bail!(
+                "This account is open in another Heimdall app on this computer. Close that one first"
+            )
+        }
+        Err(e) => return Err(e.context("Could not open this device's encryption keys")),
+    };
     tracing::info!(
         device = keys.id(),
         bound_to = keys.address(),
@@ -1863,8 +1872,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     /// Opens a note from a room: who sent it, signed by their device and
     /// fresh, or `None`.
     fn open_note(&mut self, id: &str, sealed: &[u8]) -> Option<(Note, Member)> {
-        let (plain, member) = self.keys.decrypt(id, sealed).ok()?;
-        let member = member?;
+        let opened = self.keys.decrypt(id, sealed).ok()?;
+        let (plain, member) = (opened.payload, opened.sender?);
         let signed: SignedNote = serde_json::from_slice(&plain).ok()?;
         let signature = heimdall_proto::from_b64(&signed.signature)?;
         if !member.verify(id, signed.body.as_bytes(), &signature) {
@@ -2444,30 +2453,49 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             return;
         }
         let opened = match &incoming.source {
-            Source::Echo => self.echo.decrypt(&incoming.turn, &frame.payload),
+            // Only this device can seal Echo's frames: their numbers can
+            // stand.
+            Source::Echo => self
+                .echo
+                .decrypt(&incoming.turn, &frame.payload)
+                .map(|voice| (voice, frame.seq)),
             Source::Room(id) => match self.keys.decrypt_audio(id, &incoming.turn, &frame.payload) {
                 // Only the talker the turn's note named is played: another
                 // member cannot slip their audio into someone else's turn.
-                Ok((voice, Some(m)))
-                    if incoming
-                        .talker
-                        .as_ref()
-                        .is_some_and(|(a, d)| *a == m.address && *d == m.device) =>
+                Ok(o)
+                    if o.sender.as_ref().is_some_and(|m| {
+                        incoming
+                            .talker
+                            .as_ref()
+                            .is_some_and(|(a, d)| *a == m.address && *d == m.device)
+                    }) =>
                 {
-                    Ok(voice)
+                    // In order by the sealed counter, which the server
+                    // cannot change.
+                    let base = *incoming.base.get_or_insert(o.counter);
+                    let Some(seq) = o
+                        .counter
+                        .checked_sub(base)
+                        .and_then(|d| u32::try_from(d).ok())
+                    else {
+                        return;
+                    };
+                    Ok((o.payload, seq))
                 }
                 Ok(_) => {
                     tracing::debug!(stream = frame.stream, "a frame from someone not talking");
                     return;
                 }
-                Err(e) => Err(e),
+                // Late or repeated: datagrams can come out of order.
+                Err(heimdall_e2ee::OpenError::Replayed) => return,
+                Err(heimdall_e2ee::OpenError::Failed(e)) => Err(e),
             },
         };
         let stream = frame.stream;
         match opened {
-            Ok(voice) => {
+            Ok((voice, seq)) => {
                 incoming.frames += 1;
-                self.speaker.voice_frame(stream, frame.seq, &voice)
+                self.speaker.voice_frame(stream, seq, &voice)
             }
             Err(e) if !incoming.warned => {
                 tracing::warn!(stream, "a frame would not open: {e:#}");
@@ -2725,6 +2753,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 source,
                 talker,
                 turn,
+                base: None,
                 held,
                 ignored: false,
                 warned: false,
@@ -2763,6 +2792,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 talker,
                 // Its audio is dropped unopened.
                 turn: [0; TURN_LEN],
+                base: None,
                 held: false,
                 ignored: true,
                 warned: false,

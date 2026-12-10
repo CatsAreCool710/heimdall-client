@@ -1135,6 +1135,32 @@ async fn keys_carry_over_and_logging_out_deletes_them() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn one_account_s_keys_open_in_one_app_at_a_time() {
+    let server = start_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("kim.db");
+    let kim_login = || Login {
+        server: server.to_string(),
+        username: "Kim".into(),
+        secret: Secret::Password(PASSWORD.into()),
+        remember_as: None,
+        key_store: Some(store.clone()),
+    };
+    let mut kim = Client::start_with(kim_login());
+    kim.wait(|e| matches!(e, Event::Lists { .. })).await;
+    // A second app on the same keys is turned away, and says why.
+    let mut again = Client::start_with(kim_login());
+    again
+        .wait(|e| matches!(e, Event::Closed(why) if why.contains("open in another Heimdall app")))
+        .await;
+    // Once the first has closed, the keys open again.
+    kim.send(Command::Quit);
+    kim.wait(|e| matches!(e, Event::Closed(_))).await;
+    let mut kim = Client::start_with(kim_login());
+    kim.wait(|e| matches!(e, Event::Lists { .. })).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn logging_out_deletes_the_keys_when_the_server_ends_the_session() {
     let server = start_server().await;
     let dir = tempfile::tempdir().unwrap();

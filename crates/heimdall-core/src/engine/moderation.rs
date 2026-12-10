@@ -26,6 +26,9 @@ pub(super) struct ChannelInfo {
     /// and no newer ones are known here: a ban may be missing from them,
     /// so no audio goes to the channel until they come.
     pub missing: bool,
+    /// Where the next handover of the admin key goes in the channel's
+    /// chain, when the server's key is the one this device accepted.
+    pub next_handover: Option<heimdall_proto::moderation::NextHandover>,
 }
 
 /// A change to a channel's rules. Kept until the server takes it, so
@@ -208,6 +211,11 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 Some(known.clone())
             }
         };
+        let next_handover = state
+            .admin_key
+            .as_ref()
+            .filter(|k| admin_key.as_ref() == Some(*k))
+            .and_then(|_| state.next_handover(id));
         let rules = admin_key
             .as_ref()
             .zip(state.policy.as_ref())
@@ -259,6 +267,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 rules: rules.clone(),
                 talk_limit,
                 missing,
+                next_handover,
             });
         }
         if before.talk_limit != 0 && before.talk_limit != talk_limit {
@@ -585,11 +594,21 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     return self.lookup(&missing, true).into_iter().collect();
                 }
                 // A new key: the old one, which they hold, stops working.
+                // It goes next in the channel's chain of handovers.
+                let Some(at) = self
+                    .rooms
+                    .get(&id)
+                    .and_then(|r| r.channel.as_ref())
+                    .and_then(|c| c.next_handover)
+                else {
+                    self.say("Try again once the channel's state has arrived.");
+                    return Vec::new();
+                };
                 let next = ChannelAdmin::generate();
                 let mut out = vec![room(RoomRequest::SetAdminKey {
                     room: id.clone(),
                     key: next.public(),
-                    signature: admin.hand_over(&id, &next),
+                    signature: admin.hand_over(&id, &at, &next),
                 })];
                 let key = Self::channel_key(channel);
                 let (seed, public) = (to_b64(&next.to_bytes()), to_b64(&next.public()));
