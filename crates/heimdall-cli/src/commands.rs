@@ -1,0 +1,552 @@
+//! What the user types, turned into what to do. Kept apart from the
+//! terminal so it can be tested anywhere.
+
+use heimdall_core::engine::{Command, Moderate, describe_status};
+use heimdall_proto::moderation::Domains;
+use heimdall_proto::{
+    AdminRequest, Availability, ChannelInfo, ClientMessage, ContactInfo, SignupMode, Status,
+    Target, is_echo,
+};
+
+/// A row of the conversation list.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Item {
+    Channel(ChannelInfo),
+    Contact(ContactInfo),
+}
+
+impl Item {
+    pub fn name(&self) -> &str {
+        match self {
+            Item::Channel(c) => &c.name,
+            Item::Contact(c) => &c.name,
+        }
+    }
+
+    pub fn target(&self) -> Target {
+        match self {
+            Item::Channel(c) => Target::Channel(c.name.clone()),
+            Item::Contact(c) => Target::Contact(c.name.clone()),
+        }
+    }
+
+    /// How the row reads, as in the desktop app's list.
+    pub fn label(&self) -> String {
+        match self {
+            Item::Channel(c) => {
+                let online = match c.online {
+                    0 => "nobody online".to_string(),
+                    1 => "1 online".to_string(),
+                    n => format!("{n} online"),
+                };
+                format!("{}: channel, {online}", c.name)
+            }
+            Item::Contact(c) if is_echo(&c.name) => {
+                format!("{}: test contact, plays back what you say", c.name)
+            }
+            Item::Contact(c) => {
+                let state = if !c.mutual {
+                    "has not added you back".to_string()
+                } else if !c.online {
+                    "offline".to_string()
+                } else if c.status == Status::default() {
+                    "online".to_string()
+                } else {
+                    format!("online, {}", describe_status(&c.status))
+                };
+                let verified = if c.verified { ", verified" } else { "" };
+                format!("{}: contact, {state}{verified}", c.name)
+            }
+        }
+    }
+}
+
+/// What a line asks for.
+#[derive(Debug)]
+pub enum Input {
+    /// Start talking to the chosen conversation, or stop if talking.
+    Toggle,
+    Stop,
+    Go(Target),
+    List,
+    Help,
+    /// Straight to the engine.
+    Engine(Command),
+    /// To the engine once the user types yes to the question.
+    Confirm(Command, String),
+    /// Ask the server for its admin state and show it.
+    AdminShow,
+    Log(heimdall_core::logs::Level),
+    /// Log out for good on this computer.
+    Logout,
+    Login,
+    Quit,
+    /// Something to tell the user instead.
+    Say(String),
+}
+
+/// What a line is read against.
+pub struct Context<'a> {
+    pub items: &'a [Item],
+    pub current: Option<&'a Target>,
+}
+
+pub const HELP: &str = "\
+Talking: F1, or Enter on an empty line, starts talking to the chosen conversation; press again to stop. stop also stops.
+Conversations: list (or l) numbers them. go NAME or go NUMBER chooses one; a name can be shortened.
+  join CHANNEL, create CHANNEL, add CONTACT, remove [NAME], who [CHANNEL].
+  solo [NAME] hears only that conversation; solo off hears them all.
+Status: status available, status away [message], status busy [message].
+Contacts: words NAME shows the safety words; verify NAME, unverify NAME; accept NAME takes their new keys.
+Devices and keys: link CODE links a new device. recovery makes a new recovery key. recover WORDS restores keys on an unlinked device. startover makes new keys on an unlinked device. changekeys shuts out every other device.
+Channel admins: mod [CHANNEL] show, limit SECONDS, kick NAME, ban NAME, unban NAME, admin NAME, unadmin NAME, servers open, servers allow DOMAIN..., servers block DOMAIN....
+Server admins: admin shows sign-ups and accounts. signups closed, approval or open. approve NAME, reject NAME, disable NAME, enable NAME.
+Other: log off, normal or detailed. login after a disconnect. logout forgets this computer's login. quit, or F10.";
+
+/// Reads one line.
+pub fn parse(line: &str, ctx: &Context) -> Input {
+    let line = line.trim();
+    let (word, rest) = match line.split_once(char::is_whitespace) {
+        Some((w, r)) => (w, r.trim()),
+        None => (line, ""),
+    };
+    let word = word.to_lowercase();
+    let need = |what: &str| Input::Say(format!("Type {word} followed by {what}."));
+    match word.as_str() {
+        "" | "talk" | "t" => Input::Toggle,
+        "stop" | "s" => Input::Stop,
+        "list" | "l" | "ls" => Input::List,
+        "help" | "h" | "?" => Input::Help,
+        "quit" | "exit" | "q" => Input::Quit,
+        "login" => Input::Login,
+        "logout" => Input::Logout,
+        "go" | "g" => match find(rest, ctx.items) {
+            Ok(item) => Input::Go(item.target()),
+            Err(e) => Input::Say(e),
+        },
+        "join" if !rest.is_empty() => Input::Engine(Command::AddChannel(rest.to_string())),
+        "create" if !rest.is_empty() => Input::Engine(Command::CreateChannel(rest.to_string())),
+        "add" if !rest.is_empty() => Input::Engine(Command::AddContact(rest.to_string())),
+        "join" | "create" => need("the channel's name"),
+        "add" => need("their address"),
+        "remove" => match chosen(rest, ctx) {
+            Ok(Target::Contact(name)) => Input::Confirm(
+                Command::Remove(Target::Contact(name.clone())),
+                format!("Remove {name}? Your conversation is closed for both of you."),
+            ),
+            Ok(target) => Input::Engine(Command::Remove(target)),
+            Err(e) => Input::Say(e),
+        },
+        "who" => match channel(rest, ctx) {
+            Ok(name) => Input::Engine(Command::Who(name)),
+            Err(e) => Input::Say(e),
+        },
+        "solo" if rest.eq_ignore_ascii_case("off") => Input::Engine(Command::Solo(None)),
+        "solo" => match chosen(rest, ctx) {
+            Ok(target) => Input::Engine(Command::Solo(Some(target))),
+            Err(e) => Input::Say(e),
+        },
+        "status" | "back" => status(if word == "back" { "available" } else { rest }),
+        "words" | "verify" | "unverify" | "accept" => match contact(rest, ctx) {
+            Ok(name) => Input::Engine(match word.as_str() {
+                "words" => Command::SafetyWords(name),
+                "verify" => Command::SetVerified(name, true),
+                "unverify" => Command::SetVerified(name, false),
+                _ => Command::AcceptKeys(name),
+            }),
+            Err(e) => Input::Say(e),
+        },
+        "link" => {
+            let code: String = rest.chars().filter(|c| !c.is_whitespace()).collect();
+            if code.is_empty() {
+                need("the code the new device shows")
+            } else {
+                Input::Engine(Command::LinkDevice(code))
+            }
+        }
+        "recover" if !rest.is_empty() => Input::Engine(Command::Recover(
+            rest.split_whitespace().collect::<Vec<_>>().join(" "),
+        )),
+        "recover" => need("your twelve recovery words"),
+        "recovery" => Input::Confirm(
+            Command::SetUpRecovery,
+            "Make a new recovery key? The old one stops working.".into(),
+        ),
+        "startover" => Input::Confirm(
+            Command::StartOver,
+            "Start over with new keys? Your other devices must be linked again, and your saved contacts and channels are lost.".into(),
+        ),
+        "changekeys" => Input::Confirm(
+            Command::ChangeKeys,
+            "Change keys? Every other device is logged out and must be linked again; your lists are kept.".into(),
+        ),
+        "mod" => moderate(rest, ctx),
+        "admin" => Input::AdminShow,
+        "signups" => match SignupMode::parse(&rest.to_lowercase()) {
+            Some(mode) => admin(AdminRequest::SetSignups { mode }),
+            None => need("closed, approval or open"),
+        },
+        "approve" | "reject" | "disable" | "enable" if !rest.is_empty() => {
+            let name = rest.to_string();
+            admin(match word.as_str() {
+                "approve" => AdminRequest::Approve { name },
+                "reject" => AdminRequest::Reject { name },
+                "disable" => AdminRequest::Disable { name },
+                _ => AdminRequest::Enable { name },
+            })
+        }
+        "approve" | "reject" | "disable" | "enable" => need("the account's name"),
+        "log" => {
+            use heimdall_core::logs::Level;
+            match rest.to_lowercase().as_str() {
+                "off" => Input::Log(Level::Off),
+                "normal" => Input::Log(Level::Normal),
+                "detailed" => Input::Log(Level::Detailed),
+                _ => need("off, normal or detailed"),
+            }
+        }
+        _ => Input::Say(format!("No command {word}. Type help for the list.")),
+    }
+}
+
+fn admin(request: AdminRequest) -> Input {
+    Input::Engine(Command::Send(ClientMessage::Admin(request)))
+}
+
+fn status(rest: &str) -> Input {
+    let (word, message) = match rest.split_once(char::is_whitespace) {
+        Some((w, m)) => (w, m.trim()),
+        None => (rest, ""),
+    };
+    let availability = match word.to_lowercase().as_str() {
+        "available" | "online" | "here" => Availability::Available,
+        "away" => Availability::Away,
+        "busy" | "dnd" => Availability::Busy,
+        _ => {
+            return Input::Say(
+                "Type status followed by available, away or busy, and a message if you like."
+                    .into(),
+            );
+        }
+    };
+    Input::Engine(Command::SetStatus(Status {
+        availability,
+        message: message.to_string(),
+    }))
+}
+
+/// A channel admin's command: `mod [CHANNEL] WHAT [ARGS]`.
+fn moderate(rest: &str, ctx: &Context) -> Input {
+    const WHATS: [&str; 9] = [
+        "show", "limit", "kick", "ban", "unban", "admin", "unadmin", "servers", "rules",
+    ];
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    // The channel can be left out for the chosen one.
+    let (channel_name, args) = match words.first() {
+        Some(w) if WHATS.contains(&w.to_lowercase().as_str()) => (None, &words[..]),
+        Some(w) => (Some(*w), &words[1..]),
+        None => (None, &words[..]),
+    };
+    let channel = match channel(channel_name.unwrap_or(""), ctx) {
+        Ok(c) => c,
+        Err(e) => return Input::Say(e),
+    };
+    let Some(what) = args.first().map(|w| w.to_lowercase()) else {
+        return Input::Say("Type mod, the channel if it is not the chosen one, and what to do: show, limit, kick, ban, unban, admin, unadmin or servers.".into());
+    };
+    let arg = args[1..].join(" ");
+    let who = |make: fn(String) -> Moderate| {
+        if arg.is_empty() {
+            Err(format!("Type mod {what} followed by the person's address."))
+        } else {
+            Ok(make(arg.clone()))
+        }
+    };
+    let what = match what.as_str() {
+        "show" | "rules" => Ok(Moderate::Show),
+        "limit" => match arg.parse::<u32>() {
+            Ok(seconds) => Ok(Moderate::TalkLimit(seconds)),
+            Err(_) => Err(
+                "Type mod limit followed by the longest turn in seconds, or 0 for the server's."
+                    .into(),
+            ),
+        },
+        "kick" => who(Moderate::Kick),
+        "ban" => who(Moderate::Ban),
+        "unban" => who(Moderate::Unban),
+        "admin" => who(Moderate::MakeAdmin),
+        "unadmin" => who(Moderate::RemoveAdmin),
+        "servers" => {
+            let domains: Vec<String> = args[2.min(args.len())..]
+                .iter()
+                .map(|d| d.to_lowercase())
+                .collect();
+            match args.get(1).map(|w| w.to_lowercase()).as_deref() {
+                Some("open") => Ok(Moderate::Servers(Domains::Open)),
+                Some("allow") if !domains.is_empty() => {
+                    Ok(Moderate::Servers(Domains::Allow(domains)))
+                }
+                Some("block") if !domains.is_empty() => {
+                    Ok(Moderate::Servers(Domains::Block(domains)))
+                }
+                _ => Err("Type mod servers open, mod servers allow followed by domains, or mod servers block followed by domains.".into()),
+            }
+        }
+        other => Err(format!(
+            "No channel command {other}. Type help for the list."
+        )),
+    };
+    match what {
+        Ok(what) => Input::Engine(Command::Moderate { channel, what }),
+        Err(e) => Input::Say(e),
+    }
+}
+
+/// The conversation `name` names, or the chosen one if it is empty.
+fn chosen(name: &str, ctx: &Context) -> Result<Target, String> {
+    if name.is_empty() {
+        return ctx
+            .current
+            .cloned()
+            .ok_or_else(|| "Choose a conversation first, with go, or name one.".to_string());
+    }
+    find(name, ctx.items).map(Item::target)
+}
+
+fn channel(name: &str, ctx: &Context) -> Result<String, String> {
+    match chosen(name, ctx)? {
+        Target::Channel(name) => Ok(name),
+        Target::Contact(name) => Err(format!("{name} is a contact, not a channel.")),
+    }
+}
+
+fn contact(name: &str, ctx: &Context) -> Result<String, String> {
+    match chosen(name, ctx)? {
+        Target::Contact(name) => Ok(name),
+        Target::Channel(name) => Err(format!("{name} is a channel, not a contact.")),
+    }
+}
+
+/// A conversation by its number in the list, its name, or the start of
+/// its name if only one starts that way.
+pub fn find<'a>(name: &str, items: &'a [Item]) -> Result<&'a Item, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Name a conversation, or give its number from list.".into());
+    }
+    if let Ok(n) = name.parse::<usize>() {
+        return n
+            .checked_sub(1)
+            .and_then(|i| items.get(i))
+            .ok_or_else(|| format!("There is no number {n}; list has {}.", items.len()));
+    }
+    if let Some(item) = items.iter().find(|i| i.name().eq_ignore_ascii_case(name)) {
+        return Ok(item);
+    }
+    let lower = name.to_lowercase();
+    let starts: Vec<&Item> = items
+        .iter()
+        .filter(|i| i.name().to_lowercase().starts_with(&lower))
+        .collect();
+    match starts.as_slice() {
+        [one] => Ok(one),
+        [] => Err(format!(
+            "No conversation called {name}. Type list to see them."
+        )),
+        many => Err(format!(
+            "{name} could be {}. Type more of the name.",
+            or_list(many.iter().map(|i| i.name()))
+        )),
+    }
+}
+
+fn or_list<'a>(names: impl Iterator<Item = &'a str>) -> String {
+    let names: Vec<&str> = names.collect();
+    match names.split_last() {
+        Some((last, [])) => last.to_string(),
+        Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn items() -> Vec<Item> {
+        vec![
+            Item::Channel(ChannelInfo {
+                name: "Lobby".into(),
+                online: 2,
+            }),
+            Item::Channel(ChannelInfo {
+                name: "Lab".into(),
+                online: 0,
+            }),
+            Item::Contact(ContactInfo {
+                name: "Echo".into(),
+                online: true,
+                mutual: true,
+                status: Status::default(),
+                verified: false,
+            }),
+            Item::Contact(ContactInfo {
+                name: "Sam@example.org".into(),
+                online: true,
+                mutual: true,
+                status: Status {
+                    availability: Availability::Away,
+                    message: "walking".into(),
+                },
+                verified: true,
+            }),
+        ]
+    }
+
+    fn run(line: &str, current: Option<&Target>) -> Input {
+        let items = items();
+        parse(
+            line,
+            &Context {
+                items: &items,
+                current,
+            },
+        )
+    }
+
+    #[test]
+    fn empty_line_and_talk_toggle() {
+        assert!(matches!(run("", None), Input::Toggle));
+        assert!(matches!(run("  talk ", None), Input::Toggle));
+        assert!(matches!(run("stop", None), Input::Stop));
+    }
+
+    #[test]
+    fn conversations_by_number_name_or_prefix() {
+        let items = items();
+        assert_eq!(find("1", &items).unwrap().name(), "Lobby");
+        assert_eq!(find("lobby", &items).unwrap().name(), "Lobby");
+        assert_eq!(find("sa", &items).unwrap().name(), "Sam@example.org");
+        assert_eq!(find("Lab", &items).unwrap().name(), "Lab");
+        let e = find("l", &items).unwrap_err();
+        assert!(e.contains("Lobby or Lab"), "{e}");
+        assert!(find("9", &items).is_err());
+        assert!(find("0", &items).is_err());
+        assert!(find("zed", &items).is_err());
+        assert!(matches!(run("go ech", None), Input::Go(Target::Contact(n)) if n == "Echo"));
+    }
+
+    #[test]
+    fn removing_a_contact_asks_first() {
+        let current = Target::Contact("Sam@example.org".into());
+        assert!(matches!(
+            run("remove", Some(&current)),
+            Input::Confirm(Command::Remove(_), _)
+        ));
+        assert!(matches!(
+            run("remove lobby", None),
+            Input::Engine(Command::Remove(Target::Channel(n))) if n == "Lobby"
+        ));
+        assert!(matches!(run("remove", None), Input::Say(_)));
+    }
+
+    #[test]
+    fn status_with_a_message() {
+        match run("status away out for lunch", None) {
+            Input::Engine(Command::SetStatus(s)) => {
+                assert_eq!(s.availability, Availability::Away);
+                assert_eq!(s.message, "out for lunch");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            run("back", None),
+            Input::Engine(Command::SetStatus(s)) if s == Status::default()
+        ));
+        assert!(matches!(run("status sleepy", None), Input::Say(_)));
+    }
+
+    #[test]
+    fn moderation_on_the_chosen_or_named_channel() {
+        let lobby = Target::Channel("Lobby".into());
+        assert!(matches!(
+            run("mod ban kim@example.net", Some(&lobby)),
+            Input::Engine(Command::Moderate { channel, what: Moderate::Ban(a) })
+                if channel == "Lobby" && a == "kim@example.net"
+        ));
+        assert!(matches!(
+            run("mod lab limit 30", Some(&lobby)),
+            Input::Engine(Command::Moderate { channel, what: Moderate::TalkLimit(30) })
+                if channel == "Lab"
+        ));
+        assert!(matches!(
+            run("mod servers allow Example.org example.net", Some(&lobby)),
+            Input::Engine(Command::Moderate { what: Moderate::Servers(Domains::Allow(d)), .. })
+                if d == ["example.org", "example.net"]
+        ));
+        assert!(matches!(run("mod show", None), Input::Say(_)));
+        let sam = Target::Contact("Sam@example.org".into());
+        assert!(
+            matches!(run("mod show", Some(&sam)), Input::Say(e) if e.contains("not a channel"))
+        );
+    }
+
+    #[test]
+    fn keys_and_devices() {
+        assert!(matches!(
+            run("link 1234 5678", None),
+            Input::Engine(Command::LinkDevice(c)) if c == "12345678"
+        ));
+        assert!(matches!(
+            run("recover  one two\tthree", None),
+            Input::Engine(Command::Recover(w)) if w == "one two three"
+        ));
+        assert!(matches!(
+            run("startover", None),
+            Input::Confirm(Command::StartOver, _)
+        ));
+        assert!(
+            matches!(run("words sam", None), Input::Engine(Command::SafetyWords(n)) if n == "Sam@example.org")
+        );
+        assert!(matches!(run("verify lobby", None), Input::Say(_)));
+    }
+
+    #[test]
+    fn admin_requests() {
+        assert!(matches!(
+            run("signups approval", None),
+            Input::Engine(Command::Send(ClientMessage::Admin(
+                AdminRequest::SetSignups {
+                    mode: SignupMode::Approval
+                }
+            )))
+        ));
+        assert!(matches!(
+            run("approve ana", None),
+            Input::Engine(Command::Send(ClientMessage::Admin(AdminRequest::Approve { name }))) if name == "ana"
+        ));
+        assert!(matches!(run("approve", None), Input::Say(_)));
+    }
+
+    #[test]
+    fn labels_read_like_the_desktop_app() {
+        let items = items();
+        assert_eq!(items[0].label(), "Lobby: channel, 2 online");
+        assert_eq!(items[1].label(), "Lab: channel, nobody online");
+        assert_eq!(
+            items[2].label(),
+            "Echo: test contact, plays back what you say"
+        );
+        assert!(
+            items[3]
+                .label()
+                .starts_with("Sam@example.org: contact, online, away")
+        );
+        assert!(items[3].label().ends_with(", verified"));
+    }
+
+    #[test]
+    fn unknown_words_point_to_help() {
+        assert!(matches!(run("frobnicate", None), Input::Say(e) if e.contains("help")));
+    }
+}

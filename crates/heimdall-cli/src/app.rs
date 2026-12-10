@@ -1,0 +1,564 @@
+//! The terminal: logging in, the input line, and printing what the engine
+//! says.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use clap::Parser;
+use heimdall_core::engine::{self, Command, Event, Handle, Login, Secret, describe_status};
+use heimdall_core::{links, logs};
+use heimdall_proto::{AdminRequest, ClientMessage, Target, is_echo};
+use rustyline::error::ReadlineError;
+use rustyline::{
+    Cmd, ConditionalEventHandler, DefaultEditor, EventContext, EventHandler, ExternalPrinter,
+    KeyCode, KeyEvent, Modifiers, RepeatCount,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::commands::{self, Context, HELP, Input, Item};
+
+/// Heimdall push-to-talk in a terminal.
+#[derive(Parser, Debug)]
+#[command(version, about)]
+struct Args {
+    /// Your address, name@domain, or a heimdall://login link from the
+    /// account page. Without one, the last address used.
+    address: Option<String>,
+    /// The server, if it cannot be found from the address's domain: a host,
+    /// host:port, or a ws:// or wss:// URL.
+    #[arg(long, short)]
+    server: Option<String>,
+    /// Do not stay logged in on this computer.
+    #[arg(long)]
+    no_remember: bool,
+}
+
+/// What is kept between runs, in the data folder. No secrets: the login
+/// token is in the system keyring.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Saved {
+    #[serde(default)]
+    address: String,
+    /// The server each address last got in at.
+    #[serde(default)]
+    servers: BTreeMap<String, String>,
+    #[serde(default)]
+    log: String,
+}
+
+impl Saved {
+    fn path() -> Option<PathBuf> {
+        links::data_dir().map(|d| d.join("cli.json"))
+    }
+
+    fn load() -> Saved {
+        Saved::path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn store(&self) {
+        let Some(path) = Saved::path() else { return };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(path, text);
+        }
+    }
+}
+
+/// Where the session stands, shared with the engine's thread and the keys.
+#[derive(Default)]
+struct State {
+    items: Vec<Item>,
+    /// The conversation F1 talks to.
+    current: Option<Target>,
+    talking: bool,
+    connected: bool,
+    /// Our own address, once logged in.
+    address: String,
+    remember: bool,
+    /// A token the server gave, saved once logged in.
+    new_token: Option<String>,
+    /// Logged in with a saved token: forget it if it is refused.
+    saved_login: Option<String>,
+    refused: bool,
+    /// Show the admin state when it comes, as it was asked for.
+    show_admin: bool,
+    pending_seen: HashSet<String>,
+    lists_seen: bool,
+    /// The user is leaving: no hint to log in again.
+    quitting: bool,
+}
+
+type Printer = Arc<Mutex<Box<dyn ExternalPrinter + Send>>>;
+
+fn print(printer: &Printer, text: impl Into<String>) {
+    let text = text.into();
+    let mut p = printer.lock().unwrap();
+    if p.print(format!("{text}\n")).is_err() {
+        println!("{text}");
+    }
+}
+
+/// F1: start or stop talking, without leaving the input line.
+struct TalkKey {
+    state: Arc<Mutex<State>>,
+    engine: Arc<Mutex<Option<Handle>>>,
+    printer: Printer,
+}
+
+impl ConditionalEventHandler for TalkKey {
+    fn handle(
+        &self,
+        _: &rustyline::Event,
+        _: RepeatCount,
+        _: bool,
+        _: &EventContext,
+    ) -> Option<Cmd> {
+        toggle(&self.state, &self.engine, &self.printer);
+        Some(Cmd::Noop)
+    }
+}
+
+fn toggle(state: &Arc<Mutex<State>>, engine: &Arc<Mutex<Option<Handle>>>, printer: &Printer) {
+    let command = {
+        let mut s = state.lock().unwrap();
+        if !s.connected {
+            None
+        } else if s.talking {
+            // Stopped here at once, so a quick second press is not lost
+            // while the engine's event is on its way.
+            s.talking = false;
+            Some(Command::TalkStop)
+        } else if let Some(target) = s.current.clone() {
+            s.talking = true;
+            Some(Command::TalkStart(target))
+        } else {
+            drop(s);
+            print(
+                printer,
+                "Choose a conversation first: type list, then go and its name.",
+            );
+            return;
+        }
+    };
+    match command {
+        Some(command) => send(engine, command),
+        None => print(printer, "Not connected. Type login."),
+    }
+}
+
+fn send(engine: &Arc<Mutex<Option<Handle>>>, command: Command) {
+    if let Some(e) = engine.lock().unwrap().as_ref() {
+        e.send(command);
+    }
+}
+
+pub fn main() -> ExitCode {
+    let args = Args::parse();
+    let mut saved = Saved::load();
+    logs::init(logs::Level::from_name(&saved.log));
+    match run(args, &mut saved) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(args: Args, saved: &mut Saved) -> anyhow::Result<()> {
+    let mut rl = DefaultEditor::new()?;
+    let printer: Printer = Arc::new(Mutex::new(Box::new(rl.create_external_printer()?)));
+    let state = Arc::new(Mutex::new(State::default()));
+    let engine: Arc<Mutex<Option<Handle>>> = Arc::new(Mutex::new(None));
+    let talk = || {
+        EventHandler::Conditional(Box::new(TalkKey {
+            state: state.clone(),
+            engine: engine.clone(),
+            printer: printer.clone(),
+        }))
+    };
+    rl.bind_sequence(KeyEvent(KeyCode::F(1), Modifiers::NONE), talk());
+    // F10 quits, as Control+C does.
+    rl.bind_sequence(
+        KeyEvent(KeyCode::F(10), Modifiers::NONE),
+        EventHandler::Simple(Cmd::Interrupt),
+    );
+
+    let mut link = args.address.as_deref().and_then(engine::parse_login_link);
+    let mut address = match (&link, args.address) {
+        (Some(l), _) => l.address.clone(),
+        (None, Some(a)) => a,
+        (None, None) => saved.address.clone(),
+    };
+    let remember = !args.no_remember;
+
+    loop {
+        // --- log in ---------------------------------------------------------
+        // The full address: this computer's keys for it are kept by it.
+        if !address.contains('@') {
+            if !address.trim().is_empty() {
+                println!("Type your full address, such as name@example.org.");
+            }
+            match rl.readline("Your address: ") {
+                Ok(a) => address = a.trim().to_string(),
+                Err(_) => return Ok(()),
+            }
+            continue;
+        }
+        let refused = std::mem::take(&mut state.lock().unwrap().refused);
+        let server = args
+            .server
+            .clone()
+            .or_else(|| link.as_ref().map(|l| l.server.clone()))
+            .or_else(|| saved.servers.get(&address.to_lowercase()).cloned())
+            .unwrap_or_default();
+        let (secret, saved_login) = if let Some(l) = link.take() {
+            (Secret::Token(l.token), None)
+        } else if let Some(token) = (!refused && remember)
+            .then(|| links::saved_token(&address))
+            .flatten()
+        {
+            (Secret::Token(token), Some(address.clone()))
+        } else {
+            match rpassword::prompt_password(format!("Password for {address}: ")) {
+                Ok(p) if !p.is_empty() => (Secret::Password(p), None),
+                Ok(_) => {
+                    println!(
+                        "No password typed. Type your address again, or press Control+D to quit."
+                    );
+                    address.clear();
+                    continue;
+                }
+                Err(_) => return Ok(()),
+            }
+        };
+        let uses_password = matches!(secret, Secret::Password(_));
+        {
+            let mut s = state.lock().unwrap();
+            *s = State {
+                remember,
+                saved_login,
+                ..State::default()
+            };
+        }
+        println!("Connecting...");
+        let (closed_tx, closed_rx) = mpsc::channel();
+        let login = Login {
+            server,
+            username: address.clone(),
+            secret,
+            remember_as: (remember && uses_password)
+                .then(|| format!("{} (terminal)", links::device_label())),
+            key_store: links::key_store(&address),
+        };
+        let handle = {
+            let state = state.clone();
+            let printer = printer.clone();
+            engine::start(login, move |event| {
+                on_event(event, &state, &printer, &closed_tx);
+            })
+        };
+        *engine.lock().unwrap() = Some(handle);
+
+        // --- the input line ---------------------------------------------------
+        let again = loop {
+            let line = match rl.readline("") {
+                Ok(line) => line,
+                Err(ReadlineError::Interrupted | ReadlineError::Eof) => break false,
+                Err(e) => return Err(e.into()),
+            };
+            if !line.trim().is_empty() {
+                let _ = rl.add_history_entry(line.trim());
+            }
+            let input = {
+                let s = state.lock().unwrap();
+                commands::parse(
+                    &line,
+                    &Context {
+                        items: &s.items,
+                        current: s.current.as_ref(),
+                    },
+                )
+            };
+            match input {
+                Input::Toggle => toggle(&state, &engine, &printer),
+                Input::Stop => {
+                    state.lock().unwrap().talking = false;
+                    send(&engine, Command::TalkStop);
+                }
+                Input::Go(target) => {
+                    println!("Talking goes to {}.", engine::target_name(&target));
+                    state.lock().unwrap().current = Some(target);
+                }
+                Input::List => list(&state.lock().unwrap()),
+                Input::Help => println!("{HELP}"),
+                Input::Say(text) => println!("{text}"),
+                Input::Engine(command) => {
+                    if state.lock().unwrap().connected {
+                        send(&engine, command);
+                    } else {
+                        println!("Not connected. Type login.");
+                    }
+                }
+                Input::Confirm(command, question) => {
+                    match rl.readline(&format!("{question} Type yes to go ahead: ")) {
+                        Ok(a) if a.trim().eq_ignore_ascii_case("yes") => send(&engine, command),
+                        Ok(_) => println!("Left as it was."),
+                        Err(_) => break false,
+                    }
+                }
+                Input::AdminShow if !state.lock().unwrap().connected => {
+                    println!("Not connected. Type login.");
+                }
+                Input::AdminShow => {
+                    state.lock().unwrap().show_admin = true;
+                    send(
+                        &engine,
+                        Command::Send(ClientMessage::Admin(AdminRequest::State)),
+                    );
+                }
+                Input::Log(level) => {
+                    logs::set_level(level);
+                    saved.log = level.name().to_string();
+                    saved.store();
+                    println!("Diagnostic log {}.", level.name());
+                }
+                Input::Logout => {
+                    let address = state.lock().unwrap().address.clone();
+                    if !address.is_empty() && links::saved_token(&address).is_some() {
+                        send(&engine, Command::Send(ClientMessage::ForgetDevice));
+                        links::forget_token(&address);
+                    }
+                    println!("Logged out on this computer.");
+                    break false;
+                }
+                Input::Login => {
+                    if state.lock().unwrap().connected {
+                        println!("Already logged in.");
+                    } else {
+                        break true;
+                    }
+                }
+                Input::Quit => break false,
+            }
+        };
+
+        // --- end of the session -----------------------------------------------
+        state.lock().unwrap().quitting = !again;
+        let connected = state.lock().unwrap().connected;
+        let got_in = state.lock().unwrap().address.clone();
+        *engine.lock().unwrap() = None;
+        if connected {
+            let _ = closed_rx.recv_timeout(Duration::from_secs(3));
+        }
+        if !got_in.is_empty() {
+            saved.address = got_in;
+            saved.store();
+        }
+        if !again {
+            return Ok(());
+        }
+    }
+}
+
+fn list(s: &State) {
+    if s.items.is_empty() {
+        println!("No conversations yet.");
+        return;
+    }
+    for (i, item) in s.items.iter().enumerate() {
+        let chosen = if s.current.as_ref() == Some(&item.target()) {
+            ", chosen"
+        } else {
+            ""
+        };
+        println!("{}. {}{chosen}", i + 1, item.label());
+    }
+}
+
+/// An event from the engine, on its thread.
+fn on_event(event: Event, state: &Mutex<State>, printer: &Printer, closed: &mpsc::Sender<()>) {
+    let say = |text: String| print(printer, text);
+    match event {
+        Event::DeviceToken(token) => state.lock().unwrap().new_token = Some(token),
+        Event::Connected { address, server, admin, .. } => {
+            let mut s = state.lock().unwrap();
+            s.connected = true;
+            s.address = address.clone();
+            if let Some(token) = s.new_token.take()
+                && s.remember
+                && let Err(e) = links::save_token(&address, &token)
+            {
+                say(format!(
+                    "Could not keep the login on this computer, so you will need your password next time: {e}."
+                ));
+            }
+            drop(s);
+            let mut saved = Saved::load();
+            saved.address = address.clone();
+            saved.servers.insert(address.to_lowercase(), server);
+            saved.store();
+            say("F1 or Enter talks; type help for commands.".into());
+            if admin {
+                say("You are an admin of this server: type admin.".into());
+            }
+        }
+        Event::OwnStatus(status) => say(format!("Your status: {}.", describe_status(&status))),
+        Event::Admin {
+            signups,
+            pending,
+            accounts,
+        } => {
+            let mut s = state.lock().unwrap();
+            let show = std::mem::take(&mut s.show_admin);
+            for p in &pending {
+                if s.pending_seen.insert(p.name.clone()) && !show {
+                    let note = if p.note.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", p.note)
+                    };
+                    say(format!(
+                        "{} asks for an account{note}. Type approve {} or reject {}.",
+                        p.name, p.name, p.name
+                    ));
+                }
+            }
+            drop(s);
+            if show {
+                say(format!("Sign-ups: {}.", signups.as_str()));
+                if pending.is_empty() {
+                    say("Nobody is waiting for an account.".into());
+                }
+                for p in &pending {
+                    let note = if p.note.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", saying: {}", p.note)
+                    };
+                    say(format!("Waiting: {}{note}.", p.name));
+                }
+                let names: Vec<String> = accounts
+                    .iter()
+                    .map(|a| {
+                        let mut n = a.name.clone();
+                        if a.admin {
+                            n.push_str(" (admin)");
+                        }
+                        if a.disabled {
+                            n.push_str(" (disabled)");
+                        }
+                        n
+                    })
+                    .collect();
+                let count = match names.len() {
+                    1 => "1 account".to_string(),
+                    n => format!("{n} accounts"),
+                };
+                say(format!("{count}: {}.", names.join(", ")));
+            }
+        }
+        Event::Lists { channels, contacts } => {
+            let mut s = state.lock().unwrap();
+            s.items = channels
+                .into_iter()
+                .map(Item::Channel)
+                .chain(contacts.into_iter().map(Item::Contact))
+                .collect();
+            let first = !std::mem::replace(&mut s.lists_seen, true);
+            match &s.current {
+                Some(t) if !s.items.iter().any(|i| &i.target() == t) => {
+                    s.current = None;
+                    say("The conversation you had chosen is gone from your lists. Choose another with go.".into());
+                }
+                None if first => {
+                    // Start on Echo, so F1 can be tried at once.
+                    s.current = s
+                        .items
+                        .iter()
+                        .find(|i| matches!(i, Item::Contact(c) if is_echo(&c.name)))
+                        .map(Item::target);
+                }
+                _ => {}
+            }
+        }
+        Event::Say(text) => say(text),
+        Event::Secured(_) | Event::Linked => {}
+        Event::Talking(on) => {
+            let mut s = state.lock().unwrap();
+            // Our own key press already set it; otherwise the engine ended
+            // the turn and says why itself.
+            let by_us = !on && !s.talking;
+            s.talking = on;
+            let to = s
+                .current
+                .as_ref()
+                .map(|t| engine::target_name(t).to_string())
+                .unwrap_or_default();
+            drop(s);
+            if on {
+                say(format!("Talking to {to}."));
+            } else if by_us {
+                say("Stopped talking.".into());
+            }
+        }
+        Event::NeedsLink { .. } => say(
+            "Here, type startover to start over with new keys, or recover followed by your twelve recovery words.".into(),
+        ),
+        Event::RecoveryKey { words } => {
+            say("Your recovery key. Write these twelve words down and keep them private; they get your account back without another device:".into());
+            say(words.join(" "));
+        }
+        Event::LinkRequested => {
+            say("A new device wants to be linked. Type link followed by the code it shows.".into())
+        }
+        Event::SafetyWords { contact, words } => {
+            say(format!("Safety words with {contact}: {}.", words.join(" ")));
+            say(format!(
+                "Compare them with {contact}. If they match, type verify {contact}."
+            ));
+        }
+        Event::KeysChanged { contact, verified } => {
+            if verified {
+                say(format!(
+                    "{contact}'s audio is held until you type accept {contact}, best after comparing safety words again with words {contact}."
+                ));
+            }
+        }
+        Event::LoginRefused => {
+            let mut s = state.lock().unwrap();
+            s.refused = true;
+            if let Some(address) = s.saved_login.take() {
+                links::forget_token(&address);
+            }
+        }
+        Event::Closed(reason) => {
+            let mut s = state.lock().unwrap();
+            let refused = s.refused;
+            let quitting = s.quitting;
+            s.connected = false;
+            s.talking = false;
+            drop(s);
+            say(reason);
+            if quitting {
+                let _ = closed.send(());
+                return;
+            }
+            say(if refused {
+                "Type login to try again with your password, or quit.".into()
+            } else {
+                "Type login to connect again, or quit.".into()
+            });
+            let _ = closed.send(());
+        }
+    }
+}

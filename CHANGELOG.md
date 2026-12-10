@@ -16,5 +16,7 @@ The first version of the apps:
   Channel menu for channel admins. Everything goes over one logged-in
   connection, so bans hold: a banned account is told and the channel comes
   off its list.
+- heimdall-cli, a terminal client for Linux in the spirit of barnard:
+  plain lines for console screen readers, F1 to talk, F10 to quit.
 - A Windows build script that finds the build tools, a Linux script for
   the build dependencies, and an Arch package.

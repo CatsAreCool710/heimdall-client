@@ -40,7 +40,7 @@ prepare() {
 build() {
     cd "$_root"
     export CARGO_TARGET_DIR="$srcdir/target"
-    cargo build --frozen --release -p heimdall-gui
+    cargo build --frozen --release -p heimdall-gui -p heimdall-cli
 }
 
 check() {
@@ -53,6 +53,7 @@ check() {
 
 package() {
     install -Dm755 "$srcdir/target/release/heimdall" "$pkgdir/usr/bin/heimdall"
+    install -Dm755 "$srcdir/target/release/heimdall-cli" "$pkgdir/usr/bin/heimdall-cli"
     install -Dm644 "$_root/packaging/linux/heimdall.desktop" \
         "$pkgdir/usr/share/applications/heimdall.desktop"
     local doc="$pkgdir/usr/share/doc/heimdall-client"

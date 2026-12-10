@@ -188,7 +188,9 @@ struct App {
     config: Config,
     speech: Speech,
     engine: Option<Handle>,
-    events_tx: mpsc::Sender<Event>,
+    /// Counts sessions: events carry the number of the one they are from.
+    session: u64,
+    events_tx: mpsc::Sender<(u64, Event)>,
     items: Vec<Item>,
     /// In a talk turn, as far as the UI knows.
     talking: bool,
@@ -278,6 +280,10 @@ impl App {
             self.status_line("Fill in your address and password.");
             return;
         }
+        if !username.contains('@') {
+            self.status_line("Type your full address, such as name@example.org.");
+            return;
+        }
         self.config.write_string("server", &server);
         self.config.write_string("username", &username);
         let remember = self.w.remember.is_checked();
@@ -344,8 +350,10 @@ impl App {
         self.w.login_button.enable(false);
         self.w.login_status.set_label("Connecting...");
         let tx = self.events_tx.clone();
+        self.session += 1;
+        let session = self.session;
         self.engine = Some(engine::start(login, move |event| {
-            let _ = tx.send(event);
+            let _ = tx.send((session, event));
             wake_pump();
         }));
     }
@@ -444,6 +452,9 @@ impl App {
                 self.admin = None;
                 self.new_token = None;
                 self.talking = false;
+                self.solo = false;
+                self.key_held = false;
+                self.keys_changed.clear();
                 self.show_talking();
                 self.items.clear();
                 self.w.list.clear();
@@ -936,9 +947,6 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
     }
 }
 
-/// Shows the safety words to compare with a contact and asks whether
-/// they match. A verified contact whose keys changed gets the new keys
-/// accepted if they do.
 /// A Channel menu command for the selected channel.
 fn channel_command(app: &Shared, frame: &Frame, id: i32) {
     let selected = app.borrow().selected().cloned();
@@ -1096,6 +1104,9 @@ They are not shown again. To make new ones, choose File, Make a new recovery key
         .show_modal();
 }
 
+/// Shows the safety words to compare with a contact and asks whether
+/// they match. A verified contact whose keys changed gets the new keys
+/// accepted if they do.
 fn safety_words_dialog(app: &Shared, contact: &str, words: &[String]) {
     let frame = app.borrow().w.frame;
     let changed = app.borrow().keys_changed.iter().any(|c| c == contact);
@@ -1597,6 +1608,7 @@ fn main() {
             config,
             speech: Speech::new(speak),
             engine: None,
+            session: 0,
             events_tx,
             items: Vec::new(),
             talking: false,
@@ -1617,7 +1629,10 @@ fn main() {
             let app = app.clone();
             PUMP.with(|p| {
                 *p.borrow_mut() = Some(Box::new(move || {
-                    while let Ok(event) = events_rx.try_recv() {
+                    while let Ok((session, event)) = events_rx.try_recv() {
+                        if session != app.borrow().session {
+                            continue;
+                        }
                         let dialog = app.borrow_mut().handle(event);
                         match dialog {
                             Some(Event::SafetyWords { contact, words }) => {

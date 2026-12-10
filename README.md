@@ -13,6 +13,7 @@ can host yourself that cannot hear what is said. Early version.
 - `crates/heimdall-gui`: the desktop app, made with native controls
   (wxWidgets through wxDragon) so screen readers work with it out of the
   box. The program is called `heimdall`.
+- `crates/heimdall-cli`: the terminal client for Linux, `heimdall-cli`.
 - `scripts/`: building on Windows, installing build dependencies on Linux,
   running the tests.
 - `packaging/`: the Arch package and the Linux menu entry.
@@ -20,8 +21,6 @@ can host yourself that cannot hear what is said. Early version.
   git submodule (the heimdall-protocol repository). How the encryption
   works is in `protocol/docs/encryption.md`, what the server can and cannot
   see in `protocol/docs/privacy.md`.
-
-A terminal client for Linux, built on `heimdall-core`, is planned.
 
 Clone with the submodule:
 
@@ -58,18 +57,45 @@ pacman, apt, dnf or zypper. Then:
 cargo build --release -p heimdall-gui
 ```
 
-The program is `target/release/heimdall`.
+The program is `target/release/heimdall`. For the terminal client,
+`cargo build --release -p heimdall-cli` makes `target/release/heimdall-cli`;
+it needs only ALSA and OpenSSL of those.
 
 On Arch, make a package instead: `cd packaging/arch && makepkg -si`. It
 installs `heimdall` with a menu entry that also opens `heimdall://` login
 links.
+
+## The terminal client
+
+`heimdall-cli` is Heimdall for a Linux console or terminal, in the spirit
+of barnard. It prints every announcement as a plain line, so Speakup,
+Fenrir or Orca read it as it comes, and takes commands on one input line.
+
+```
+heimdall-cli kim@example.org
+heimdall-cli --server 127.0.0.1:7373 kim@heimdall.test
+heimdall-cli 'heimdall://login?...'
+```
+
+It asks for the password, then stays logged in through the system
+keyring unless `--no-remember` is given (with no keyring, as on a plain
+console, it says so and asks for the password next time).
+
+- **F1**, or Enter on an empty line, starts talking to the chosen
+  conversation; press again to stop. **F10** or Control+D quits.
+- `list` numbers the conversations; `go NAME` or `go NUMBER` chooses one
+  (a name can be shortened). It starts on Echo.
+- `help` lists the rest: adding channels and contacts, status, safety
+  words, linking devices, recovery keys, channel moderation (`mod`) and
+  server administration (`admin`, `signups`, `approve`, ...).
 
 ## Using it
 
 Log in with your address (`kim@example.org`) and password. The app finds
 the server from the address. The Server box is only for when it cannot, such
 as a test server: it takes a host, `host:port`, or a full `ws://` or `wss://`
-URL, and then a bare name works too.
+URL. The address is still typed in full:
+this computer keeps its keys for the account under it.
 
 With "Stay logged in on this computer" ticked, the server gives the app a
 device token, kept in the system's credential store (Windows Credential

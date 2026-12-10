@@ -26,9 +26,9 @@ use heimdall_e2ee::{
 };
 use heimdall_proto::{
     AccountInfo, AudioDown, AudioUp, Availability, ChannelInfo, ClientMessage, ContactInfo,
-    DEFAULT_PORT, DeviceCert, ECHO, ECHO_STREAM, IdentityInfo, InboxItem, PROTOCOL_VERSION,
-    PendingSignup, RoomCommit, RoomEvent, RoomRequest, ServerMessage, SignupMode, Status, Target,
-    address_key, is_echo,
+    DEFAULT_PORT, DeviceCert, ECHO, IdentityInfo, InboxItem, PROTOCOL_VERSION, PendingSignup,
+    RoomCommit, RoomEvent, RoomRequest, ServerMessage, SignupMode, Status, Target, address_key,
+    is_echo,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -396,23 +396,6 @@ fn room(request: RoomRequest) -> Out {
     ))
 }
 
-/// Whose a stream is: Echo's, or a room's. The server numbers them apart.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Conn {
-    Account,
-    Room,
-}
-
-impl Conn {
-    fn of_stream(stream: u32) -> Conn {
-        if stream & ECHO_STREAM != 0 {
-            Conn::Account
-        } else {
-            Conn::Room
-        }
-    }
-}
-
 /// Whose keys seal our turn's audio.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Source {
@@ -558,6 +541,9 @@ struct Room {
     /// Changes turned away in a row; after a few, give up until something
     /// changes.
     failures: u32,
+    /// Times someone took this device out of the group; after a few, stop
+    /// joining again until the next session.
+    removals: u32,
     /// [`Event::Secured`] was sent and our presence posted.
     secured: bool,
     /// The user heard about a failure already.
@@ -585,6 +571,12 @@ struct Listing {
 
 /// Turned-away changes to try again before giving up.
 const MAX_GROUP_FAILURES: u32 = 5;
+
+/// Times this device may be taken out of a group and join again in one
+/// session. A few are normal while others catch up with changed keys;
+/// many more means someone keeps taking us out, and joining again would
+/// never end.
+const MAX_REMOVALS: u32 = 30;
 
 /// Frames held while waiting for the floor: two seconds.
 const MAX_HELD: usize = 100;
@@ -664,7 +656,9 @@ struct Session<'a, M: Mic, S: Speaker> {
     seq: u32,
     talk_to: Option<Source>,
     my_stream: Option<u32>,
-    streams: HashMap<(Conn, u32), Incoming>,
+    /// Incoming turns by stream. Echo's and rooms' never share a number:
+    /// the server sets `ECHO_STREAM` on Echo's.
+    streams: HashMap<u32, Incoming>,
     keys: Device,
     echo: LocalKey,
     /// The account's published keys and devices.
@@ -713,8 +707,6 @@ struct Session<'a, M: Mic, S: Speaker> {
     recovering: Option<String>,
     /// See [`Policy::refreshing`].
     refreshing: HashSet<String>,
-    /// Told the user a request waits for the server's challenge.
-    waiting_said: bool,
     /// Logged out for good: delete the keys when the session ends.
     wipe: bool,
     /// Set to end the session, with the reason.
@@ -842,7 +834,6 @@ async fn session<M: Mic, S: Speaker>(
         sent_vault: None,
         recovering: None,
         refreshing: HashSet::new(),
-        waiting_said: false,
         wipe: false,
         end: None,
     };
@@ -897,16 +888,16 @@ async fn session<M: Mic, S: Speaker>(
                 }
             }
         };
+        if s.challenge.is_some() {
+            for m in room_queue.drain(..) {
+                acc_tx.send(m).await?;
+            }
+        }
         for o in out {
             match o {
                 Out::Account(m) => acc_tx.send(m).await?,
                 Out::Room(m) if s.challenge.is_some() => acc_tx.send(m).await?,
                 Out::Room(m) => room_queue.push(m),
-            }
-        }
-        if s.challenge.is_some() {
-            for m in room_queue.drain(..) {
-                acc_tx.send(m).await?;
             }
         }
         if let Some(reason) = s.end.take() {
@@ -955,7 +946,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     }
 
     fn contact_address(&self, name: &str) -> String {
-        format!("{}@{}", name.trim().to_lowercase(), self.domain)
+        let (local, domain) = heimdall_proto::split_address(name);
+        address_key(local, domain.unwrap_or(&self.domain))
     }
 
     /// How to call someone: their contact name, the directory's spelling,
@@ -1208,6 +1200,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         for id in gone {
             self.rooms.remove(&id);
             self.keys.forget(&id);
+            self.room_gone(&id);
             out.push(room(RoomRequest::Leave { room: id }));
         }
         for (key, conversation, closable) in want {
@@ -1227,6 +1220,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     subs: HashMap::new(),
                     fetching: false,
                     failures: 0,
+                    removals: 0,
                     secured: false,
                     warned: false,
                     clean: false,
@@ -1536,6 +1530,15 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         let out = match self.keys.apply(&key, epoch, &commit) {
             Ok(Applied::Merged) => self.in_sync(&id),
             Ok(Applied::Stale) => Vec::new(),
+            Ok(Applied::Removed)
+                if self.rooms.get_mut(&id).is_some_and(|r| {
+                    r.removals += 1;
+                    r.removals > MAX_REMOVALS
+                }) =>
+            {
+                self.group_failed(&id, "someone keeps taking this device out of the group");
+                Vec::new()
+            }
             Ok(Applied::Behind | Applied::NotInGroup | Applied::Removed) => {
                 if let Some(r) = self.rooms.get_mut(&id) {
                     r.secured = false;
@@ -2022,9 +2025,50 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
 
     /// The message that ends our turn.
     fn turn_end(&self) -> Option<Out> {
-        match self.talk_to.as_ref()? {
-            Source::Echo => Some(account(ClientMessage::EchoEnd)),
-            Source::Room(_) => Some(room(RoomRequest::TalkEnd)),
+        self.talk_to.as_ref().map(Self::end_for)
+    }
+
+    /// The message that gives back the floor taken for `source`.
+    fn end_for(source: &Source) -> Out {
+        match source {
+            Source::Echo => account(ClientMessage::EchoEnd),
+            Source::Room(_) => room(RoomRequest::TalkEnd),
+        }
+    }
+
+    /// Our turn is over: nothing of it is left.
+    fn turn_over(&mut self) {
+        self.talk = Talk::Idle;
+        self.held.clear();
+        self.talk_to = None;
+        self.my_stream = None;
+    }
+
+    /// Waiting for the server to give us the floor.
+    fn awaiting_floor(&self) -> bool {
+        matches!(
+            self.talk,
+            Talk::Requesting | Talk::Releasing { granted: false } | Talk::Flushed
+        )
+    }
+
+    /// A room is gone from this device: our turn there ends, and so do
+    /// turns we were hearing there.
+    fn room_gone(&mut self, id: &str) {
+        if self.talk_to == Some(Source::Room(id.to_string())) && self.talk != Talk::Idle {
+            self.cut_off(Some("you are no longer in that conversation".into()));
+        }
+        let streams: Vec<u32> = self
+            .streams
+            .iter()
+            .filter(|(_, i)| i.source == Source::Room(id.to_string()))
+            .map(|(s, _)| *s)
+            .collect();
+        for stream in streams {
+            if let Some(incoming) = self.streams.remove(&stream) {
+                tracing::debug!(stream, frames = incoming.frames, "turn ended with its room");
+                self.speaker.voice_ended(stream);
+            }
         }
     }
 
@@ -2033,8 +2077,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         let Ok(frame) = AudioDown::decode(bytes) else {
             return;
         };
-        let conn = Conn::of_stream(frame.stream);
-        let Some(incoming) = self.streams.get_mut(&(conn, frame.stream)) else {
+        let Some(incoming) = self.streams.get_mut(&frame.stream) else {
             return;
         };
         if incoming.held {
@@ -2047,11 +2090,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 .decrypt(id, &frame.payload)
                 .map(|(voice, _)| voice),
         };
-        let stream = if conn == Conn::Account {
-            frame.stream | ECHO_STREAM
-        } else {
-            frame.stream
-        };
+        let stream = frame.stream;
         match opened {
             Ok(voice) => {
                 incoming.frames += 1;
@@ -2164,9 +2203,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             match self.talk {
                 Talk::Releasing { granted: true } => {
                     tracing::debug!(frames = self.seq, "turn over");
-                    self.talk = Talk::Idle;
-                    self.held.clear();
-                    return self.turn_end().into_iter().collect();
+                    let end = self.turn_end();
+                    self.turn_over();
+                    return end.into_iter().collect();
                 }
                 // Still waiting for the floor; keep what was said.
                 Talk::Releasing { granted: false } => self.talk = Talk::Flushed,
@@ -2188,14 +2227,14 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
     }
 
-    fn granted(&mut self, stream: u32) -> Vec<Out> {
+    fn granted(&mut self, stream: u32, source: Source) -> Vec<Out> {
         let mut out = Vec::new();
-        self.asked_at = None;
-        if self.talk == Talk::Idle {
-            // A grant for a turn we gave up on: give the floor back.
+        if self.talk == Talk::Idle || self.talk_to.as_ref() != Some(&source) {
+            // A grant for a turn we gave up on: give that floor back.
             tracing::debug!(stream, "late grant; letting go");
-            return self.turn_end().into_iter().collect();
+            return vec![Self::end_for(&source)];
         }
+        self.asked_at = None;
         self.my_stream = Some(stream);
         let was = std::mem::replace(&mut self.talk, Talk::Idle);
         tracing::debug!(stream, held = self.held.len(), state = ?was, "floor granted");
@@ -2218,6 +2257,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
         if was == Talk::Flushed {
             out.extend(self.turn_end());
+            self.turn_over();
         }
         out
     }
@@ -2245,14 +2285,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         match self.talk {
             Talk::Requesting => {
                 self.mic.end_turn();
-                self.talk = Talk::Idle;
-                self.held.clear();
+                self.turn_over();
                 self.speaker.tone(Tone::Busy);
                 self.emit(Event::Talking(false));
             }
             Talk::Releasing { granted: false } | Talk::Flushed => {
-                self.talk = Talk::Idle;
-                self.held.clear();
+                self.turn_over();
                 self.speaker.tone(Tone::Busy);
             }
             _ => {}
@@ -2264,28 +2302,19 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     fn cut_off(&mut self, reason: Option<String>) {
         self.mic.end_turn();
         if self.talk != Talk::Idle {
-            self.talk = Talk::Idle;
-            self.held.clear();
             self.speaker.tone(Tone::OwnEnd);
             self.emit(Event::Talking(false));
         }
-        self.my_stream = None;
+        self.turn_over();
         self.say(format!(
             "Stopped talking: {}.",
             reason.unwrap_or_else(|| "ended by the server".into())
         ));
     }
 
-    fn incoming_start(
-        &mut self,
-        conn: Conn,
-        stream: u32,
-        from: String,
-        source: Source,
-        held: bool,
-    ) {
+    fn incoming_start(&mut self, stream: u32, from: String, source: Source, held: bool) {
         self.streams.insert(
-            (conn, stream),
+            stream,
             Incoming {
                 from,
                 source,
@@ -2296,24 +2325,15 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             },
         );
         tracing::debug!(stream, held, "incoming turn");
-        let stream = if conn == Conn::Account {
-            stream | ECHO_STREAM
-        } else {
-            stream
-        };
         self.speaker.voice_started(stream);
         self.speaker.tone(Tone::IncomingStart);
     }
 
-    fn incoming_end(&mut self, conn: Conn, stream: u32, reason: Option<String>) {
-        let Some(incoming) = self.streams.remove(&(conn, stream)) else {
+    fn incoming_end(&mut self, stream: u32, reason: Option<String>) {
+        let Some(incoming) = self.streams.remove(&stream) else {
             return;
         };
-        let speaker_stream = if conn == Conn::Account {
-            stream | ECHO_STREAM
-        } else {
-            stream
-        };
+        let speaker_stream = stream;
         tracing::debug!(
             stream,
             frames = incoming.frames,
@@ -2577,14 +2597,6 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 self.say(format!("{} is already in your channels.", name.trim()));
                 Vec::new()
             }
-            Command::AddChannel(_) | Command::CreateChannel(_) | Command::AddContact(_)
-                if self.challenge.is_none() && !self.waiting_said =>
-            {
-                // Said once; the request itself waits below.
-                self.waiting_said = true;
-                self.say("Still connecting for conversations. This goes through once connected.");
-                return Box::pin(self.command(command)).await;
-            }
             Command::AddChannel(name) => {
                 self.channel_asks.insert(name.clone(), false);
                 vec![room(RoomRequest::ChannelFind { name })]
@@ -2605,12 +2617,24 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     return Ok(Vec::new());
                 }
                 let mut out = Vec::new();
-                if let Some(id) = self
-                    .contact(&name)
-                    .and_then(SavedContact::room_key)
-                    .map(|k| k.id())
-                {
-                    out.push(room(RoomRequest::Close { room: id }));
+                if let Some(key) = self.contact(&name).and_then(SavedContact::room_key) {
+                    let id = key.id();
+                    let opened = self.rooms.get(&id).is_some_and(|r| r.opened);
+                    // The server only closes a room this connection opened.
+                    let open = match (&self.challenge, opened) {
+                        (_, true) => None,
+                        (Some(challenge), false) => Some(room(RoomRequest::Open {
+                            room: id.clone(),
+                            auth_key: key.auth_key(),
+                            proof: key.prove(challenge),
+                            watch: None,
+                        })),
+                        (None, false) => None,
+                    };
+                    if opened || open.is_some() {
+                        out.extend(open);
+                        out.push(room(RoomRequest::Close { room: id }));
+                    }
                 }
                 self.say(format!("Removed {name}."));
                 out.extend(
@@ -2809,6 +2833,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 out.extend(self.tidy_all());
             }
             ServerMessage::Recovery { data } => out.extend(self.recovered(data).await?),
+            // Our save's answer brings what is newer; an older answer
+            // landing between would lose the edits in flight.
+            ServerMessage::Vault { .. } if self.saving.is_some() => {}
             ServerMessage::Vault { version, data }
             | ServerMessage::VaultConflict { version, data } => {
                 out.extend(self.got_vault(version, data).await?);
@@ -2864,17 +2891,17 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             ServerMessage::LinkAnswered { message, sealed } => {
                 out.extend(self.link_answered(message, sealed).await?)
             }
-            ServerMessage::EchoGranted { stream } => out.extend(self.granted(stream)),
+            ServerMessage::EchoGranted { stream } => out.extend(self.granted(stream, Source::Echo)),
             ServerMessage::EchoStarted { stream } => {
                 // No announcement: speech here would talk over the start
                 // of the playback. The incoming tone says it.
-                self.incoming_start(Conn::Account, stream, ECHO.into(), Source::Echo, false);
+                self.incoming_start(stream, ECHO.into(), Source::Echo, false);
             }
             ServerMessage::EchoEnded { stream, reason } => {
                 if self.my_stream == Some(stream) && self.talk_to == Some(Source::Echo) {
                     self.cut_off(reason);
                 } else {
-                    self.incoming_end(Conn::Account, stream, reason);
+                    self.incoming_end(stream, reason);
                 }
             }
             ServerMessage::AdminState {
@@ -2892,7 +2919,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             ServerMessage::Room { event } => out.extend(self.room_event(event)),
             ServerMessage::Error { message } => {
                 tracing::warn!("server error: {message}");
-                if self.talk_to == Some(Source::Echo) {
+                if self.talk_to == Some(Source::Echo) && self.awaiting_floor() {
                     self.refused(message)
                 } else {
                     self.say(message)
@@ -2907,6 +2934,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         let mut out = Vec::new();
         match event {
             RoomEvent::Ready { challenge } => {
+                if challenge.len() != 32 {
+                    self.end = Some("The server sent a bad challenge.".into());
+                    return out;
+                }
                 self.challenge = Some(challenge);
                 let ids: Vec<String> = self.rooms.keys().cloned().collect();
                 out.extend(ids.iter().filter_map(|id| self.open_room(id)));
@@ -2994,6 +3025,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     return out;
                 };
                 self.keys.forget(&id);
+                self.room_gone(&id);
                 if let Target::Contact(name) = r.conversation {
                     self.say(format!("{name} removed you as a contact."));
                     out.extend(
@@ -3021,7 +3053,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 from,
                 data,
             } => out.extend(self.posted(id, from, data)),
-            RoomEvent::TalkGranted { stream, .. } => out.extend(self.granted(stream)),
+            RoomEvent::TalkGranted { room: id, stream } => {
+                out.extend(self.granted(stream, Source::Room(id)))
+            }
             RoomEvent::Busy { room: id, note } => {
                 // The talker's note was opened when their turn began, and
                 // will not open twice; their name is known from then.
@@ -3057,7 +3091,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     }
                     _ => false,
                 };
-                self.incoming_start(Conn::Room, stream, from.clone(), Source::Room(id), held);
+                self.incoming_start(stream, from.clone(), Source::Room(id), held);
                 self.say(match conversation {
                     _ if held => format!("{from} is talking, but their audio is held until you accept their new keys."),
                     Some(Target::Channel(c)) => format!("{from} talking in {c}."),
@@ -3071,12 +3105,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 {
                     self.cut_off(reason);
                 } else {
-                    self.incoming_end(Conn::Room, stream, reason);
+                    self.incoming_end(stream, reason);
                 }
             }
             RoomEvent::Error { message } => {
                 tracing::warn!("room error: {message}");
-                if matches!(self.talk_to, Some(Source::Room(_))) {
+                if matches!(self.talk_to, Some(Source::Room(_))) && self.awaiting_floor() {
                     self.refused(message)
                 } else {
                     self.say(message)
@@ -3085,6 +3119,11 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
         out
     }
+}
+
+/// An error's text, ready to end with a full stop of our own.
+fn sentence(text: &str) -> &str {
+    text.trim_end_matches(['.', ' '])
 }
 
 /// A running engine on its own thread.
@@ -3130,7 +3169,8 @@ pub fn start(login: Login, mut notify: impl FnMut(Event) + Send + 'static) -> Ha
                 }
                 Err(e) => {
                     notify(Event::Say(format!(
-                        "No microphone, so you can listen but not talk: {e:#}."
+                        "No microphone, so you can listen but not talk: {}.",
+                        sentence(&format!("{e:#}"))
                     )));
                     None
                 }
@@ -3141,7 +3181,10 @@ pub fn start(login: Login, mut notify: impl FnMut(Event) + Send + 'static) -> Ha
                     Some(s)
                 }
                 Err(e) => {
-                    notify(Event::Say(format!("No speakers: {e:#}.")));
+                    notify(Event::Say(format!(
+                        "No speakers: {}.",
+                        sentence(&format!("{e:#}"))
+                    )));
                     None
                 }
             };

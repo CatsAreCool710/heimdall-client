@@ -373,6 +373,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         };
         self.keys.forget(id);
         self.pending_rules.remove(id);
+        self.room_gone(id);
         let Target::Channel(name) = r.conversation else {
             return Vec::new();
         };
@@ -390,6 +391,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         };
         self.keys.forget(id);
         self.pending_rules.remove(id);
+        self.room_gone(id);
         let Target::Channel(name) = r.conversation else {
             return Vec::new();
         };
