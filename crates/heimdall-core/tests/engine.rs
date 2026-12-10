@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use heimdall_core::audio::Tone;
-use heimdall_core::engine::{self, Command, Event, Login, Mic, Moderate, Secret, Speaker};
+use heimdall_core::engine::{self, Command, Event, Login, Mic, Moderate, Refusal, Secret, Speaker};
 use heimdall_e2ee::RoomKey;
 use heimdall_proto::moderation::Domains;
 use heimdall_proto::{Availability, ClientMessage, Status, Target};
@@ -291,6 +291,20 @@ fn echo() -> Target {
     Target::Contact("Echo".into())
 }
 
+/// Talking on or off in a conversation, as asked for in the program
+/// running the engine.
+fn talking(on: bool, to: &Target) -> Event {
+    Event::Talking {
+        on,
+        to: Some(to.clone()),
+        scripted: false,
+    }
+}
+
+fn is_talking(e: &Event) -> bool {
+    matches!(e, Event::Talking { .. })
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn bad_password_closes_with_the_reason() {
     let server = start_server().await;
@@ -333,15 +347,9 @@ async fn echo_round_trip() {
     let mut kim = Client::logged_in(&server, "Kim").await;
 
     kim.send(Command::TalkStart(echo()));
-    assert_eq!(
-        kim.wait(|e| matches!(e, Event::Talking(_))).await,
-        Event::Talking(true)
-    );
+    assert_eq!(kim.wait(is_talking).await, talking(true, &echo()));
     kim.send(Command::TalkStop);
-    assert_eq!(
-        kim.wait(|e| matches!(e, Event::Talking(_))).await,
-        Event::Talking(false)
-    );
+    assert_eq!(kim.wait(is_talking).await, talking(false, &echo()));
 
     kim.wait_say("Echo done").await;
     // Let go before the grant arrived: the frames were held, not lost.
@@ -430,7 +438,9 @@ async fn staying_logged_in_uses_a_device_token() {
     again.send(Command::Send(ClientMessage::ForgetDevice));
     again.wait_say("This device is logged out").await;
     let mut third = Client::start_with(token_login(&token));
-    third.wait(|e| matches!(e, Event::LoginRefused)).await;
+    third
+        .wait(|e| matches!(e, Event::LoginRefused(Refusal::Invalid)))
+        .await;
 }
 
 /// What a person does in their browser: log in on the server's page and
@@ -482,6 +492,56 @@ async fn approve_in_browser(server: &str, url: &str, name: &str) -> String {
     page[at..at + page[at..].find("</code>").unwrap()].to_string()
 }
 
+/// Pressing talk again while a turn is on leaves the turn on, and says so,
+/// so it can still be stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn starting_while_talking_keeps_the_turn_on() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+
+    kim.send(Command::TalkStart(echo()));
+    assert_eq!(kim.wait(is_talking).await, talking(true, &echo()));
+    kim.send(Command::TalkStart(Target::Contact(
+        "Sam@example.org".into(),
+    )));
+    // The turn on now, to where it is: not talking off.
+    assert_eq!(kim.wait(is_talking).await, talking(true, &echo()));
+    kim.wait_say("Already talking to Echo").await;
+    kim.send(Command::TalkStop);
+    assert_eq!(kim.wait(is_talking).await, talking(false, &echo()));
+    kim.wait_say("Echo done").await;
+}
+
+/// A turn a script starts through the control socket says so, and what
+/// only the program running Heimdall may do is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn scripted_turns_are_marked_and_account_commands_refused() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+
+    kim.send(Command::Scripted(Box::new(Command::TalkStart(echo()))));
+    assert_eq!(
+        kim.wait(is_talking).await,
+        Event::Talking {
+            on: true,
+            to: Some(echo()),
+            scripted: true
+        }
+    );
+    kim.send(Command::Scripted(Box::new(Command::TalkStop)));
+    assert_eq!(
+        kim.wait(is_talking).await,
+        Event::Talking {
+            on: false,
+            to: Some(echo()),
+            scripted: true
+        }
+    );
+    kim.send(Command::Scripted(Box::new(Command::ChangeKeys)));
+    kim.wait_say(heimdall_core::control::ONLY_WHERE_RUNNING)
+        .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn quic_first_and_the_websocket_without_it() {
     for quic in [true, false] {
@@ -494,9 +554,11 @@ async fn quic_first_and_the_websocket_without_it() {
         );
         // Echo plays back either way: audio as datagrams, or WebSocket frames.
         c.send(Command::TalkStart(echo()));
-        c.wait(|e| matches!(e, Event::Talking(true))).await;
+        c.wait(|e| matches!(e, Event::Talking { on: true, .. }))
+            .await;
         c.send(Command::TalkStop);
-        c.wait(|e| matches!(e, Event::Talking(false))).await;
+        c.wait(|e| matches!(e, Event::Talking { on: false, .. }))
+            .await;
         c.wait_say("Echo done").await;
         let voice = c.played().iter().filter(|p| !p.starts_with("tone")).count();
         assert!(voice >= 3, "with QUIC {quic}: {:?}", c.played());
@@ -633,12 +695,16 @@ async fn channel_admins_take_over_set_limits_and_ban() {
 
     // A ban puts Sam out and keeps him out.
     kim.send(moderate(Moderate::Ban("Sam".into())));
-    sam.wait_say("You are not allowed in General").await;
+    // The signed rules say so too, so it comes off his channels.
+    sam.wait_say("You are not allowed in General: banned").await;
     kim.send(moderate(Moderate::Show));
     kim.wait_say("Banned: Sam").await;
-    // The server keeps him out: adding it again does not let him in.
+    // The server keeps him out: adding it again does not let him in. This
+    // time the device has no signed rules saying so, only the server's
+    // word, so nothing of it is taken away.
     sam.send(Command::AddChannel("General".into()));
-    sam.wait_say("You are not allowed in General").await;
+    sam.wait_say("The server says you are not allowed in General, but the rules its admins signed do not say so")
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -763,10 +829,11 @@ async fn a_ban_moves_an_invite_only_channel_to_a_new_key() {
     kim.wait_say("Sam done").await;
 
     // The old link leads nowhere: Bo was not in the group the new key was
-    // sealed for. Nor would a new account be.
+    // sealed for. Nor would a new account be. Having forgotten the channel
+    // when banned, Bo has no admin key to check the move with, and hears
+    // it is the server's word.
     bo.send(Command::JoinLink(link));
-    bo.wait_say("Den moved to a new key that you were not given")
-        .await;
+    bo.wait_say("The server says Den moved to a new key").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -821,8 +888,12 @@ async fn invitations_wait_unless_from_verified_contacts_with_auto_join() {
     else {
         unreachable!()
     };
+    assert!(waiting[0].contact && !waiting[0].verified);
     sam.send(Command::DeclineInvitation(waiting[0].id.clone()));
     sam.wait_say("Declined the invitation to Lobby").await;
+    // Invitations sent before declining are dropped if they come again; a
+    // new one, sent later, is not. Times are in whole seconds.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
 
     // Verified, with joining at once on.
     sam.send(Command::SetVerified("Kim".into(), true));
@@ -956,14 +1027,8 @@ async fn channel_talk_and_busy() {
 
     // Sam is refused and his turn is over at once.
     sam.send(Command::TalkStart(general.clone()));
-    assert_eq!(
-        sam.wait(|e| matches!(e, Event::Talking(_))).await,
-        Event::Talking(true)
-    );
-    assert_eq!(
-        sam.wait(|e| matches!(e, Event::Talking(_))).await,
-        Event::Talking(false)
-    );
+    assert_eq!(sam.wait(is_talking).await, talking(true, &general));
+    assert_eq!(sam.wait(is_talking).await, talking(false, &general));
     sam.wait_say("Kim is talking").await;
 
     kim.send(Command::TalkStop);
@@ -1582,7 +1647,9 @@ async fn giving_back_a_temporary_login_keeps_the_keys() {
         remember_as: None,
         key_store: None,
     });
-    again.wait(|e| matches!(e, Event::LoginRefused)).await;
+    again
+        .wait(|e| matches!(e, Event::LoginRefused(Refusal::Invalid)))
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1641,4 +1708,54 @@ async fn a_removed_contact_back_with_other_keys_is_a_key_change() {
         .await;
     kim.send(Command::AcceptKeys("Sam".into()));
     kim.wait_say("Accepted Sam's new keys").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn channel_keys_never_go_to_or_come_from_a_contact_s_changed_keys() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    befriend(&mut kim, &mut sam).await;
+    kim.send(Command::SetVerified("Sam".into(), true));
+    kim.wait(|e| matches!(e, Event::Lists { contacts, .. } if contacts.iter().any(|c| c.name == "Sam" && c.verified)))
+        .await;
+    kim.send(Command::CreatePrivateChannel("Den".into()));
+    kim.wait(|e| *e == Event::Secured(Target::Channel("Den".into())))
+        .await;
+
+    // Sam starts over with new keys: the server could have done the same.
+    let mut new_phone = Client::start(&server, "Sam", PASSWORD);
+    new_phone
+        .wait(|e| matches!(e, Event::NeedsLink { .. }))
+        .await;
+    new_phone.send(Command::StartOver);
+    new_phone.wait(|e| *e == Event::Linked).await;
+    kim.wait(|e| matches!(e, Event::KeysChanged { .. })).await;
+
+    // Kim's channel key does not go to keys she has not accepted.
+    kim.send(Command::InviteToChannel {
+        channel: "Den".into(),
+        who: "Sam".into(),
+    });
+    kim.wait_say("Sam's keys are not the ones you accepted for them, so nothing was sent")
+        .await;
+
+    // Nor does an invitation signed with them reach her lists. To the new
+    // device Kim is nobody it has checked, which it is told.
+    let trap = Target::Channel("Trap".into());
+    new_phone.send(Command::CreatePrivateChannel("Trap".into()));
+    new_phone.wait(|e| *e == Event::Secured(trap.clone())).await;
+    let invite = || Command::InviteToChannel {
+        channel: "Trap".into(),
+        who: "Kim".into(),
+    };
+    new_phone.send(invite());
+    new_phone.wait_say("Looking up Kim").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    new_phone.send(invite());
+    new_phone.wait_say("Kim is not in your contacts").await;
+    kim.wait_say(
+        "An invitation to a channel from Sam was signed with keys you have not accepted for them",
+    )
+    .await;
 }

@@ -78,7 +78,12 @@ pub fn init(level: Level) {
     LEVEL.store(level as u8, Ordering::Relaxed);
     let (filter, handle) = reload::Layer::new(filter);
     let file = dir().and_then(|dir| {
-        std::fs::create_dir_all(&dir).ok()?;
+        // The data folder keeps keys and logins too: made private before
+        // anything is written in it, like the log folder itself.
+        if let Some(data) = dir.parent() {
+            crate::links::create_private_dir(data).ok()?;
+        }
+        crate::links::create_private_dir(&dir).ok()?;
         RollingFileAppender::builder()
             .rotation(Rotation::DAILY)
             .filename_prefix("heimdall")

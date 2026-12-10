@@ -8,28 +8,100 @@
 //!
 //! It is a local socket only this user can open: `control.sock` in a
 //! private folder of `$XDG_RUNTIME_DIR` on Linux (or `$HEIMDALL_SOCKET`),
-//! a named pipe only this user can open on Windows. Each line is JSON: a
-//! [`Command`] from a client, an [`Event`] from the engine. A client that
-//! connects first gets the current state again (the lists, status,
-//! invitations, ...), then every event as it comes.
+//! a named pipe named after the user's security id, that only this user
+//! can open, on Windows. Both sides check that the other runs as the same
+//! user. Each line is JSON: a [`Command`] from a client, an [`Event`] from
+//! the engine. A client that connects first gets the current state again
+//! (the lists, status, invitations, ...), then every event as it comes.
+//!
+//! Only everyday commands are taken from the socket (see [`allowed`]):
+//! what changes the account's keys or this device's login is done in the
+//! program running Heimdall, and the secrets those show stay there.
 
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
+use futures_util::StreamExt;
+use heimdall_proto::ClientMessage;
 use interprocess::local_socket::tokio::{Listener, Stream, prelude::*};
 use interprocess::local_socket::{ListenerOptions, Name};
 use parking_lot::Mutex;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::broadcast;
+use tokio_util::codec::{FramedRead, LinesCodec};
 
 use crate::engine::{Command, Event};
 
 /// Longest line a client may send, in bytes.
 const MAX_LINE: usize = 64 * 1024;
 
+/// Longest line of events a client takes, in bytes: a long history fits.
+const MAX_EVENT_LINE: usize = 16 * 1024 * 1024;
+
 /// Events kept for clients that connect later.
 const EVENTS_KEPT: usize = 256;
+
+/// How long to wait before accepting again after accepting failed.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
+/// What a program connected through the socket is told when it asks for
+/// something only the program running Heimdall may do.
+pub const ONLY_WHERE_RUNNING: &str = "That can only be done in the program running Heimdall.";
+
+/// Said by [`connect`]'s `Event::Closed` when the program running
+/// Heimdall goes away (it stopped, or stopped serving the socket), as
+/// against the engine's own `Closed` passed on while that program carries
+/// on, say to connect again.
+pub const STOPPED: &str = "Heimdall stopped.";
+
+/// Told to connected programs instead of the code for linking this device.
+pub const LINK_WHERE_RUNNING: &str = "This device is not linked to your account yet. Link it, recover the account or start over in the program running Heimdall. For Heimdall running in the background, stop it, then run heimdall-cli on its own.";
+
+/// Whether a program connected through the socket may have the engine do
+/// `command`. Talking, messages, history, lists, moderation and server
+/// administration are allowed; linking devices, new keys, recovery,
+/// logging out and other raw account requests are not. Commands added
+/// later are refused until listed here.
+pub fn allowed(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::TalkStart(_)
+            | Command::TalkStop
+            | Command::AddChannel(_)
+            | Command::CreateChannel(_)
+            | Command::CreatePrivateChannel(_)
+            | Command::InviteToChannel { .. }
+            | Command::AcceptInvitation(_)
+            | Command::DeclineInvitation(_)
+            | Command::SetAutoJoin(_)
+            | Command::JoinLink(_)
+            | Command::ChannelLink(_)
+            | Command::AddContact(_)
+            | Command::Remove(_)
+            | Command::Who(_)
+            | Command::Moderate { .. }
+            | Command::Solo(_)
+            | Command::Nudge(_)
+            | Command::SendMessage { .. }
+            | Command::History(_)
+            | Command::PlayMissed(_)
+            | Command::PlayItem { .. }
+            | Command::PlayAgain
+            | Command::StopPlaying
+            | Command::MarkHeard { .. }
+            | Command::DeleteItem { .. }
+            | Command::ClearHistory(_)
+            | Command::SetRetention(..)
+            | Command::HistoryLimits(_)
+            | Command::SetStatus(_)
+            | Command::SafetyWords(_)
+            | Command::SetVerified(..)
+            | Command::AcceptKeys(_)
+            | Command::Send(ClientMessage::Admin(_))
+    )
+}
 
 /// Where the socket is, for showing.
 pub fn socket_name() -> String {
@@ -39,7 +111,7 @@ pub fn socket_name() -> String {
     }
     #[cfg(windows)]
     {
-        pipe_name()
+        pipe_name().unwrap_or_else(|e| format!("(no pipe: {e})"))
     }
 }
 
@@ -48,27 +120,33 @@ fn socket_path() -> std::path::PathBuf {
     if let Some(path) = std::env::var_os("HEIMDALL_SOCKET") {
         return path.into();
     }
+    default_socket_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("control.sock")
+}
+
+/// The folder Heimdall keeps its socket in when `HEIMDALL_SOCKET` does not
+/// say where: this one, and only this one, is made private. A socket
+/// placed elsewhere is left to whoever chose the place.
+#[cfg(unix)]
+fn default_socket_dir() -> Option<std::path::PathBuf> {
+    if std::env::var_os("HEIMDALL_SOCKET").is_some() {
+        return None;
+    }
     match std::env::var_os("XDG_RUNTIME_DIR") {
-        Some(dir) => std::path::PathBuf::from(dir)
-            .join("heimdall")
-            .join("control.sock"),
-        None => crate::links::data_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("control.sock"),
+        Some(dir) => Some(std::path::PathBuf::from(dir).join("heimdall")),
+        None => crate::links::data_dir(),
     }
 }
 
+/// The pipe's name: after the user's security id, which, unlike the user
+/// name, no other account shares.
 #[cfg(windows)]
-fn pipe_name() -> String {
+fn pipe_name() -> io::Result<String> {
     if let Ok(name) = std::env::var("HEIMDALL_SOCKET") {
-        return name;
+        return Ok(name);
     }
-    let user = std::env::var("USERNAME").unwrap_or_default();
-    let user: String = user
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    format!("heimdall-control-{user}")
+    Ok(format!("heimdall-control-{}", win::own_sid()?))
 }
 
 fn name() -> io::Result<Name<'static>> {
@@ -80,63 +158,176 @@ fn name() -> io::Result<Name<'static>> {
     #[cfg(windows)]
     {
         use interprocess::local_socket::{GenericNamespaced, ToNsName};
-        pipe_name().to_ns_name::<GenericNamespaced>()
+        pipe_name()?.to_ns_name::<GenericNamespaced>()
     }
 }
 
-/// Whether some program serves the socket now.
+fn in_use() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AddrInUse,
+        "another Heimdall serves the control socket",
+    )
+}
+
+fn other_user() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "the control socket is served by another user",
+    )
+}
+
+/// Both ways of a connection.
+trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
+
+/// Connects to the program serving the socket, and checks it runs as this
+/// user. Must be called inside a Tokio runtime.
+#[cfg(unix)]
+async fn connect_checked() -> io::Result<Box<dyn Duplex>> {
+    let stream = Stream::connect(name()?).await?;
+    if !same_user(&stream) {
+        return Err(other_user());
+    }
+    Ok(Box::new(stream))
+}
+
+/// Connects to the program serving the pipe, and checks it runs as this
+/// user. The pipe is opened for identification only, so whoever serves it
+/// cannot act as this user. Must be called inside a Tokio runtime.
+#[cfg(windows)]
+async fn connect_checked() -> io::Result<Box<dyn Duplex>> {
+    use std::os::windows::io::AsRawHandle;
+    use tokio::net::windows::named_pipe::ClientOptions;
+    use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+    use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
+
+    let path = format!(r"\\.\pipe\{}", pipe_name()?);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let client = loop {
+        match ClientOptions::new()
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(&path)
+        {
+            Ok(client) => break client,
+            // Every instance taken for a moment: the server makes another.
+            Err(e)
+                if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let server = win::pipe_server_pid(client.as_raw_handle())?;
+    if !win::runs_as_this_user(server)? {
+        return Err(other_user());
+    }
+    Ok(Box::new(client))
+}
+
+/// Whether some program of this user serves the socket now.
 pub fn running() -> bool {
     std::thread::spawn(|| {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .ok()
-            .is_some_and(|rt| {
-                rt.block_on(async { Stream::connect(name()?).await })
-                    .is_ok()
-            })
+            .is_some_and(|rt| rt.block_on(connect_checked()).is_ok())
     })
     .join()
     .unwrap_or(false)
 }
 
+/// What keeps the socket this program's while it serves: on Linux, a lock
+/// on a file next to the socket, so two programs starting at once cannot
+/// both take it.
+#[cfg(unix)]
+type Claim = Option<std::fs::File>;
+#[cfg(windows)]
+type Claim = ();
+
 /// Makes the socket: the one systemd handed over, if it started this
-/// program for its socket, else a new one. Fails if another program serves
-/// it already. Must be called inside a Tokio runtime.
-fn listen() -> io::Result<Listener> {
+/// program for its socket, else a new one. Fails with
+/// [`io::ErrorKind::AddrInUse`] if another program serves it already.
+/// Must be called inside a Tokio runtime.
+async fn listen() -> io::Result<(Listener, Claim)> {
     #[cfg(unix)]
     {
+        // Started by systemd for its socket: the socket answers, but it is
+        // this program's to serve.
         let mut fds = listenfd::ListenFd::from_env();
         if let Ok(Some(std)) = fds.take_unix_listener(0) {
             std.set_nonblocking(true)?;
             let fd = std::os::fd::OwnedFd::from(std);
             let uds = interprocess::os::unix::uds_local_socket::tokio::Listener::try_from(fd)?;
-            return Ok(Listener::from(uds));
+            return Ok((Listener::from(uds), None));
         }
         let path = socket_path();
-        if let Some(dir) = path.parent() {
-            crate::links::create_private_dir(dir)?;
+        if let Some(dir) = default_socket_dir() {
+            crate::links::create_private_dir(&dir)?;
         }
+        let claim = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .mode(0o600)
+                .open(path.with_extension("lock"))?
+        };
+        match claim.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Err(in_use()),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+        // A program that holds no lock may serve it still.
+        if connect_checked().await.is_ok() {
+            return Err(in_use());
+        }
+        // Whatever is left there is from a program that stopped: with the
+        // lock held, nobody else is making it now.
         use interprocess::os::unix::local_socket::ListenerOptionsExt;
-        ListenerOptions::new()
+        let listener = ListenerOptions::new()
             .name(name()?)
             .mode(0o600)
             .try_overwrite(true)
-            .create_tokio()
+            .create_tokio()?;
+        Ok((listener, Some(claim)))
     }
     #[cfg(windows)]
     {
         use interprocess::os::windows::local_socket::ListenerOptionsExt;
         use interprocess::os::windows::security_descriptor::SecurityDescriptor;
-        // Protected: only the pipe's owner, and the system, may open it.
-        let sddl = widestring::U16CString::from_str("D:P(A;;GA;;;OW)(A;;GA;;;SY)")
-            .map_err(io::Error::other)?;
-        ListenerOptions::new()
+        if connect_checked().await.is_ok() {
+            return Err(in_use());
+        }
+        // Protected: only this user, and the system, may open it. The
+        // user by their security id, not as the owner: for a program run
+        // as administrator, the owner is the Administrators group.
+        let sddl = format!("D:P(A;;GA;;;{})(A;;GA;;;SY)", win::own_sid()?);
+        let sddl = widestring::U16CString::from_str(sddl).map_err(io::Error::other)?;
+        let listener = ListenerOptions::new()
             .name(name()?)
             .security_descriptor(SecurityDescriptor::deserialize(&sddl)?)
             .create_tokio()
+            .map_err(|e| {
+                // The first instance of the name is another program's.
+                if e.kind() == io::ErrorKind::PermissionDenied {
+                    io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        "another program holds the control pipe's name",
+                    )
+                } else {
+                    e
+                }
+            })?;
+        Ok((listener, ()))
     }
 }
+
+/// Where [`Hub::tell`] keeps what it said.
+const TOLD: &str = "9 told";
 
 /// What the engine said that a client connecting later needs: the newest
 /// of each kind of state.
@@ -148,16 +339,24 @@ struct State {
 impl State {
     fn keep(&mut self, event: &Event) {
         let kind = match event {
-            Event::Connected { .. } => "0 connected",
+            Event::Connected { .. } => {
+                self.latest.remove(TOLD);
+                "0 connected"
+            }
             Event::OwnStatus(_) => "1 status",
             Event::AdminChanged(_) | Event::Admin { .. } => "2 admin",
             Event::Lists { .. } => "3 lists",
             Event::Invitations { .. } => "4 invitations",
             Event::Missed(_) => "5 missed",
-            Event::Talking(_) => "6 talking",
+            Event::Talking { .. } => "6 talking",
             Event::Motd(_) => "7 motd",
             Event::Keep(_) => "8 keep",
-            Event::NeedsLink { .. } => "9 link",
+            // What `NeedsLink` becomes for the socket.
+            Event::Say(text) if text == LINK_WHERE_RUNNING => "9 link",
+            Event::Linked => {
+                self.latest.remove("9 link");
+                return;
+            }
             Event::Closed(_) => {
                 self.latest.clear();
                 return;
@@ -168,30 +367,133 @@ impl State {
     }
 }
 
-/// The serving side: give it every event the engine sends. Serving stops
-/// when the last clone is dropped: connected clients get the events
-/// already published, then the connection closes.
-#[derive(Clone)]
-pub struct Hub(Arc<Serving>);
+/// What of an engine event goes out on the socket. The login token, the
+/// code for linking this device and a new recovery key stay with the
+/// program running Heimdall, which shows them.
+fn for_socket(event: &Event) -> Option<Event> {
+    match event {
+        Event::DeviceToken(_) | Event::RecoveryKey { .. } => None,
+        Event::NeedsLink { .. } => Some(Event::Say(LINK_WHERE_RUNNING.into())),
+        other => Some(other.clone()),
+    }
+}
+
+/// The control socket of a session: it keeps the state scripts need from
+/// the start, whether or not it is served yet, so serving it later still
+/// gives connecting programs the lists, status and talking. Give it every
+/// event the engine sends. Clones share it; when the last goes, serving
+/// stops.
+#[derive(Clone, Default)]
+pub struct Hub(Arc<Inner>);
+
+#[derive(Default)]
+struct Inner {
+    state: Arc<Mutex<State>>,
+    serving: Mutex<Option<Serving>>,
+}
 
 struct Serving {
-    /// `None` once stopping, so clients see the end of the events.
+    /// Dropped first when stopping, so clients see the end of the events.
     events: Option<broadcast::Sender<Event>>,
-    state: Arc<Mutex<State>>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// A hub stopping on a thread of its own; serving again waits for it, so
+/// the socket is free.
+static STOPPING: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+
 impl Hub {
-    /// Passes an event on to the connected clients.
+    /// A hub that keeps the state but does not serve yet.
+    pub fn new() -> Hub {
+        Hub::default()
+    }
+
+    /// Passes an event on to the connected clients, and keeps what a
+    /// client connecting later needs.
     pub fn publish(&self, event: &Event) {
-        // The login token stays with the program that keeps it.
-        if matches!(event, Event::DeviceToken(_)) {
+        let Some(event) = for_socket(event) else {
             return;
+        };
+        // One lock for both, so a client connecting meanwhile gets the
+        // event either in its state or after it.
+        let mut state = self.0.state.lock();
+        state.keep(&event);
+        if let Some(events) = self
+            .0
+            .serving
+            .lock()
+            .as_ref()
+            .and_then(|s| s.events.as_ref())
+        {
+            let _ = events.send(event);
         }
-        self.0.state.lock().keep(event);
-        if let Some(events) = &self.0.events {
-            let _ = events.send(event.clone());
+        drop(state);
+    }
+
+    /// Tells the connected clients something, and those that connect
+    /// later too until the engine connects or closes: such as why the
+    /// program running Heimdall is about to stop, for the program whose
+    /// connecting started it.
+    pub fn tell(&self, text: &str) {
+        let event = Event::Say(text.to_string());
+        let mut state = self.0.state.lock();
+        state.latest.insert(TOLD, event.clone());
+        if let Some(events) = self
+            .0
+            .serving
+            .lock()
+            .as_ref()
+            .and_then(|s| s.events.as_ref())
+        {
+            let _ = events.send(event);
+        }
+        drop(state);
+    }
+
+    /// Whether the socket is served.
+    pub fn serving(&self) -> bool {
+        self.0.serving.lock().is_some()
+    }
+
+    /// Serves the socket on a thread of its own: commands from clients go,
+    /// wrapped in [`Command::Scripted`], to `commands`, and events published
+    /// go to them. Fails with [`io::ErrorKind::AddrInUse`] if another
+    /// program serves it already; other errors are other problems.
+    pub fn serve(&self, commands: impl Fn(Command) + Send + Sync + 'static) -> io::Result<()> {
+        if self.serving() {
+            return Ok(());
+        }
+        // A hub stopping in the background lets go of the socket first.
+        let stopping = STOPPING.lock().take();
+        if let Some(stopping) = stopping {
+            let _ = stopping.join();
+        }
+        let serving = start(self.0.state.clone(), commands)?;
+        *self.0.serving.lock() = Some(serving);
+        Ok(())
+    }
+
+    /// Stops serving, and waits up to a second for clients to take the
+    /// last events. The state is kept for serving again.
+    pub fn stop(&self) {
+        let serving = self.0.serving.lock().take();
+        drop(serving);
+    }
+
+    /// Stops serving without waiting: for a user interface's thread.
+    pub fn stop_in_background(&self) {
+        let Some(serving) = self.0.serving.lock().take() else {
+            return;
+        };
+        let thread = std::thread::Builder::new()
+            .name("heimdall-control-stop".into())
+            .spawn(move || drop(serving));
+        if let Ok(thread) = thread {
+            let earlier = STOPPING.lock().replace(thread);
+            if let Some(earlier) = earlier {
+                let _ = earlier.join();
+            }
         }
     }
 }
@@ -213,27 +515,23 @@ impl Drop for Serving {
 }
 
 /// How long stopping waits for clients to take the last events.
-const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+const STOP_WAIT: Duration = Duration::from_secs(1);
 
-/// Serves the socket on a thread of its own: commands from clients go to
-/// `commands`, and events given to the returned [`Hub`] go to them. Fails
-/// if another program serves it already. Dropping the hub (every clone of
-/// it) stops serving.
+/// Serves the socket on a thread of its own, as [`Hub::serve`] does, with
+/// a new hub. Dropping the hub (every clone of it) stops serving.
 pub fn serve(commands: impl Fn(Command) + Send + Sync + 'static) -> io::Result<Hub> {
-    // Started by systemd for its socket: the socket answers, but it is
-    // this program's to serve.
-    let handed_over = cfg!(unix) && std::env::var_os("LISTEN_FDS").is_some();
-    if !handed_over && running() {
-        return Err(io::Error::new(
-            io::ErrorKind::AddrInUse,
-            "another Heimdall serves the control socket",
-        ));
-    }
+    let hub = Hub::new();
+    hub.serve(commands)?;
+    Ok(hub)
+}
+
+fn start(
+    state: Arc<Mutex<State>>,
+    commands: impl Fn(Command) + Send + Sync + 'static,
+) -> io::Result<Serving> {
     let (events, events_rx) = broadcast::channel(EVENTS_KEPT);
-    let state: Arc<Mutex<State>> = Arc::default();
     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-    let served = state.clone();
     let thread = std::thread::Builder::new()
         .name("heimdall-control".into())
         .spawn(move || {
@@ -245,7 +543,8 @@ pub fn serve(commands: impl Fn(Command) + Send + Sync + 'static) -> io::Result<H
                 Err(e) => return drop(ready_tx.send(Err(e))),
             };
             runtime.block_on(async move {
-                let listener = match listen() {
+                // The claim is held for as long as the socket is served.
+                let (listener, _claim) = match listen().await {
                     Ok(l) => {
                         let _ = ready_tx.send(Ok(()));
                         l
@@ -263,7 +562,12 @@ pub fn serve(commands: impl Fn(Command) + Send + Sync + 'static) -> io::Result<H
                             Ok(s) => s,
                             Err(e) => {
                                 tracing::warn!("control socket: {e}");
-                                continue;
+                                // Not again at once: a lasting fault would
+                                // keep this thread busy.
+                                tokio::select! {
+                                    _ = &mut stop_rx => break,
+                                    _ = tokio::time::sleep(ACCEPT_BACKOFF) => continue,
+                                }
                             }
                         },
                     };
@@ -271,10 +575,17 @@ pub fn serve(commands: impl Fn(Command) + Send + Sync + 'static) -> io::Result<H
                         tracing::warn!("control socket: a connection from another user");
                         continue;
                     }
-                    let events = events_rx.resubscribe();
-                    let (state, commands) = (served.clone(), commands.clone());
+                    // The state so far, and the events after it: taken
+                    // together under the lock publishing holds, so none
+                    // comes twice or is missed.
+                    let (catch_up, events) = {
+                        let state = state.lock();
+                        let kept: Vec<Event> = state.latest.values().cloned().collect();
+                        (kept, events_rx.resubscribe())
+                    };
+                    let commands = commands.clone();
                     clients.spawn(async move {
-                        if let Err(e) = client(stream, events, state, commands).await {
+                        if let Err(e) = client(stream, catch_up, events, commands).await {
                             tracing::debug!("control client: {e}");
                         }
                     });
@@ -287,16 +598,15 @@ pub fn serve(commands: impl Fn(Command) + Send + Sync + 'static) -> io::Result<H
     ready_rx
         .recv()
         .map_err(|_| io::Error::other("the control socket stopped"))??;
-    Ok(Hub(Arc::new(Serving {
+    Ok(Serving {
         events: Some(events),
-        state,
         stop: Some(stop_tx),
         thread: Some(thread),
-    })))
+    })
 }
 
-/// On Linux, only this user's programs: the socket's mode already says so,
-/// and the peer's user id is checked too.
+/// Whether the other end runs as this user. Fails closed: a peer that
+/// cannot be checked is refused.
 fn same_user(stream: &Stream) -> bool {
     #[cfg(unix)]
     {
@@ -304,47 +614,54 @@ fn same_user(stream: &Stream) -> bool {
             .peer_creds()
             .ok()
             .and_then(|c| c.euid())
-            .is_none_or(|uid| uid == rustix::process::geteuid().as_raw())
+            .is_some_and(|uid| uid == rustix::process::geteuid().as_raw())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = stream;
-        true
+        stream
+            .peer_creds()
+            .ok()
+            .and_then(|c| c.pid())
+            .is_some_and(|pid| win::runs_as_this_user(pid).unwrap_or(false))
     }
 }
 
 async fn client(
     stream: Stream,
+    catch_up: Vec<Event>,
     mut events: broadcast::Receiver<Event>,
-    state: Arc<Mutex<State>>,
     commands: Arc<impl Fn(Command) + Send + Sync + 'static>,
 ) -> io::Result<()> {
-    let mut write = &stream;
-    let catch_up: Vec<Event> = state.lock().latest.values().cloned().collect();
+    // `&Stream` reads and writes both.
+    let (read, mut write) = (&stream, &stream);
     for event in catch_up {
         write_event(&mut write, &event).await?;
     }
-    let mut lines = BufReader::new(&stream);
-    let mut line = String::new();
+    // Keeps a line begun when an event goes out in between: waiting for
+    // the next line can stop and start again without losing any of it.
+    let mut lines = FramedRead::new(read, LinesCodec::new_with_max_length(MAX_LINE));
     loop {
         tokio::select! {
             // Commands first: a client that writes its last command and
             // hangs up still has it done, even if an event for it fails
             // to go out.
             biased;
-            read = read_line(&mut lines, &mut line) => {
-                if read? == 0 {
-                    return Ok(());
-                }
-                if !line.ends_with('\n') {
-                    return Err(io::Error::other("a line too long"));
-                }
-                match serde_json::from_str::<Command>(&line) {
-                    Ok(command) => commands(command),
+            line = lines.next() => match line {
+                None => return Ok(()),
+                Some(Err(e)) => return Err(io::Error::other(e)),
+                Some(Ok(line)) => match serde_json::from_str::<Command>(&line) {
+                    Ok(command) if allowed(&command) => {
+                        commands(Command::Scripted(Box::new(command)));
+                    }
+                    Ok(command) => {
+                        tracing::debug!("control: refused {command:?}");
+                        // Told to this client only.
+                        let no = Event::Say(ONLY_WHERE_RUNNING.into());
+                        write_event(&mut write, &no).await?;
+                    }
                     Err(e) => tracing::debug!("control: not a command: {e}"),
-                }
-                line.clear();
-            }
+                },
+            },
             event = events.recv() => match event {
                 Ok(event) => write_event(&mut write, &event).await?,
                 Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -356,30 +673,32 @@ async fn client(
     }
 }
 
-/// Reads a line of at most [`MAX_LINE`] bytes.
-async fn read_line(
-    lines: &mut BufReader<impl tokio::io::AsyncRead + Unpin>,
-    line: &mut String,
-) -> io::Result<usize> {
-    use tokio::io::AsyncReadExt;
-    lines.take(MAX_LINE as u64).read_line(line).await
-}
-
-async fn write_event(write: &mut (impl AsyncWriteExt + Unpin), event: &Event) -> io::Result<()> {
+async fn write_event(write: &mut (impl AsyncWrite + Unpin), event: &Event) -> io::Result<()> {
     let mut json = serde_json::to_vec(event).map_err(io::Error::other)?;
     json.push(b'\n');
     write.write_all(&json).await
 }
 
 /// The client side: commands to send to the program serving the socket.
-/// Dropping it disconnects.
+/// Dropping it disconnects, perhaps before the last commands are out; see
+/// [`Remote::finish`].
 pub struct Remote {
     commands: tokio::sync::mpsc::UnboundedSender<Command>,
+    /// Told when the connection's thread is done.
+    done: std::sync::mpsc::Receiver<()>,
 }
 
 impl Remote {
     pub fn send(&self, command: Command) {
         let _ = self.commands.send(command);
+    }
+
+    /// Disconnects once the commands sent so far are written, waiting at
+    /// most a few seconds: for a program about to end.
+    pub fn finish(self) {
+        let Remote { commands, done } = self;
+        drop(commands);
+        let _ = done.recv_timeout(Duration::from_secs(3));
     }
 }
 
@@ -389,9 +708,12 @@ impl Remote {
 pub fn connect(mut on_event: impl FnMut(Event) + Send + 'static) -> io::Result<Remote> {
     let (commands, mut commands_rx) = tokio::sync::mpsc::unbounded_channel::<Command>();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (done_tx, done) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("heimdall-control-client".into())
         .spawn(move || {
+            // Said when this thread ends, however it does.
+            let _done = DropSignal(done_tx);
             let runtime = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -400,37 +722,38 @@ pub fn connect(mut on_event: impl FnMut(Event) + Send + 'static) -> io::Result<R
                 Err(e) => return drop(ready_tx.send(Err(e))),
             };
             runtime.block_on(async move {
-                let stream = match name() {
-                    Ok(n) => Stream::connect(n).await,
-                    Err(e) => Err(e),
-                };
-                let stream = match stream {
+                let stream = match connect_checked().await {
                     Ok(s) => {
                         let _ = ready_tx.send(Ok(()));
                         s
                     }
                     Err(e) => return drop(ready_tx.send(Err(e))),
                 };
-                let mut write = &stream;
-                let mut lines = BufReader::new(&stream).lines();
+                let (read, mut write) = tokio::io::split(stream);
+                let mut lines =
+                    FramedRead::new(read, LinesCodec::new_with_max_length(MAX_EVENT_LINE));
                 loop {
                     tokio::select! {
-                        line = lines.next_line() => match line {
-                            Ok(Some(line)) => match serde_json::from_str::<Event>(&line) {
+                        line = lines.next() => match line {
+                            Some(Ok(line)) => match serde_json::from_str::<Event>(&line) {
                                 Ok(event) => on_event(event),
                                 Err(e) => tracing::debug!("control: not an event: {e}"),
                             },
                             _ => {
-                                on_event(Event::Closed("Heimdall stopped.".into()));
+                                on_event(Event::Closed(STOPPED.into()));
                                 return;
                             }
                         },
                         command = commands_rx.recv() => {
-                            let Some(command) = command else { return };
+                            // Every command sent is written before this.
+                            let Some(command) = command else {
+                                let _ = write.flush().await;
+                                return;
+                            };
                             let Ok(mut json) = serde_json::to_vec(&command) else { continue };
                             json.push(b'\n');
                             if write.write_all(&json).await.is_err() {
-                                on_event(Event::Closed("Heimdall stopped.".into()));
+                                on_event(Event::Closed(STOPPED.into()));
                                 return;
                             }
                         }
@@ -441,20 +764,140 @@ pub fn connect(mut on_event: impl FnMut(Event) + Send + 'static) -> io::Result<R
     ready_rx
         .recv()
         .map_err(|_| io::Error::other("could not connect"))??;
-    Ok(Remote { commands })
+    Ok(Remote { commands, done })
+}
+
+/// Sends on a channel when dropped.
+struct DropSignal(std::sync::mpsc::Sender<()>);
+
+impl Drop for DropSignal {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+/// Who runs a process, on Windows: the user's security id (SID) from the
+/// process's access token.
+#[cfg(windows)]
+mod win {
+    use std::io;
+    use std::os::windows::io::RawHandle;
+    use std::ptr::null_mut;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{
+        EqualSid, GetTokenInformation, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    /// A handle closed when dropped.
+    struct Owned(HANDLE);
+
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            // SAFETY: the handle is open and owned here.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// A process's `TOKEN_USER`, in a buffer aligned for it.
+    struct TokenUserBuf(Vec<u64>);
+
+    impl TokenUserBuf {
+        fn sid(&self) -> PSID {
+            // SAFETY: GetTokenInformation filled the buffer with a
+            // TOKEN_USER, and u64 alignment is enough for it.
+            unsafe { (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+        }
+    }
+
+    fn token_user(process: HANDLE) -> io::Result<TokenUserBuf> {
+        let mut token: HANDLE = null_mut();
+        // SAFETY: `process` is a process handle; `token` receives a new one.
+        if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let token = Owned(token);
+        let mut len = 0u32;
+        // SAFETY: asks only for the size needed.
+        unsafe { GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut len) };
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+        // SAFETY: the buffer holds at least `len` bytes.
+        let ok = unsafe {
+            GetTokenInformation(token.0, TokenUser, buf.as_mut_ptr().cast(), len, &mut len)
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(TokenUserBuf(buf))
+    }
+
+    fn own_user() -> io::Result<TokenUserBuf> {
+        // SAFETY: the current process's pseudo handle needs no closing.
+        token_user(unsafe { GetCurrentProcess() })
+    }
+
+    /// This user's security id as text, such as `S-1-5-21-...`.
+    pub fn own_sid() -> io::Result<String> {
+        let user = own_user()?;
+        let mut text = null_mut();
+        // SAFETY: the SID is valid while `user` lives; `text` gets a
+        // string to free with LocalFree.
+        if unsafe { ConvertSidToStringSidW(user.sid(), &mut text) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a NUL-ended string from ConvertSidToStringSidW.
+        let sid = unsafe { widestring::U16CStr::from_ptr_str(text) }.to_string_lossy();
+        // SAFETY: allocated by ConvertSidToStringSidW.
+        unsafe { LocalFree(text.cast()) };
+        Ok(sid)
+    }
+
+    /// Whether process `pid` runs as this user.
+    pub fn runs_as_this_user(pid: u32) -> io::Result<bool> {
+        // SAFETY: opens a handle, closed by `Owned`.
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let process = Owned(process);
+        let theirs = token_user(process.0)?;
+        let ours = own_user()?;
+        // SAFETY: both SIDs are valid while their buffers live.
+        Ok(unsafe { EqualSid(ours.sid(), theirs.sid()) } != 0)
+    }
+
+    /// The process serving a pipe this program connected to.
+    pub fn pipe_server_pid(pipe: RawHandle) -> io::Result<u32> {
+        let mut pid = 0u32;
+        // SAFETY: `pipe` is the client end of an open named pipe.
+        if unsafe { GetNamedPipeServerProcessId(pipe.cast(), &mut pid) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(pid)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use heimdall_proto::Target;
-    use std::time::Duration;
+    use heimdall_proto::{AdminRequest, Target};
 
-    #[test]
-    fn commands_and_events_cross_the_socket() {
+    /// One socket for the tests of this module, which take turns at it.
+    static SOCKET: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn use_test_socket() -> (std::sync::MutexGuard<'static, ()>, tempfile::TempDir) {
+        let guard = SOCKET.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
-        // SAFETY: set before any thread of this test reads it; tests in
-        // this crate do not read this variable otherwise.
+        // SAFETY: set while holding the lock, before any thread of these
+        // tests reads it; nothing else in this crate's tests reads it.
         unsafe {
             std::env::set_var(
                 "HEIMDALL_SOCKET",
@@ -465,23 +908,49 @@ mod tests {
                 },
             );
         }
+        (guard, dir)
+    }
+
+    fn talking(on: bool) -> Event {
+        Event::Talking {
+            on,
+            to: None,
+            scripted: false,
+        }
+    }
+
+    fn scripted(command: Command, want: impl Fn(&Command) -> bool) -> bool {
+        matches!(command, Command::Scripted(c) if want(&c))
+    }
+
+    #[test]
+    fn commands_and_events_cross_the_socket() {
+        let (_guard, _dir) = use_test_socket();
         let (got_tx, got_rx) = std::sync::mpsc::channel();
         let hub = serve(move |c| drop(got_tx.send(c))).unwrap();
         assert!(running());
-        // A second program does not take over.
-        assert!(serve(|_| {}).is_err());
+        // A second program does not take over, and is told why.
+        let second = serve(|_| {}).err().unwrap();
+        assert_eq!(second.kind(), io::ErrorKind::AddrInUse);
 
-        hub.publish(&Event::Talking(false));
+        hub.publish(&talking(false));
         hub.publish(&Event::DeviceToken("secret".into()));
+        hub.publish(&Event::RecoveryKey {
+            words: vec!["secret".into()],
+        });
         let (events_tx, events_rx) = std::sync::mpsc::channel();
         let remote = connect(move |e| drop(events_tx.send(e))).unwrap();
-        // The state so far comes first; the token never does.
+        // The state so far comes first; the secrets never do.
         let first = events_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(first, Event::Talking(false));
+        assert_eq!(first, talking(false));
 
         remote.send(Command::TalkStart(Target::Channel("Lobby".into())));
         let got = got_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(matches!(got, Command::TalkStart(Target::Channel(c)) if c == "Lobby"));
+        // Marked as from a script.
+        assert!(scripted(got, |c| matches!(
+            c,
+            Command::TalkStart(Target::Channel(n)) if n == "Lobby"
+        )));
 
         std::thread::sleep(Duration::from_millis(100));
         hub.publish(&Event::Say("hello".into()));
@@ -507,7 +976,158 @@ mod tests {
         assert!(!running());
     }
 
-    /// The lines scripts write, as the README shows them.
+    /// A command written in two pieces, with an event going out between
+    /// them, arrives whole.
+    #[test]
+    fn a_command_in_pieces_survives_an_event_between() {
+        let (_guard, _dir) = use_test_socket();
+        let (got_tx, got_rx) = std::sync::mpsc::channel();
+        let hub = serve(move |c| drop(got_tx.send(c))).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            use tokio::io::AsyncBufReadExt;
+            let stream = connect_checked().await.unwrap();
+            let (read, mut write) = tokio::io::split(stream);
+            let mut read = tokio::io::BufReader::new(read).lines();
+            let line = r#"{"Nudge":{"kind":"contact","name":"sam@example.org"}}"#;
+            let (first, rest) = line.split_at(20);
+            write.write_all(first.as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            hub.publish(&Event::Say("between".into()));
+            let said = read.next_line().await.unwrap().unwrap();
+            assert_eq!(said, r#"{"Say":"between"}"#);
+            write.write_all(rest.as_bytes()).await.unwrap();
+            write.write_all(b"\n").await.unwrap();
+            let got = got_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(scripted(got, |c| matches!(
+                c,
+                Command::Nudge(Target::Contact(n)) if n == "sam@example.org"
+            )));
+        });
+        drop(hub);
+    }
+
+    /// What changes keys or the login is refused, and only the client that
+    /// asked hears so.
+    #[test]
+    fn account_commands_are_refused_over_the_socket() {
+        let (_guard, _dir) = use_test_socket();
+        let (got_tx, got_rx) = std::sync::mpsc::channel();
+        let hub = serve(move |c| drop(got_tx.send(c))).unwrap();
+        let (asker_tx, asker_rx) = std::sync::mpsc::channel();
+        let asker = connect(move |e| drop(asker_tx.send(e))).unwrap();
+        let (other_tx, other_rx) = std::sync::mpsc::channel();
+        let _other = connect(move |e| drop(other_tx.send(e))).unwrap();
+        for command in [
+            Command::LinkDevice("12345678".into()),
+            Command::StartOver,
+            Command::ChangeKeys,
+            Command::SetUpRecovery,
+            Command::Recover("one two".into()),
+            Command::GiveBackLogin,
+            Command::Quit,
+            Command::Send(ClientMessage::ForgetDevice),
+            // A program cannot pass as the one running Heimdall.
+            Command::Scripted(Box::new(Command::TalkStop)),
+        ] {
+            asker.send(command);
+            let said = asker_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(said, Event::Say(ONLY_WHERE_RUNNING.into()));
+        }
+        // Server administration goes through.
+        asker.send(Command::Send(ClientMessage::Admin(AdminRequest::State)));
+        let got = got_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(scripted(got, |c| matches!(
+            c,
+            Command::Send(ClientMessage::Admin(AdminRequest::State))
+        )));
+        assert!(got_rx.try_recv().is_err());
+        assert!(other_rx.try_recv().is_err());
+        asker.finish();
+        drop(hub);
+    }
+
+    /// A program that connects late is told this device needs linking,
+    /// but not the code, and no more once it is linked.
+    #[test]
+    fn the_link_code_stays_with_the_program_running_heimdall() {
+        let mut state = State::default();
+        for event in [
+            Event::NeedsLink {
+                code: "12345678".into(),
+            },
+            Event::Say("x".into()),
+        ] {
+            if let Some(e) = for_socket(&event) {
+                state.keep(&e);
+            }
+        }
+        let kept: Vec<_> = state.latest.values().cloned().collect();
+        assert_eq!(kept, vec![Event::Say(LINK_WHERE_RUNNING.into())]);
+        state.keep(&Event::Linked);
+        assert!(state.latest.is_empty());
+    }
+
+    /// What the program running Heimdall tells, such as why it stops, is
+    /// given to clients connecting later, until the engine connects.
+    #[test]
+    fn what_is_told_is_kept_until_connected() {
+        let hub = Hub::new();
+        hub.tell("No login.");
+        let kept = || -> Vec<Event> { hub.0.state.lock().latest.values().cloned().collect() };
+        assert_eq!(kept(), vec![Event::Say("No login.".into())]);
+        let connected = Event::Connected {
+            name: "kim".into(),
+            address: "kim@heimdall.test".into(),
+            server: "ws://127.0.0.1:7373/ws".into(),
+            admin: false,
+            quic: false,
+        };
+        hub.publish(&connected);
+        assert_eq!(kept(), vec![connected]);
+    }
+
+    /// State published before serving starts is given to clients after.
+    #[test]
+    fn a_hub_served_later_replays_the_state() {
+        let (_guard, _dir) = use_test_socket();
+        let hub = Hub::new();
+        hub.publish(&Event::Motd(Some("hello".into())));
+        assert!(!hub.serving());
+        hub.serve(|_| {}).unwrap();
+        let (events_tx, events_rx) = std::sync::mpsc::channel();
+        let remote = connect(move |e| drop(events_tx.send(e))).unwrap();
+        let first = events_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(first, Event::Motd(Some("hello".into())));
+        // Stopped in the background, then served again at once.
+        hub.stop_in_background();
+        assert!(!hub.serving());
+        hub.serve(|_| {}).unwrap();
+        assert!(running());
+        hub.stop();
+        drop(remote);
+        assert!(!running());
+    }
+
+    /// A command a one-shot program sends just before it ends still goes
+    /// out.
+    #[test]
+    fn finishing_writes_the_commands_sent() {
+        let (_guard, _dir) = use_test_socket();
+        let (got_tx, got_rx) = std::sync::mpsc::channel();
+        let hub = serve(move |c| drop(got_tx.send(c))).unwrap();
+        let remote = connect(|_| {}).unwrap();
+        remote.send(Command::TalkStop);
+        remote.finish();
+        let got = got_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(scripted(got, |c| matches!(c, Command::TalkStop)));
+        drop(hub);
+    }
+
+    /// The lines scripts write and read, as the README shows them.
     #[test]
     fn command_lines_scripts_write() {
         let line = |c: &Command| serde_json::to_string(c).unwrap();
@@ -522,6 +1142,15 @@ mod tests {
                 text: "hello".into(),
             }),
             r#"{"SendMessage":{"to":{"kind":"contact","name":"sam@example.org"},"text":"hello"}}"#
+        );
+        let event = |e: &Event| serde_json::to_string(e).unwrap();
+        assert_eq!(
+            event(&Event::Talking {
+                on: true,
+                to: Some(Target::Channel("Lobby".into())),
+                scripted: true,
+            }),
+            r#"{"Talking":{"on":true,"to":{"kind":"channel","name":"Lobby"},"scripted":true}}"#
         );
     }
 }

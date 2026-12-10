@@ -10,7 +10,7 @@
 
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::mpsc;
 
 use heimdall_core::control;
 use heimdall_core::engine::{
@@ -30,7 +30,7 @@ use heimdall_proto::{
     AccountInfo, AdminRequest, Availability, ChannelInfo, ClientMessage, ContactInfo,
     PendingSignup, Retention, SignupMode, Status, Target, is_echo,
 };
-use scripting::{ControlChange, TurnChange, Turns};
+use scripting::ControlChange;
 use speech::Speech;
 use wxdragon::ipc::{IPCClient, IPCConnection, IPCFormat, IPCServer};
 use wxdragon::prelude::*;
@@ -327,9 +327,15 @@ struct App {
     session: u64,
     events_tx: mpsc::Sender<(u64, Event)>,
     items: Vec<Item>,
-    /// In a talk turn, as far as the UI knows.
+    /// In a talk turn, as far as the UI knows: set at once on a press,
+    /// before the engine answers.
     talking: bool,
-    /// Who the turn this app started talks to, for the status bar.
+    /// In a talk turn, as the engine last said.
+    engine_talking: bool,
+    /// The engine's turn was started by a script through the control
+    /// socket.
+    talk_scripted: bool,
+    /// Who the turn talks to, for the status bar.
     talk_to: Option<String>,
     /// Solo mode is on.
     solo: bool,
@@ -373,25 +379,16 @@ struct App {
     solo_on: Option<Target>,
     /// Incoming messages are read out.
     read_messages: bool,
-    /// Which talk turns this app started, and which a script did.
-    turns: Turns,
     /// Scripts and other programs may control the app through the control
     /// socket (an option).
     control_socket: bool,
-    /// The control socket, while served. The engine's event callback
-    /// publishes to it; each session has its own.
-    control: ControlSlot,
+    /// The session's control socket: it keeps what scripts need to know
+    /// from the session's start, and serves it while the option is on.
+    /// The engine's event callback publishes to it; each session has its
+    /// own.
+    control: control::Hub,
     /// Said that another Heimdall serves the control socket.
     control_busy_said: bool,
-}
-
-/// Where the session's control socket is kept, shared with the engine
-/// thread, which publishes every event to it.
-type ControlSlot = Arc<Mutex<Option<control::Hub>>>;
-
-/// The slot's hub, even if a thread panicked holding it.
-fn hub_of(slot: &ControlSlot) -> std::sync::MutexGuard<'_, Option<control::Hub>> {
-    slot.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 type Shared = Rc<RefCell<App>>;
@@ -477,12 +474,18 @@ impl App {
         };
         self.talking = true;
         self.talk_to = Some(engine::target_name(&target).to_string());
-        self.turns.asked();
         self.send(Command::TalkStart(target));
     }
 
+    /// Whether any turn is on: one this app asked for, or one the engine
+    /// says is on, such as a script's.
+    fn any_talking(&self) -> bool {
+        self.talking || self.engine_talking
+    }
+
+    /// Stops whatever turn is on.
     fn talk_stop(&mut self) {
-        if self.talking {
+        if self.any_talking() {
             self.talking = false;
             self.send(Command::TalkStop);
         }
@@ -503,7 +506,7 @@ impl App {
     /// Ctrl+T still stops it.
     fn stop_talking_because(&mut self, why: &str) {
         self.key_held = false;
-        if self.talking && !self.turns.foreign() {
+        if self.any_talking() && !self.talk_scripted {
             self.talk_stop();
             self.say(&format!("Stopped talking: {why}"));
         }
@@ -643,13 +646,12 @@ impl App {
         self.session += 1;
         let session = self.session;
         self.stop_control();
-        self.control = ControlSlot::default();
+        self.control = control::Hub::new();
         let control = self.control.clone();
         self.engine = Some(engine::start(login, move |event| {
-            // Scripts get every event, as it happens, from this thread.
-            if let Some(hub) = hub_of(&control).as_ref() {
-                hub.publish(&event);
-            }
+            // Scripts get every event, as it happens, from this thread;
+            // the hub keeps the state for serving later too.
+            control.publish(&event);
             let _ = tx.send((session, event));
             wake_pump();
         }));
@@ -660,16 +662,15 @@ impl App {
     /// Serves the control socket, or stops, for whether an engine runs and
     /// the option is on.
     fn update_control(&mut self) {
-        let serving = hub_of(&self.control).is_some();
+        let serving = self.control.serving();
         match scripting::control_change(self.control_socket, self.engine.is_some(), serving) {
             Some(ControlChange::Serve) => {
                 let Some(engine) = &self.engine else { return };
                 let sender = engine.sender();
-                match control::serve(move |command| sender.send(command)) {
-                    Ok(hub) => {
-                        // Not where: the pipe name has the user name in it.
+                match self.control.serve(move |command| sender.send(command)) {
+                    Ok(()) => {
+                        // Not where: the pipe name has the user's id in it.
                         tracing::info!("serving the control socket");
-                        *hub_of(&self.control) = Some(hub);
                     }
                     Err(e) => {
                         tracing::warn!("control socket: {e}");
@@ -680,16 +681,23 @@ impl App {
                     }
                 }
             }
-            Some(ControlChange::Stop) => self.stop_control(),
+            Some(ControlChange::Stop) => {
+                // A turn a script started cannot be ended by it any more.
+                if self.engine.is_some() && self.engine_talking && self.talk_scripted {
+                    self.talk_stop();
+                    self.say("Stopped the turn a script started, as scripts can no longer control Heimdall.");
+                }
+                self.stop_control();
+            }
             None => {}
         }
     }
 
     /// Stops serving the control socket. Connected scripts get the events
-    /// so far, then the connection closes.
+    /// so far, then the connection closes. That waits for them, so it is
+    /// done off this thread, which runs the window.
     fn stop_control(&mut self) {
-        let hub = hub_of(&self.control).take();
-        drop(hub);
+        self.control.stop_in_background();
     }
 
     /// Logs out for good on this computer: the saved login is revoked.
@@ -757,9 +765,13 @@ impl App {
                 }
                 self.speech.focus_moved();
             }
-            Event::LoginRefused => {
-                // A saved login that no longer works is of no use.
-                if let Some(address) = self.saved_login.take() {
+            Event::LoginRefused(refusal) => {
+                // A saved login that no longer works is of no use; one
+                // turned down for now (too many attempts, a server error)
+                // is kept.
+                if refusal == engine::Refusal::Invalid
+                    && let Some(address) = self.saved_login.take()
+                {
                     links::forget_token(&address);
                 }
             }
@@ -815,18 +827,20 @@ impl App {
                     format!("Copied a link to {channel}.")
                 });
             }
-            Event::Talking(on) => {
+            Event::Talking { on, to, scripted } => {
                 // Follows the engine, so a turn a script starts or stops
-                // shows here too.
-                match self.turns.talking(on) {
-                    TurnChange::Started { here: false } => {
-                        self.talk_to = None;
-                        self.say("Another program started talking.")
-                    }
-                    TurnChange::Ended { here: false } => self.say("Stopped talking."),
-                    _ => {}
+                // shows here too, with where it talks.
+                if let Some(news) =
+                    scripting::talking_news(self.engine_talking, on, to.as_ref(), scripted)
+                {
+                    self.say(&news);
                 }
+                self.engine_talking = on;
+                self.talk_scripted = on && scripted;
                 self.talking = on;
+                if let Some(to) = &to {
+                    self.talk_to = Some(engine::target_name(to).to_string());
+                }
                 self.show_talking();
             }
             // Every conversation is encrypted; nothing worth saying aloud.
@@ -913,7 +927,8 @@ impl App {
     fn reset_session(&mut self) {
         self.engine = None;
         self.update_control();
-        self.turns = Turns::default();
+        self.engine_talking = false;
+        self.talk_scripted = false;
         self.address.clear();
         self.admin = None;
         self.new_token = None;
@@ -1294,7 +1309,8 @@ fn action(app: &Shared, id: i32) {
     match id {
         ID_TALK => {
             let mut a = app.borrow_mut();
-            if a.talking {
+            // Stops whatever is on, even a turn a script started.
+            if a.any_talking() {
                 a.talk_stop();
             } else {
                 a.talk_start();
@@ -3053,6 +3069,8 @@ fn main() {
             events_tx,
             items: Vec::new(),
             talking: false,
+            engine_talking: false,
+            talk_scripted: false,
             talk_to: None,
             solo: false,
             key_held: false,
@@ -3076,9 +3094,8 @@ fn main() {
             last_unread: None,
             solo_on: None,
             read_messages,
-            turns: Turns::default(),
             control_socket,
-            control: ControlSlot::default(),
+            control: control::Hub::new(),
             control_busy_said: false,
         }));
         APP.with(|a| *a.borrow_mut() = Rc::downgrade(&app));

@@ -355,6 +355,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
         // The rules may pin a new welcome message, or none.
         out.extend(self.check_welcome(id));
+        // A move said before the admin key was known can be checked now.
+        out.extend(self.check_moved(id));
         out
     }
 
@@ -422,24 +424,23 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     ) -> Vec<Out> {
         let taken = state.policy.as_ref().map(|p| p.policy.clone());
         let mut out = self.channel_state(id, Some(state), talk_limit);
-        let Some(pending) = self.pending_rules.get_mut(id) else {
-            return out;
-        };
-        let Some((sent, count)) = &pending.sent else {
-            return out;
-        };
-        if taken.as_ref() != Some(sent) {
-            return out;
+        if let Some(pending) = self.pending_rules.get_mut(id)
+            && let Some((sent, count)) = &pending.sent
+            && taken.as_ref() == Some(sent)
+        {
+            let count = *count;
+            pending.changes.drain(..count);
+            pending.sent = None;
+            pending.retries = 0;
+            if pending.changes.is_empty() {
+                self.pending_rules.remove(id);
+            } else {
+                out.extend(self.send_rules(id));
+            }
         }
-        let count = *count;
-        pending.changes.drain(..count);
-        pending.sent = None;
-        pending.retries = 0;
-        if pending.changes.is_empty() {
-            self.pending_rules.remove(id);
-        } else {
-            out.extend(self.send_rules(id));
-        }
+        // A move waiting for the rules to settle, such as after a ban, can
+        // go once they have.
+        out.extend(self.try_move(id));
         out
     }
 
@@ -475,6 +476,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
         tracing::debug!("another admin changed the rules first; making ours again on top");
         out.extend(self.send_rules(id));
+        out.extend(self.try_move(id));
         out
     }
 
@@ -492,28 +494,43 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         self.say(format!(
             "An admin put you out of {name}. You can add it again later, unless they banned you."
         ));
-        self.edit(move |v| v.channels.retain(|c| !c.eq_ignore_ascii_case(&name)))
+        self.edit(move |v| {
+            v.channels
+                .retain(|c| !super::channels::same_channel(c, &name))
+        })
     }
 
-    /// The channel's rules do not allow this account: the server closed
-    /// its room for us, and it comes off our channels.
+    /// The server says the channel's rules do not allow this account, and
+    /// closed its room for us. If the admins' signed rules say so too, it
+    /// comes off our channels. On the server's word alone nothing goes:
+    /// the channel, its key and its history stay, and the room is left
+    /// closed for this session.
     pub(super) fn banned(&mut self, id: &str) -> Vec<Out> {
-        let Some(r) = self.rooms.remove(id) else {
+        let Some(Target::Channel(name)) = self.rooms.get(id).map(|r| r.conversation.clone()) else {
             return Vec::new();
         };
-        self.keys.forget(id);
+        let signed = self
+            .channel_rules(id)
+            .is_some_and(|p| !p.allows(&self.address));
         self.pending_rules.remove(id);
         self.room_gone(id);
-        let Target::Channel(name) = r.conversation else {
+        if !signed {
+            if let Some(r) = self.rooms.get_mut(id) {
+                r.opened = false;
+            }
+            tracing::warn!(channel = %name, "the server shut us out of a channel its rules do not");
+            self.say(format!(
+                "The server says you are not allowed in {name}, but the rules its admins signed do not say so. It stays in your channels, with its history; remove it if you no longer want it."
+            ));
             return Vec::new();
-        };
+        }
+        self.rooms.remove(id);
+        self.keys.forget(id);
         self.say(format!(
             "You are not allowed in {name}: banned, or your server is not allowed there. It was taken off your channels."
         ));
-        self.edit(move |v| {
-            v.channels.retain(|c| !c.eq_ignore_ascii_case(&name));
-            v.private_channels.remove(&heimdall_proto::name_key(&name));
-        })
+        let room = id.to_string();
+        self.edit(move |v| super::channels::forget_channel(v, &name, &room))
     }
 
     /// An invitation that hands us a channel's admin key.
@@ -523,6 +540,16 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         else {
             return Vec::new();
         };
+        // Admin rights come only on the word of the key trusted for a
+        // contact: the directory alone could be lying.
+        let address = self.contact_address(from);
+        if self.trust(&address, &invite.identity.identity_key) == super::channels::Trust::Changed {
+            tracing::warn!("an admin key from a key not trusted for {from}");
+            self.say(format!(
+                "Admin rights from {from} came signed with keys you have not accepted for them, so they were ignored."
+            ));
+            return Vec::new();
+        }
         let channel = grant.channel.clone();
         if self.channel_room(&channel).to_bytes() != room_key {
             tracing::warn!("an admin key for a channel that does not match its name");
@@ -546,19 +573,34 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         let seed = to_b64(&seed);
         self.edit(move |v| {
             v.admin_keys.insert(key.clone(), seed.clone());
-            if !v.channels.iter().any(|c| c.eq_ignore_ascii_case(&channel)) {
+            if !v
+                .channels
+                .iter()
+                .any(|c| super::channels::same_channel(c, &channel))
+            {
                 v.channels.push(channel.clone());
             }
         })
     }
 
-    /// Hands the admin key to `address`, sealed to their inbox.
-    fn grant_admin(&mut self, channel: &str, address: &str, admin: &ChannelAdmin) -> Vec<Out> {
-        let Some(identity) = self.directory.get(address).and_then(|l| l.identity.clone()) else {
-            return self.lookup(address, true).into_iter().collect();
-        };
+    /// Hands the admin key to `address`, sealed to their inbox. Refused,
+    /// with what to send meanwhile, for a contact whose published key is
+    /// not the one trusted for them, or while they are looked up.
+    fn grant_admin(
+        &mut self,
+        channel: &str,
+        address: &str,
+        admin: &ChannelAdmin,
+    ) -> Result<Vec<Out>, Vec<Out>> {
+        let who = self.display(address);
+        let (identity, trust) = self.sealing_identity(address, &who)?;
+        if trust == super::channels::Trust::Stranger {
+            self.say(format!(
+                "{who} is not in your contacts, so the admin key of {channel} went to keys nobody has verified. Add {who} and compare safety words to be sure."
+            ));
+        }
         let Some(secret) = self.keys.secret() else {
-            return Vec::new();
+            return Err(Vec::new());
         };
         let room_key = self.channel_room(channel).to_bytes();
         // For an invite-only channel the name goes too, so they can join.
@@ -571,13 +613,13 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             Some((channel, &admin.to_bytes())),
             private,
         ) {
-            Ok(data) => vec![room(RoomRequest::Deliver {
+            Ok(data) => Ok(vec![room(RoomRequest::Deliver {
                 to: address.to_string(),
                 data,
-            })],
+            })]),
             Err(e) => {
-                self.say(format!("Could not reach {}: {e}.", self.display(address)));
-                Vec::new()
+                self.say(format!("Could not reach {who}: {e}."));
+                Err(Vec::new())
             }
         }
     }
@@ -653,7 +695,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     self.say(format!("Looking up {name}. Try again in a moment."));
                     return self.lookup(&address, true).into_iter().collect();
                 }
-                let mut out = self.grant_admin(channel, &address, &admin);
+                let mut out = match self.grant_admin(channel, &address, &admin) {
+                    Ok(out) => out,
+                    Err(out) => return out,
+                };
                 out.extend(self.publish(&id, RuleChange::AddAdmin(address.clone())));
                 self.say(format!("Made {name} an admin of {channel}."));
                 out
@@ -699,7 +744,16 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     info.admin_key = Some(next.public());
                 }
                 for other in &others {
-                    out.extend(self.grant_admin(channel, other, &next));
+                    match self.grant_admin(channel, other, &next) {
+                        Ok(sent) => out.extend(sent),
+                        Err(held) => {
+                            out.extend(held);
+                            self.say(format!(
+                                "{} did not get the new admin key of {channel}. Make them an admin again once their keys check out.",
+                                self.display(other)
+                            ));
+                        }
+                    }
                 }
                 out.extend(self.publish(&id, RuleChange::RemoveAdmin(address.clone())));
                 self.say(format!(

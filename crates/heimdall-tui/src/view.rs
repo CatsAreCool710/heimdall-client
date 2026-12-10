@@ -59,15 +59,21 @@ pub fn list_rows(
     pane.selected = pane.selected.min(entries.len() - 1);
     pane.top = pane.top.min(pane.selected);
     let rows_of = |i: usize| wrap(&entries[i], inner);
-    // Scroll down until the selected entry fits below the top one.
-    loop {
-        let above: usize = (pane.top..pane.selected).map(|i| rows_of(i).len()).sum();
-        let own = rows_of(pane.selected).len().min(height);
-        if above + own <= height || pane.top == pane.selected {
+    // Scroll down just enough for the selected entry to fit below the top
+    // one: back from the selection, entry by entry, while they fit. At
+    // most a screenful of entries is wrapped, however far the selection
+    // jumped.
+    let mut used = rows_of(pane.selected).len().min(height);
+    let mut top = pane.selected;
+    while top > pane.top {
+        let above = rows_of(top - 1).len();
+        if used + above > height {
             break;
         }
-        pane.top += 1;
+        used += above;
+        top -= 1;
     }
+    pane.top = top;
     let mut rows = Vec::new();
     let mut cursor = 0;
     for i in pane.top..entries.len() {
@@ -397,6 +403,31 @@ mod tests {
         assert_eq!(pane.top, 4);
         let (rows, _) = list_rows(&entries, &mut pane, 20, 3, false);
         assert_eq!(rows[1].0, "* row 5");
+    }
+
+    /// Jumping from the top of a long list to its end (End, or a long
+    /// log) takes no longer than a screenful.
+    #[test]
+    fn a_far_jump_in_a_long_list_is_quick() {
+        let entries: Vec<String> = (0..2000)
+            .map(|i| format!("line {i} of the activity log, long enough to wrap onto a second row"))
+            .collect();
+        let mut pane = Pane {
+            selected: 1999,
+            top: 0,
+        };
+        let started = std::time::Instant::now();
+        let (rows, at) = list_rows(&entries, &mut pane, 40, 10, true);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(200),
+            "{:?}",
+            started.elapsed()
+        );
+        // Five entries of two rows each fill the ten rows.
+        assert_eq!(pane.top, 1995);
+        assert_eq!(rows.len(), 10);
+        assert_eq!(at, 8);
+        assert!(rows[8].0.starts_with("> line 1999"));
     }
 
     fn screen(model: &mut Model) -> (Vec<String>, Position) {

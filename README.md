@@ -116,16 +116,27 @@ of barnard. It prints every announcement as a plain line, so Speakup,
 Fenrir or Orca read it as it comes, and takes commands on one input line.
 
 ```
-heimdall-cli kim@example.org
-heimdall-cli --server 127.0.0.1:7373 kim@heimdall.test
-heimdall-cli 'heimdall://login?...'
-heimdall-cli --browser kim@example.org
+heimdall-cli login kim@example.org
+heimdall-cli --server 127.0.0.1:7373 login kim@heimdall.test
+heimdall-cli login --link
+heimdall-cli --browser login kim@example.org
+heimdall-cli
 ```
 
-It asks for the password, then stays logged in unless `--no-remember` is
-given: in the system keyring, or where there is none, as on a server or a
-plain console, in a file only you can read
-(`~/.local/share/heimdall/tokens`).
+`heimdall-cli login` asks for the password, then stays logged in unless
+`--no-remember` is given: in the system keyring, or where there is none,
+as on a server or a plain console, in a file only you can read
+(`~/.local/share/heimdall/tokens`). `heimdall-cli` on its own, or with
+just your address, logs in with that kept login from then on. A login
+link from the account page works like a password, so it is never taken
+on the command line, where the shell's history keeps it: `heimdall-cli
+login --link` asks you to paste it, and does not show it.
+
+`heimdall-cli login` always logs in itself, even when Heimdall already
+runs in the background. If it does, the login is kept for it and
+`heimdall-cli login` ends; restart the background Heimdall if it was
+logged in before (`systemctl --user restart heimdall.service`). Otherwise
+it stays as the interactive client.
 
 With `--browser` it never sees the password: it prints a web address to
 open in any browser, on a phone if you like. Log in there and allow the
@@ -163,7 +174,11 @@ its login back when you quit.
 Any of those commands can follow the program's name instead. It then
 works the Heimdall already running here (the daemon below, the terminal
 UI, another `heimdall-cli` or the desktop app), prints what comes of it
-and ends, with exit status 1 if it could not:
+(and nothing else going on meanwhile) and ends, with exit status 1 if it
+could not: Heimdall is not running or not connected, the command was
+wrong, `talk` did not get the floor, or the command is one only the
+program running Heimdall may do. A refusal the server gives in words is
+printed, but does not yet change the exit status.
 
 ```
 heimdall-cli talk Lobby
@@ -174,17 +189,26 @@ heimdall-cli --yes contact remove sam@example.org
 ```
 
 Options go before the command, as `--yes`, which answers yes to a
-command's question. Started with no command while Heimdall already runs,
-`heimdall-cli` is interactive and works that one too, with no login of its
-own.
+command's question. Recovery words and login links are never taken as
+one-shot commands, where the shell's history and other programs would see
+them. Started with no command while Heimdall already runs, `heimdall-cli`
+is interactive and works that one too, with no login of its own; it opens
+its input line once that Heimdall says it is connected, and throws away
+what was typed before, so a password typed for a prompt that never came
+goes nowhere.
 
 ### In the background
 
 `heimdall-cli daemon` runs Heimdall with no terminal or desktop: it logs in
-with the saved login (log in once with `heimdall-cli` first, or it asks
-for the password if it has a terminal), serves the control socket, prints
-what happens, and connects again if the connection drops. Control+C or
-SIGTERM stops it.
+with the saved login (log in once with `heimdall-cli login` first, or it
+asks for the password if it has a terminal), serves the control socket,
+prints what happens, and connects again if the connection drops or the
+server turns it away for now (too many attempts, a server error). Control+C
+or SIGTERM stops it. It ends with exit status 3, and tells the program
+that started it through the socket why, when starting it again would not
+help: it has no login, the login is no longer good (it is then
+forgotten), the server turned the account away (disabled, or waiting for
+approval), or another Heimdall already runs.
 
 `crates/heimdall-cli/systemd` has a systemd user service and socket for
 it; the Arch packages install them. Otherwise copy both to
@@ -196,7 +220,16 @@ systemctl --user enable --now heimdall.socket
 ```
 
 Heimdall then starts the first time anything uses the socket. Enable
-`heimdall.service` as well to start it when you log in. To keep it running
+`heimdall.service` as well to start it when you log in. The service is
+not restarted after exit status 3: log in with `heimdall-cli login`, and
+the next use of the socket starts it again. To stop Heimdall and keep it
+stopped, stop the socket too, or the next program to use the socket starts
+it again:
+
+```
+systemctl --user stop heimdall.socket heimdall.service
+```
+ To keep it running
 while you are not logged in, turn on lingering for your user yourself
 with `loginctl enable-linger`. If `heimdall-cli` is not in `/usr/bin` or
 `/usr/local/bin`, change `ExecStart` in `heimdall.service` to its full
@@ -214,12 +247,16 @@ heimdall-tui --server 127.0.0.1:7373 --address kim@heimdall.test
 heimdall-tui --plain
 ```
 
-If another Heimdall program already runs on this computer (the desktop
-app, the line client, `heimdall-cli daemon`), it works that one through
-the control socket and skips logging in; that program keeps the login.
-Otherwise it shows a login screen (address and password, or the saved
-login), runs Heimdall itself and serves the control socket for other
-programs. If the session ends, it says why; `account login` connects again.
+Started without an address while another Heimdall program already runs
+on this computer (the desktop app, the line client, `heimdall-cli
+daemon`), it works that one through the control socket and skips logging
+in; that program keeps the login. Otherwise, or given an address, it shows
+a login screen (address and password, or the saved login), runs Heimdall
+itself and, once logged in, serves the control socket for other programs
+(until it logs out). If the session ends, it says why; `account login`
+connects again. A saved login that cannot get through (the server cannot
+be reached, too many attempts) is tried again by itself, waiting longer
+each time; Enter on the address tries it at once.
 
 The screen, top to bottom, one full-width pane above another and no
 borders: a status line (connected or not, your status, talking or not,
@@ -390,10 +427,12 @@ can press and release talk, send messages and follow everything the app
 hears, such as a foot pedal script or a status light. Only your own user
 account can open it.
 
-- On Windows it is the named pipe `\\.\pipe\heimdall-control-USERNAME`,
-  where USERNAME is your Windows user name with anything but letters and
-  digits turned into `_`. There is no background service on Windows: the
-  socket is there only while the desktop app runs and is logged in.
+- On Windows it is the named pipe `\\.\pipe\heimdall-control-SID`,
+  where SID is your account's security id, such as `S-1-5-21-...`
+  (`whoami /user` shows it). Only your account can open it, and Heimdall
+  checks that whoever serves it runs as you before sending anything.
+  There is no background service on Windows: the socket is there only
+  while the desktop app runs and is logged in.
 - On Linux it is `$XDG_RUNTIME_DIR/heimdall/control.sock`, readable and
   writable by you only.
 - `HEIMDALL_SOCKET` set to another pipe name or path moves it.
@@ -401,9 +440,12 @@ account can open it.
 Each line is one JSON value: a command from your program, or an event
 from Heimdall. As soon as you connect, Heimdall sends the current state
 (who you are, your lists, your status, waiting invitations, whether you
-are talking), then every event as it happens, such as `{"Talking":true}`
-or `{"Say":"kim@example.org talking in Lobby."}`. The commands are the ones
-the app itself sends:
+are talking), then every event as it happens, such as
+`{"Talking":{"on":true,"to":{"kind":"channel","name":"Lobby"},"scripted":true}}`
+or `{"Say":"kim@example.org talking in Lobby."}`. In `Talking`, `to` is
+the conversation of the turn and `scripted` says a program connected to the
+socket asked for it rather than the app. The commands are the ones the app
+itself sends:
 
 ```
 {"TalkStart":{"kind":"channel","name":"Lobby"}}
@@ -412,12 +454,20 @@ the app itself sends:
 {"SendMessage":{"to":{"kind":"channel","name":"Lobby"},"text":"Back in five."}}
 ```
 
+Everyday commands are taken: talking, messages, nudges, history and
+playing, status, lists, invitations, links, solo, moderation and server
+administration. Linking a device, new keys, recovery and logging out are
+not: they are done in the program running Heimdall, which alone shows the
+codes and recovery words they involve. A refused command gets
+`{"Say":"That can only be done in the program running Heimdall."}` back.
+
 A turn a script starts shows in the app too, and the app says so; Ctrl+T
-stops it. This PowerShell script talks in Lobby for three seconds, then
-lets go:
+stops it, and so does turning scripting off. This PowerShell script talks
+in Lobby for three seconds, then lets go:
 
 ```powershell
-$name = 'heimdall-control-' + ($env:USERNAME -replace '[^A-Za-z0-9]', '_')
+$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$name = "heimdall-control-$sid"
 $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', $name, 'InOut')
 $pipe.Connect(2000)   # fails if Heimdall is not running
 $writer = New-Object System.IO.StreamWriter($pipe)

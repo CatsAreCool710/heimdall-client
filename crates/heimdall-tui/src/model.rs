@@ -7,7 +7,10 @@ use std::collections::HashSet;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use heimdall_core::commands::{self, Context, Input, Item};
-use heimdall_core::engine::{self, Command, Event, InvitationInfo, describe_status, printable};
+use heimdall_core::control;
+use heimdall_core::engine::{
+    self, Command, Event, InvitationInfo, Refusal, describe_status, printable,
+};
 use heimdall_core::history::{HistoryItem, ItemKind};
 use heimdall_core::logs::Level;
 use heimdall_proto::{AdminRequest, ClientMessage, Status, Target, is_echo};
@@ -16,6 +19,10 @@ use heimdall_proto::{AdminRequest, ClientMessage, Status, Target, is_echo};
 pub const LOG_KEPT: usize = 2000;
 /// Typed commands kept for Up and Down on the command line.
 const TYPED_KEPT: usize = 100;
+
+/// Said when working the Heimdall running elsewhere, for what only that
+/// program does.
+const ONLY_WHERE_RUNNING: &str = "This works the Heimdall already running on this computer. Linking devices, new keys and recovery are done there. For Heimdall running in the background, stop it (systemctl --user stop heimdall.socket heimdall.service), then start heimdall-tui again.";
 /// How far Page Up and Page Down move in a list.
 pub const PAGE: usize = 10;
 
@@ -170,7 +177,7 @@ pub struct LoginForm {
 /// A question waiting for the user to type yes.
 #[derive(Debug)]
 pub enum Pending {
-    Command(Command),
+    Command(Box<Command>),
     Logout,
 }
 
@@ -226,7 +233,11 @@ pub struct Model {
 
     /// Turns waiting to be played, per conversation.
     pub missed: Vec<(Target, u32)>,
+    /// Talking, as far as this program knows: set at once on a press.
     pub talking: bool,
+    /// Talking, as the engine last said, and where.
+    pub engine_talking: bool,
+    pub talk_to: Option<Target>,
     pub connected: bool,
     /// Got in during this session: a later close is a disconnect, not a
     /// failed login.
@@ -270,6 +281,8 @@ impl Model {
             pending: None,
             missed: Vec::new(),
             talking: false,
+            engine_talking: false,
+            talk_to: None,
             connected: false,
             ever_connected: false,
             attached: false,
@@ -385,10 +398,13 @@ impl Model {
         if let Some(status) = &self.own_status {
             parts.push(format!("status {}", printable(&describe_status(status))));
         }
-        let to = self
-            .current
-            .as_ref()
-            .map(|t| printable(engine::target_name(t)));
+        // Where the turn goes, once the engine says; else the choice.
+        let to = if self.talking {
+            self.talk_to.as_ref().or(self.current.as_ref())
+        } else {
+            self.current.as_ref()
+        }
+        .map(|t| printable(engine::target_name(t)));
         parts.push(match (self.talking, &to) {
             (true, Some(to)) => format!("talking to {to}"),
             (true, None) => "talking".to_string(),
@@ -734,16 +750,9 @@ impl Model {
                 return Vec::new();
             }
             return match pending {
-                Pending::Command(command) => vec![Action::Engine(command)],
+                Pending::Command(command) => vec![Action::Engine(*command)],
                 Pending::Logout => vec![Action::Logout],
             };
-        }
-        let trimmed = line.trim();
-        if !trimmed.is_empty() && self.typed.last().map(String::as_str) != Some(trimmed) {
-            self.typed.push(trimmed.to_string());
-            if self.typed.len() > TYPED_KEPT {
-                self.typed.remove(0);
-            }
         }
         let input = commands::parse(
             line,
@@ -752,6 +761,16 @@ impl Model {
                 current: self.current.as_ref(),
             },
         );
+        // Recovery words are a secret: not kept for Up to bring back.
+        let secret = matches!(input, Input::Engine(Command::Recover(_)));
+        let trimmed = line.trim();
+        if !secret && !trimmed.is_empty() && self.typed.last().map(String::as_str) != Some(trimmed)
+        {
+            self.typed.push(trimmed.to_string());
+            if self.typed.len() > TYPED_KEPT {
+                self.typed.remove(0);
+            }
+        }
         self.input_action(input)
     }
 
@@ -821,10 +840,15 @@ impl Model {
                     self.say(line);
                 }
             }
+            Input::Engine(command) | Input::Confirm(command, _)
+                if self.attached && !control::allowed(&command) =>
+            {
+                self.say(ONLY_WHERE_RUNNING)
+            }
             Input::Engine(command) => return self.engine_command(command),
             Input::Confirm(command, question) => {
                 self.say(format!("{question} Type yes to go ahead."));
-                self.pending = Some(Pending::Command(command));
+                self.pending = Some(Pending::Command(Box::new(command)));
                 self.focus = Focus::Command;
             }
             Input::AdminShow if !self.connected => self.say("Not connected. Type account login."),
@@ -836,7 +860,7 @@ impl Model {
             }
             Input::Log(level) => return vec![Action::Log(level)],
             Input::Logout if self.attached => self.say(
-                "This terminal works the Heimdall program already running on this computer, which keeps the login. Log out there.",
+                "This terminal works the Heimdall program already running on this computer, which keeps the login. Log out there; for Heimdall running in the background, stop it (systemctl --user stop heimdall.socket heimdall.service), then start heimdall-tui again.",
             ),
             Input::Logout => return vec![Action::AskLogout],
             Input::Login if self.connected => self.say("Already logged in."),
@@ -1027,20 +1051,28 @@ impl Model {
             )),
             // The engine says these itself.
             Event::Nudged { .. } | Event::Announcement { .. } | Event::Motd(_) | Event::Keep(_) => {}
-            Event::Talking(on) => {
-                // Our own key press already set it; otherwise the engine
-                // ended the turn and says why itself.
+            Event::Talking { on, to, scripted } => {
+                let was = std::mem::replace(&mut self.engine_talking, on);
+                // Our own key press already set it off; otherwise the
+                // engine ended the turn and says why itself.
                 let by_us = !on && !self.talking;
                 self.talking = on;
-                if on {
-                    let to = self
-                        .current
-                        .as_ref()
-                        .map(|t| engine::target_name(t).to_string())
-                        .unwrap_or_default();
-                    self.say(format!("Talking to {to}."));
-                } else if by_us {
-                    self.say("Stopped talking.");
+                // Working another Heimdall, every turn comes through the
+                // socket: only the one running Heimdall tells a script's
+                // turns from its own.
+                let script = scripted && !self.attached;
+                let name = to
+                    .as_ref()
+                    .map_or("a conversation", engine::target_name)
+                    .to_string();
+                self.talk_to = to.filter(|_| on);
+                match (was, on) {
+                    (false, true) if script => {
+                        self.say(format!("A script started talking to {name}."))
+                    }
+                    (false, true) => self.say(format!("Talking to {name}.")),
+                    (true, false) if by_us || script => self.say("Stopped talking."),
+                    _ => {}
                 }
             }
             Event::NeedsLink { .. } => self.say(
@@ -1050,6 +1082,9 @@ impl Model {
                 self.say("Your recovery key. Write these twelve words down and keep them private; they get your account back without another device:");
                 self.say(words.join(" "));
             }
+            Event::LinkRequested if self.attached => self.say(
+                "A new device wants to be linked. Link it in the program running Heimdall, with the code the new device shows.",
+            ),
             Event::LinkRequested => self.say(
                 "A new device wants to be linked. Type account link followed by the code it shows.",
             ),
@@ -1066,7 +1101,9 @@ impl Model {
                     ));
                 }
             }
-            Event::LoginRefused => self.refused = true,
+            // Only a password or login that is no good any more sends
+            // back to the password; others are kept, to try again.
+            Event::LoginRefused(refusal) => self.refused = refusal == Refusal::Invalid,
             Event::Closed(reason) => self.closed(&reason),
         }
     }
@@ -1110,6 +1147,19 @@ impl Model {
         }
     }
 
+    /// The saved login is tried again by itself in `seconds`: says so, and
+    /// that Enter on the address tries it at once.
+    pub fn retrying(&mut self, seconds: u64) {
+        let text = format!(
+            "Trying the saved login again in {seconds} seconds. Press Enter on the address to try it now."
+        );
+        if self.screen == Screen::Login {
+            self.login.on_password = false;
+            self.login.message.push(text.clone());
+        }
+        self.say(text);
+    }
+
     fn closed(&mut self, reason: &str) {
         let was_connected = self.connected;
         self.connected = false;
@@ -1142,6 +1192,41 @@ impl Model {
 mod tests {
     use super::*;
     use heimdall_proto::{Availability, ChannelInfo, ContactInfo};
+
+    fn echo() -> Target {
+        Target::Contact("Echo".into())
+    }
+
+    fn talking(on: bool, to: Option<Target>) -> Event {
+        Event::Talking {
+            on,
+            to,
+            scripted: false,
+        }
+    }
+
+    /// Working another Heimdall, what only that program does is not sent,
+    /// and the user is told where to do it.
+    #[test]
+    fn account_commands_wait_for_the_program_running_heimdall() {
+        let mut m = connected();
+        m.attached = true;
+        for line in [
+            "account link 12345678",
+            "account recover one two three",
+            "account changekeys",
+        ] {
+            let a = m.submit(line);
+            assert!(a.is_empty(), "{line}: {a:?}");
+            assert_eq!(m.log.last().unwrap(), ONLY_WHERE_RUNNING);
+        }
+        // Everyday commands still go.
+        let a = m.submit("history");
+        assert!(
+            matches!(&a[..], [Action::Engine(Command::History(_))]),
+            "{a:?}"
+        );
+    }
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -1238,12 +1323,14 @@ mod tests {
             matches!(&a[..], [Action::Engine(Command::TalkStart(Target::Contact(c)))] if c == "Echo")
         );
         assert!(m.talking);
+        m.event(talking(true, Some(echo())));
+        assert_eq!(m.log.last().unwrap(), "Talking to Echo.");
         let a = m.key(ctrl('t'));
         assert!(matches!(&a[..], [Action::Engine(Command::TalkStop)]));
         assert!(!m.talking);
         // The engine's word that it stopped says nothing more.
         let before = m.log.len();
-        m.event(Event::Talking(false));
+        m.event(talking(false, Some(echo())));
         assert_eq!(m.log.len(), before + 1);
         assert_eq!(m.log.last().unwrap(), "Stopped talking.");
     }
@@ -1365,6 +1452,7 @@ mod tests {
                 channel: "Garden".into(),
                 private: true,
                 contact: true,
+                verified: false,
             }],
             auto_join: false,
         });
@@ -1447,7 +1535,7 @@ mod tests {
         let mut m = Model::new(false);
         m.login.address.set("kim@example.org");
         m.new_session(false);
-        m.event(Event::LoginRefused);
+        m.event(Event::LoginRefused(Refusal::Invalid));
         m.event(Event::Closed("Wrong password.".into()));
         assert_eq!(m.screen, Screen::Login);
         assert!(m.login.on_password);
@@ -1508,12 +1596,21 @@ mod tests {
             availability: Availability::Busy,
             message: String::new(),
         }));
-        m.event(Event::Talking(true));
+        m.event(talking(true, Some(echo())));
         m.event(Event::Missed(vec![(Target::Channel("Lobby".into()), 2)]));
         assert_eq!(
             m.status_line(),
             "Connected as kim@example.org. status busy. talking to Echo. 2 missed turns."
         );
+        // A turn elsewhere, such as a script's: where it really goes.
+        m.event(talking(false, Some(echo())));
+        m.event(Event::Talking {
+            on: true,
+            to: Some(Target::Channel("Lobby".into())),
+            scripted: true,
+        });
+        assert_eq!(m.log.last().unwrap(), "A script started talking to Lobby.");
+        assert!(m.status_line().contains("talking to Lobby"));
     }
 
     #[test]
@@ -1530,5 +1627,32 @@ mod tests {
         assert_eq!(m.input.text, "élo");
         m.paste("a\nb");
         assert_eq!(m.input.text, "a bélo");
+    }
+
+    #[test]
+    fn recovery_words_are_not_kept_for_up() {
+        let mut m = connected();
+        m.submit("account recover one two three");
+        m.submit("list");
+        assert_eq!(m.typed, vec!["list".to_string()]);
+    }
+
+    #[test]
+    fn a_saved_login_turned_away_for_now_is_tried_again() {
+        let mut m = Model::new(false);
+        m.login.address.set("kim@example.org");
+        m.new_session(false);
+        m.event(Event::LoginRefused(Refusal::ForNow));
+        m.event(Event::Closed("too many attempts".into()));
+        assert!(!m.refused);
+        m.retrying(5);
+        assert_eq!(m.screen, Screen::Login);
+        assert!(!m.login.on_password);
+        assert!(
+            m.login
+                .message
+                .iter()
+                .any(|l| l.contains("Enter on the address"))
+        );
     }
 }

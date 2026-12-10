@@ -10,7 +10,7 @@ use clap::Parser;
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::execute;
 use heimdall_core::control::{self, Hub, Remote};
-use heimdall_core::engine::{self, Command, CommandSender, Event, Handle, Login, Secret};
+use heimdall_core::engine::{self, Command, CommandSender, Event, Handle, Login, Refusal, Secret};
 use heimdall_core::terminal::Saved;
 use heimdall_core::{links, logs, sounds};
 use heimdall_proto::ClientMessage;
@@ -19,11 +19,14 @@ use crate::model::{Action, Model, Screen};
 use crate::view;
 
 /// Heimdall push-to-talk as a full-screen terminal app.
+///
+/// With no address, it works the Heimdall already running on this
+/// computer, if there is one; otherwise, or with an address, it logs in
+/// itself.
 #[derive(Parser, Debug)]
 #[command(version, about)]
 struct Args {
-    /// Your address, name@domain, or a heimdall://login link from the
-    /// account page. Without one, the last address used.
+    /// Your address, name@domain. Without one, the last address used.
     address: Option<String>,
     /// The same as the address above, as an option.
     #[arg(
@@ -59,6 +62,8 @@ enum Msg {
     /// An event from the engine, or the program running it, tagged with
     /// the session it belongs to.
     Engine(u64, Event),
+    /// Time to try the saved login again, for the session that ended.
+    Retry(u64),
 }
 
 /// The engine this program runs, and what its login needs kept.
@@ -68,8 +73,13 @@ struct Hosted {
     typed: String,
     /// A token the server gave, saved once logged in.
     new_token: Option<String>,
-    /// Logged in with a saved token: forget it if it is refused.
+    /// Logged in with a saved token (or kept one on getting in): forget it
+    /// if it is no good any more, else try it again if the session ends.
     saved_login: Option<String>,
+    /// How the server turned the login down, if it did.
+    refusal: Option<Refusal>,
+    /// The engine said the session is over.
+    closed: bool,
 }
 
 enum Link {
@@ -78,18 +88,26 @@ enum Link {
     Attached(Remote),
 }
 
+/// The first wait before trying a saved login again, and the longest.
+const RETRY_FIRST: Duration = Duration::from_secs(5);
+const RETRY_MOST: Duration = Duration::from_secs(60);
+
 struct App {
     args: Args,
-    saved: Saved,
     model: Model,
     link: Link,
     /// Which session engine events belong to; older ones are ignored.
     session: u64,
     tx: mpsc::Sender<Msg>,
-    /// The control socket, once served: it stays for the whole run.
-    hub: Option<Hub>,
+    /// The control socket: it keeps the state of the engine run here, and
+    /// is served while that engine is logged in.
+    hub: Hub,
     /// Where commands from the control socket go: the engine running now.
     engine: Arc<Mutex<Option<CommandSender>>>,
+    /// How long until the saved login is tried again, next time, and for
+    /// which address.
+    retry: Duration,
+    retry_address: Option<String>,
     done: bool,
 }
 
@@ -97,14 +115,15 @@ pub fn main() -> ExitCode {
     let args = Args::parse();
     // First, before any thread starts.
     heimdall_core::audio::prepare_openal(args.audio_driver.as_deref());
-    let saved = Saved::load();
-    logs::init(logs::Level::from_name(&saved.log));
+    logs::init(logs::Level::from_name(&Saved::load().log));
     let problems = sounds::restore();
 
     let mut terminal = match ratatui::try_init() {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("Could not use this terminal: {e}");
+            eprintln!(
+                "heimdall-tui needs a terminal to show itself in ({e}). For Heimdall without one, use heimdall-cli daemon and heimdall-cli's one-shot commands."
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -134,13 +153,14 @@ pub fn main() -> ExitCode {
     let plain = args.plain;
     let mut app = App {
         args,
-        saved,
         model: Model::new(plain),
         link: Link::None,
         session: 0,
         tx,
-        hub: None,
+        hub: Hub::new(),
         engine: Arc::default(),
+        retry: RETRY_FIRST,
+        retry_address: None,
         done: false,
     };
     app.start();
@@ -184,9 +204,26 @@ impl App {
         !self.args.no_remember
     }
 
-    /// Attaches to a running Heimdall, or logs in.
+    /// Attaches to a running Heimdall, or logs in. Given an address, it
+    /// always logs in itself.
     fn start(&mut self) {
-        if control::running() {
+        let given = self
+            .args
+            .address
+            .clone()
+            .or_else(|| self.args.address_option.clone());
+        if given
+            .as_deref()
+            .is_some_and(|a| engine::parse_login_link(a.trim()).is_some())
+        {
+            self.model.show_login(
+                "A login link works like a password, so it is not taken on the command line, where the shell's history and other programs can see it. Log in here with your password, or with heimdall-cli login --link.",
+            );
+            self.model.login.on_password = false;
+            return;
+        }
+        // Asking whether one runs starts it, if systemd keeps its socket.
+        if given.is_none() && control::running() {
             match self.attach() {
                 Ok(()) => return,
                 Err(e) => self.model.say(format!(
@@ -194,26 +231,7 @@ impl App {
                 )),
             }
         }
-        let given = self
-            .args
-            .address
-            .clone()
-            .or_else(|| self.args.address_option.clone());
-        let mut link = given.as_deref().and_then(engine::parse_login_link);
-        // As in the desktop app: never a link that would send its token in
-        // the clear to another computer.
-        if let Some(l) = &link
-            && let Err(why) = links::link_server_host(&l.server, &l.address)
-        {
-            self.model.say(why);
-            link = None;
-        }
-        if let Some(l) = link {
-            self.model.login.address.set(&l.address);
-            self.start_engine(&l.address, Secret::Token(l.token), None, Some(l.server));
-            return;
-        }
-        let address = given.unwrap_or_else(|| self.saved.address.clone());
+        let address = given.unwrap_or_else(|| Saved::load().address);
         self.login_or_form(&address);
     }
 
@@ -223,7 +241,7 @@ impl App {
         self.model.login.address.set(address);
         if address.contains('@') {
             if let Some(token) = self.saved_token(address) {
-                self.start_engine(address, Secret::Token(token), Some(address.into()), None);
+                self.start_engine(address, Secret::Token(token), Some(address.into()));
                 return;
             }
             self.model.need_password(address);
@@ -248,40 +266,21 @@ impl App {
         let remote = control::connect(move |e| drop(tx.send(Msg::Engine(session, e))))?;
         self.link = Link::Attached(remote);
         self.model.new_session(true);
-        self.model
-            .say("Working the Heimdall already running on this computer, which keeps the login.");
+        self.model.say(
+            "Working the Heimdall already running on this computer, which keeps the login. To log in here instead, start heimdall-tui with your address.",
+        );
         Ok(())
     }
 
-    /// Runs the engine here, and serves the control socket for other
-    /// programs.
-    fn start_engine(
-        &mut self,
-        address: &str,
-        secret: Secret,
-        saved_login: Option<String>,
-        link_server: Option<String>,
-    ) {
-        self.end_session();
-        if self.hub.is_none() {
-            let engine = self.engine.clone();
-            match control::serve(move |command| {
-                if let Some(e) = engine.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                    e.send(command);
-                }
-            }) {
-                Ok(hub) => self.hub = Some(hub),
-                Err(e) => self.model.say(format!(
-                    "Other programs cannot work this one through the control socket: {e}."
-                )),
-            }
-        }
+    /// Runs the engine here. The control socket is served for other
+    /// programs once it is logged in.
+    fn start_engine(&mut self, address: &str, secret: Secret, saved_login: Option<String>) {
+        self.end_session(Some("Logging in again."));
         let server = self
             .args
             .server
             .clone()
-            .or(link_server)
-            .or_else(|| self.saved.servers.get(&address.to_lowercase()).cloned())
+            .or_else(|| Saved::load().servers.get(&address.to_lowercase()).cloned())
             .unwrap_or_default();
         let uses_password = matches!(secret, Secret::Password(_));
         let login = Login {
@@ -301,6 +300,8 @@ impl App {
             typed: address.to_string(),
             new_token: None,
             saved_login: saved_login.filter(|_| self.remember()),
+            refusal: None,
+            closed: false,
         });
         let refused = self.model.refused;
         self.model.new_session(false);
@@ -309,10 +310,22 @@ impl App {
     }
 
     /// Lets go of the engine or the connection to it. An engine run here
-    /// stops when its handle goes.
-    fn end_session(&mut self) {
+    /// stops when its handle goes; programs working it through the control
+    /// socket are told, with `reason`, and the socket is no longer served,
+    /// so they do not work a session that is over. Events still on their
+    /// way from it are ignored.
+    fn end_session(&mut self, reason: Option<&str>) {
         *self.engine.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Link::Hosted(hosted) = &self.link {
+            if !hosted.closed
+                && let Some(reason) = reason
+            {
+                self.hub.publish(&Event::Closed(reason.to_string()));
+            }
+            self.hub.stop_in_background();
+        }
         self.link = Link::None;
+        self.session += 1;
     }
 
     fn send(&self, command: Command) {
@@ -337,6 +350,12 @@ impl App {
                 }
                 Vec::new()
             }
+            Msg::Retry(session) => {
+                if session == self.session {
+                    self.retry_now();
+                }
+                Vec::new()
+            }
         };
         for action in actions {
             self.act(action);
@@ -345,6 +364,7 @@ impl App {
 
     fn engine_event(&mut self, event: Event) {
         let remember = self.remember();
+        let mut retry = false;
         if let Link::Hosted(hosted) = &mut self.link {
             match &event {
                 Event::DeviceToken(token) => hosted.new_token = Some(token.clone()),
@@ -352,30 +372,103 @@ impl App {
                     let address = hosted.typed.clone();
                     if let Some(token) = hosted.new_token.take()
                         && remember
-                        && let Err(e) = links::save_token(&address, &token)
                     {
-                        self.model.say(format!(
-                            "Could not keep the login on this computer, so you will need your password next time: {e}."
-                        ));
+                        match links::save_token(&address, &token) {
+                            // Kept: tried again if the connection drops.
+                            Ok(()) => hosted.saved_login = Some(address.clone()),
+                            Err(e) => self.model.say(format!(
+                                "Could not keep the login on this computer, so you will need your password next time: {e}."
+                            )),
+                        }
                     }
-                    self.saved.address = address.clone();
-                    self.saved
-                        .servers
-                        .insert(address.to_lowercase(), server.clone());
-                    self.saved.store();
+                    Saved::update(|saved| {
+                        saved.address = address.clone();
+                        saved.servers.insert(address.to_lowercase(), server.clone());
+                    });
+                    self.retry = RETRY_FIRST;
                 }
-                Event::LoginRefused => {
-                    if let Some(address) = hosted.saved_login.take() {
+                Event::LoginRefused(refusal) => {
+                    hosted.refusal = Some(*refusal);
+                    // Only a login that is no good any more is forgotten.
+                    if *refusal == Refusal::Invalid
+                        && let Some(address) = hosted.saved_login.take()
+                    {
                         links::forget_token(&address);
+                    }
+                }
+                Event::Closed(_) => {
+                    hosted.closed = true;
+                    retry = hosted.saved_login.is_some()
+                        && hosted.refusal.is_none_or(|r| r == Refusal::ForNow)
+                        && !self.model.quitting;
+                    if retry {
+                        self.retry_address = Some(hosted.typed.clone());
                     }
                 }
                 _ => {}
             }
-            if let Some(hub) = &self.hub {
-                hub.publish(&event);
-            }
+            self.hub.publish(&event);
         }
+        let connected = matches!(event, Event::Connected { .. });
         self.model.event(event);
+        if connected && matches!(self.link, Link::Hosted(_)) {
+            self.serve();
+        }
+        if retry {
+            self.schedule_retry();
+        }
+    }
+
+    /// Serves the control socket for scripts and other terminals, if
+    /// nothing else does.
+    fn serve(&mut self) {
+        if self.hub.serving() {
+            return;
+        }
+        let engine = self.engine.clone();
+        let served = self.hub.serve(move |command| {
+            if let Some(e) = engine.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                e.send(command);
+            }
+        });
+        match served {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => self.model.say(
+                "Another Heimdall program already runs on this computer (perhaps the one in the background), so scripts and other terminals work that one, not this.",
+            ),
+            Err(e) => self.model.say(format!(
+                "Other programs cannot work this one through the control socket: {e}."
+            )),
+        }
+    }
+
+    /// Tries the saved login again after a while, and longer each time.
+    fn schedule_retry(&mut self) {
+        let wait = self.retry;
+        self.retry = (self.retry * 2).min(RETRY_MOST);
+        self.model.retrying(wait.as_secs());
+        let (tx, session) = (self.tx.clone(), self.session);
+        std::thread::spawn(move || {
+            std::thread::sleep(wait);
+            let _ = tx.send(Msg::Retry(session));
+        });
+    }
+
+    /// The time to try the saved login again has come: unless the user
+    /// has started on something else meanwhile.
+    fn retry_now(&mut self) {
+        let Some(address) = self.retry_address.take() else {
+            return;
+        };
+        let busy = self.model.connected
+            || self.model.quitting
+            || !matches!(self.link, Link::Hosted(_))
+            || (self.model.screen == Screen::Login
+                && (!self.model.login.password.text.is_empty()
+                    || self.model.login.address.text.trim() != address));
+        if !busy {
+            self.login_or_form(&address);
+        }
     }
 
     fn act(&mut self, action: Action) {
@@ -386,18 +479,21 @@ impl App {
                 password: None,
             } => match self.saved_token(&address) {
                 Some(token) => {
-                    self.start_engine(&address, Secret::Token(token), Some(address.clone()), None)
+                    self.start_engine(&address, Secret::Token(token), Some(address.clone()))
                 }
                 None => self.model.need_password(&address),
             },
             Action::Login {
                 address,
                 password: Some(password),
-            } => self.start_engine(&address, Secret::Password(password), None, None),
+            } => self.start_engine(&address, Secret::Password(password), None),
             Action::Relogin => {
-                self.end_session();
-                // Another program may have started meanwhile: work that one.
-                if self.hub.is_none() && control::running() && self.attach().is_ok() {
+                let was_hosted = matches!(self.link, Link::Hosted(_));
+                self.end_session(Some("Logging in again."));
+                // Another program may have started meanwhile: work that
+                // one. (Not when this one served the socket until now: it
+                // would find itself.)
+                if !was_hosted && control::running() && self.attach().is_ok() {
                     return;
                 }
                 let address = if self.model.address.is_empty() {
@@ -424,9 +520,15 @@ impl App {
             }
             Action::Log(level) => {
                 logs::set_level(level);
-                self.saved.log = level.name().to_string();
-                self.saved.store();
-                self.model.say(format!("Diagnostic log {}.", level.name()));
+                Saved::update(|s| s.log = level.name().to_string());
+                if matches!(self.link, Link::Attached(_)) {
+                    self.model.say(format!(
+                        "Diagnostic log {} in this program only. The Heimdall running here keeps its own until it starts again, then uses this one.",
+                        level.name()
+                    ));
+                } else {
+                    self.model.say(format!("Diagnostic log {}.", level.name()));
+                }
             }
             Action::Sounds(arg) => {
                 let said = sounds::command(&arg);
@@ -438,7 +540,7 @@ impl App {
 
     fn logged_out(&mut self) {
         self.model.quitting = true;
-        self.end_session();
+        self.end_session(Some("Logged out."));
         self.model.say("Logged out on this computer.");
         self.model.show_login("Logged out on this computer.");
         self.model.login.on_password = self.model.login.address.text.contains('@');
@@ -449,12 +551,14 @@ impl App {
         self.model.quitting = true;
         let connected = self.model.connected;
         let hosted = matches!(self.link, Link::Hosted(_));
-        self.end_session();
+        let session = self.session;
+        // Programs working this one hear it stop as the socket closes.
+        self.end_session(None);
         if hosted && connected {
             let deadline = Instant::now() + Duration::from_secs(3);
             while let Some(left) = deadline.checked_duration_since(Instant::now()) {
                 match rx.recv_timeout(left) {
-                    Ok(Msg::Engine(s, Event::Closed(_))) if s == self.session => break,
+                    Ok(Msg::Engine(s, Event::Closed(_))) if s == session => break,
                     Ok(_) => {}
                     Err(_) => break,
                 }

@@ -35,6 +35,16 @@ impl Saved {
             .unwrap_or_default()
     }
 
+    /// Changes what is kept as it is in the file now, not as this program
+    /// read it at its start: another program (the daemon, the other
+    /// terminal client) may have changed it since. Gives what is kept now.
+    pub fn update(change: impl FnOnce(&mut Saved)) -> Saved {
+        let mut saved = Saved::load();
+        change(&mut saved);
+        saved.store();
+        saved
+    }
+
     pub fn store(&self) {
         let Some(path) = Saved::path() else { return };
         if let Ok(text) = serde_json::to_string_pretty(self) {

@@ -7,6 +7,8 @@
 # `heimdall-cli talk Lobby`. To start it at login instead, enable
 # heimdall.service too. To keep it running when you are not logged in,
 # turn on lingering for your user: loginctl enable-linger
+# Log in once with heimdall-cli login first. To stop Heimdall and keep it
+# stopped: systemctl --user stop heimdall.socket heimdall.service
 
 [Unit]
 Description=Heimdall push-to-talk control socket

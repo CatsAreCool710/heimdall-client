@@ -1,9 +1,12 @@
 # Heimdall push-to-talk in the background, for a systemd user service.
 #
-# Log in once with heimdall-cli first, so the login is kept. Copy this and
-# heimdall.socket to ~/.config/systemd/user/, then:
+# Log in once with heimdall-cli login first, so the login is kept. Copy
+# this and heimdall.socket to ~/.config/systemd/user/, then:
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now heimdall.service
+# To stop it, and keep it stopped until you start it again, stop the socket
+# too (else the next program to use the socket starts it again):
+#   systemctl --user stop heimdall.socket heimdall.service
 # If heimdall-cli is not in /usr/bin or /usr/local/bin (as with cargo
 # install), change ExecStart to its full path, such as
 # %h/.cargo/bin/heimdall-cli daemon.
@@ -19,6 +22,10 @@ After=heimdall.socket
 ExecStart=heimdall-cli daemon
 Restart=on-failure
 RestartSec=10
+# Exit status 3: it has no login it can use, the server turned the account
+# away, or another Heimdall already runs. Starting it again would not help
+# until you log in again (heimdall-cli login) or sort it out.
+RestartPreventExitStatus=3
 
 [Install]
 WantedBy=default.target

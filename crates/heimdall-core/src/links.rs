@@ -40,8 +40,27 @@ pub fn portable_dir() -> Option<&'static Path> {
     .as_deref()
 }
 
-/// A name safe to use as a file name, from an address.
+/// The characters an address keeps in a file name: letters, digits and
+/// `@ . - _`. Others are percent-encoded, so two addresses never share a
+/// file; an address of only these has the name earlier versions gave it.
+const FILE_NAME_KEEPS: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'@')
+    .remove(b'.')
+    .remove(b'-')
+    .remove(b'_');
+
+/// A name safe to use as a file name, from an address: in lower case, as
+/// addresses are the same in any case.
 fn file_name(address: &str) -> Option<String> {
+    let lower = address.trim().to_lowercase();
+    let name = percent_encoding::utf8_percent_encode(&lower, FILE_NAME_KEEPS).to_string();
+    // Not empty, and not `.` or `..`.
+    (!name.chars().all(|c| c == '.')).then_some(name)
+}
+
+/// The file name earlier versions gave an address: every other character
+/// became `_`, so `a+b@x` and `a_b@x` shared one.
+fn old_file_name(address: &str) -> Option<String> {
     let name: String = address
         .trim()
         .to_lowercase()
@@ -54,13 +73,36 @@ fn file_name(address: &str) -> Option<String> {
             }
         })
         .collect();
-    // Not empty, and not `.` or `..`.
     (!name.chars().all(|c| c == '.')).then_some(name)
+}
+
+/// Moves what an earlier version kept in `dir` under an address's old
+/// file name to its new one, when only the old is there. `main` is the
+/// file that says whether anything is kept (`.db` for keys); `ends` are
+/// what goes with it.
+fn move_old_files(dir: &Path, address: &str, main: &str, ends: &[&str]) {
+    let (Some(old), Some(new)) = (old_file_name(address), file_name(address)) else {
+        return;
+    };
+    let file = |name: &str, end: &str| dir.join(format!("{name}{main}{end}"));
+    if old == new || !file(&old, "").exists() || file(&new, "").exists() {
+        return;
+    }
+    for end in ends {
+        let from = file(&old, end);
+        if from.exists()
+            && let Err(e) = std::fs::rename(&from, file(&new, end))
+        {
+            tracing::warn!("could not move {} to its new name: {e}", from.display());
+        }
+    }
 }
 
 /// Where a portable copy keeps an address's login token.
 fn token_file(data: &Path, address: &str) -> Option<PathBuf> {
-    Some(data.join("tokens").join(file_name(address)?))
+    let dir = data.join("tokens");
+    move_old_files(&dir, address, "", &[""]);
+    Some(dir.join(file_name(address)?))
 }
 
 /// Where a login token is kept as a file: in a portable copy's data
@@ -80,10 +122,44 @@ pub fn saved_token(address: &str) -> Option<String> {
     if let Some(data) = portable_dir() {
         return read_token(data, address);
     }
-    keyring::Entry::new(SERVICE, &address.to_lowercase())
-        .ok()
-        .and_then(|e| e.get_password().ok())
-        .or_else(|| read_token(&data_dir()?, address))
+    let stored =
+        keyring::Entry::new(SERVICE, &address.to_lowercase()).and_then(|e| e.get_password());
+    match stored {
+        Ok(token) => {
+            // A file left from when the credential store did not work is
+            // out of date now.
+            remove_token_file(address);
+            Some(token)
+        }
+        Err(e) if file_fallback(&e) => read_token(&data_dir()?, address),
+        // There is an entry, but it would not open: a file would be an
+        // older login, not this one.
+        Err(e) => {
+            tracing::warn!("the saved login would not open: {e}");
+            None
+        }
+    }
+}
+
+/// Whether, after the credential store answered `e`, a token file may be
+/// the login: when the store has no entry, or there is no store to use.
+fn file_fallback(e: &keyring::Error) -> bool {
+    matches!(
+        e,
+        keyring::Error::NoEntry
+            | keyring::Error::NoDefaultStore
+            | keyring::Error::PlatformFailure(_)
+            | keyring::Error::NoStorageAccess(_)
+    )
+}
+
+/// Deletes an address's token file outside a portable copy, if any.
+fn remove_token_file(address: &str) {
+    if let Some(file) = data_dir().and_then(|d| token_file(&d, address))
+        && file.exists()
+    {
+        let _ = std::fs::remove_file(file);
+    }
 }
 
 /// Saves a device token for an address: in the credential store, or if
@@ -94,7 +170,11 @@ pub fn save_token(address: &str, token: &str) -> Result<(), String> {
         let stored = keyring::Entry::new(SERVICE, &address.to_lowercase())
             .and_then(|e| e.set_password(token));
         match stored {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                // Only the credential store keeps it from now on.
+                remove_token_file(address);
+                return Ok(());
+            }
             Err(e) => tracing::info!("no credential store ({e}); keeping the login in a file"),
         }
     }
@@ -158,8 +238,21 @@ pub fn forget_token(address: &str) {
 /// such folder; keys then last one session.
 pub fn key_store(address: &str) -> Option<PathBuf> {
     let name = file_name(address)?;
-    Some(data_dir()?.join("keys").join(format!("{name}.db")))
+    let dir = data_dir()?.join("keys");
+    move_old_files(&dir, address, ".db", KEY_STORE_FILES);
+    Some(dir.join(format!("{name}.db")))
 }
+
+/// The files of a key store, after its `.db` name: the database, its
+/// journal, and the history kept next to it (see `history::path_for`).
+const KEY_STORE_FILES: &[&str] = &[
+    "",
+    "-wal",
+    "-shm",
+    ".history",
+    ".history-wal",
+    ".history-shm",
+];
 
 /// The app's data folder: beside the program for a portable copy, else the
 /// user's (`%APPDATA%\Heimdall`, `~/.local/share/heimdall`).
@@ -410,6 +503,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn file_names_are_one_per_address_and_keep_the_old_ones() {
+        // Ordinary addresses keep the names earlier versions gave them.
+        for a in ["kim@example.org", "Kim_Lee@Example.org", "a.b-c@x.test"] {
+            assert_eq!(file_name(a), old_file_name(a));
+        }
+        // These shared one name before.
+        assert_eq!(old_file_name("a+b@x.test"), old_file_name("a_b@x.test"));
+        assert_ne!(file_name("a+b@x.test"), file_name("a_b@x.test"));
+        assert_eq!(file_name("a+b@x.test").unwrap(), "a%2Bb@x.test");
+        assert_eq!(file_name(".."), None);
+        assert_eq!(file_name("../x").unwrap(), "..%2Fx");
+    }
+
+    #[test]
+    fn files_under_an_old_name_move_to_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let address = "a+b@x.test";
+        for end in ["", "-wal", ".history"] {
+            std::fs::write(dir.path().join(format!("a_b@x.test.db{end}")), end).unwrap();
+        }
+        move_old_files(dir.path(), address, ".db", KEY_STORE_FILES);
+        for end in ["", "-wal", ".history"] {
+            let moved = dir.path().join(format!("a%2Bb@x.test.db{end}"));
+            assert_eq!(std::fs::read_to_string(moved).unwrap(), end);
+            assert!(!dir.path().join(format!("a_b@x.test.db{end}")).exists());
+        }
+        // With both there, nothing moves.
+        std::fs::write(dir.path().join("a_b@x.test.db"), "old").unwrap();
+        move_old_files(dir.path(), address, ".db", KEY_STORE_FILES);
+        assert!(dir.path().join("a_b@x.test.db").exists());
+    }
+
+    #[test]
     fn portable_only_with_the_marker() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(portable_data_in(dir.path()), None);
@@ -498,7 +624,7 @@ mod tests {
         );
         assert_eq!(
             token_file(data, "../x\\y"),
-            Some(data.join("tokens").join(".._x_y"))
+            Some(data.join("tokens").join("..%2Fx%5Cy"))
         );
         assert_eq!(token_file(data, "  "), None);
         assert_eq!(token_file(data, ".."), None);

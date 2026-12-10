@@ -388,6 +388,11 @@ pub enum Command {
     /// on this computer, so they must not go.
     GiveBackLogin,
     Quit,
+    /// A command from a program connected through the control socket. The
+    /// control socket wraps every command it passes on in this, so a talk
+    /// turn a script starts can be told from one started here; a program
+    /// cannot unwrap it to pass as the one running Heimdall.
+    Scripted(Box<Command>),
 }
 
 /// An invitation to a channel, waiting for an answer.
@@ -401,6 +406,9 @@ pub struct InvitationInfo {
     pub private: bool,
     /// The sender is in your contacts.
     pub contact: bool,
+    /// The sender is a contact you verified, and the invitation is signed
+    /// with the key you verified for them.
+    pub verified: bool,
 }
 
 /// From the engine to the UI.
@@ -455,8 +463,14 @@ pub enum Event {
     Secured(Target),
     /// Whether we are in a talk turn: from asking for the floor until we
     /// let go, are refused, or are cut off. The floor being granted plays a
-    /// tone instead.
-    Talking(bool),
+    /// tone instead. `to` is the conversation the turn is (or was to be)
+    /// in; `scripted` says a program connected through the control socket
+    /// asked for it, not the program running Heimdall.
+    Talking {
+        on: bool,
+        to: Option<Target>,
+        scripted: bool,
+    },
     /// This device is not linked to the account yet. Show `code`, to be
     /// typed on a device the account has ([`Command::LinkDevice`]), or
     /// offer to start over ([`Command::StartOver`]).
@@ -472,9 +486,9 @@ pub enum Event {
     /// A contact's keys changed. If they were verified, their audio is held
     /// until [`Command::AcceptKeys`].
     KeysChanged { contact: String, verified: bool },
-    /// The server turned the login down (wrong password, a saved login
-    /// that was revoked, ...). `Closed` follows with the reason.
-    LoginRefused,
+    /// The server turned the login down; `Closed` follows with the reason.
+    /// What that means for a saved login is in the [`Refusal`].
+    LoginRefused(Refusal),
     /// Someone nudged us, or a channel we are in.
     Nudged { conversation: Target, from: String },
     /// A history item came or changed: a message (`live` when it just
@@ -506,6 +520,46 @@ pub enum Event {
     },
     /// The session is over; the text says why.
     Closed(String),
+}
+
+/// Why the server turned a login down, as far as a saved login goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Refusal {
+    /// The password, or the saved login or link, is not (or no longer)
+    /// good: a saved login is forgotten.
+    Invalid,
+    /// Something only a person can change: the account is disabled or
+    /// waits for an admin, or this version is too old for the server. A
+    /// saved login is kept, but trying again by itself does not help.
+    Blocked,
+    /// For now: too many attempts or connections, the server busy or
+    /// failing, a login that took too long. A saved login is kept; trying
+    /// again later may work.
+    ForNow,
+}
+
+/// What a refusal at login means, from the server's message. The server
+/// says it in words only (the protocol has no code for it), so only the
+/// messages it sends for a bad password or a dead login count as
+/// [`Refusal::Invalid`]; anything not known is [`Refusal::ForNow`], so a
+/// good saved login is never thrown away on a passing fault.
+pub fn refusal(message: &str) -> Refusal {
+    let m = message.trim();
+    let starts = |s: &str| m.starts_with(s);
+    if m == "wrong username or password"
+        || starts("that login link or saved login is no longer valid")
+        || starts("this app was not given the right to talk")
+    {
+        Refusal::Invalid
+    } else if m == "this account is disabled"
+        || m == "this account is waiting for an admin to approve it"
+        || starts("this server speaks protocol version")
+        || m == "that device id is not valid"
+    {
+        Refusal::Blocked
+    } else {
+        Refusal::ForNow
+    }
 }
 
 /// The microphone side.
@@ -568,13 +622,15 @@ fn host_part(authority: &str) -> String {
 /// Text from elsewhere (the server, other people) made safe to show and
 /// speak: no control characters, which could move a terminal's cursor or
 /// change its colours, and no marks that reverse the way text reads. Line
-/// breaks are kept; tabs become spaces.
+/// breaks are kept (only `\n`: the Unicode line and paragraph separators,
+/// which some terminals and screen readers also break at, go); tabs become
+/// spaces.
 pub fn printable(text: &str) -> String {
     text.chars()
         .filter_map(|c| match c {
             '\n' => Some('\n'),
             '\t' => Some(' '),
-            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => None,
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}' => None,
             c if c.is_control() => None,
             c => Some(c),
         })
@@ -806,6 +862,15 @@ struct Vault {
     /// Invitations from verified contacts join at once.
     #[serde(default)]
     auto_join: bool,
+    /// Channels declined or left lately, so the server cannot hand an old
+    /// invitation to them back.
+    #[serde(default)]
+    declined: Vec<channels::Declined>,
+    /// Channels this account's admins must move to a new key, by room,
+    /// with whether the new one is public: kept until the move is made,
+    /// so a ban is never left half done by a lost connection.
+    #[serde(default)]
+    pending_moves: std::collections::BTreeMap<String, bool>,
 }
 
 /// What is kept of a contact taken off the list.
@@ -923,12 +988,14 @@ struct Room {
     /// Asked the server for what was said since this device last caught
     /// up.
     caught_up: bool,
-    /// The server's sealed copy of a channel's welcome message: its epoch
-    /// and bytes.
-    welcome: Option<(u64, Vec<u8>)>,
-    /// Where the channel moved, as the server said: the new room, and the
-    /// move note's epoch and sealed bytes.
-    moved: Option<(String, u64, Vec<u8>)>,
+    /// The server's sealed copies of a channel's welcome message: their
+    /// epochs and bytes. Any may be stale or not the one the rules pin.
+    welcome: Vec<(u64, Vec<u8>)>,
+    /// The epoch this device sealed the welcome message again for, in the
+    /// background, so it does so once.
+    resealed: Option<u64>,
+    /// Where the channel moved, as the server said.
+    moved: Option<channels::Moved>,
 }
 
 impl Room {
@@ -1035,6 +1102,10 @@ struct Session<'a, M: Mic, S: Speaker> {
     held: Vec<Vec<u8>>,
     seq: u32,
     talk_to: Option<Source>,
+    /// The conversation of our turn, and whether a script asked for it,
+    /// for [`Event::Talking`].
+    talk_target: Option<Target>,
+    talk_scripted: bool,
     my_stream: Option<u32>,
     /// Incoming turns by stream. Echo's and rooms' never share a number:
     /// the server sets `ECHO_STREAM` on Echo's.
@@ -1250,6 +1321,8 @@ async fn session<M: Mic, S: Speaker>(
         held: Vec::new(),
         seq: 0,
         talk_to: None,
+        talk_target: None,
+        talk_scripted: false,
         my_stream: None,
         streams: HashMap::new(),
         keys,
@@ -1339,8 +1412,8 @@ async fn session<M: Mic, S: Speaker>(
                         if let ServerMessage::Error { message } = &event
                             && s.me.is_empty()
                         {
-                            // Refused at login.
-                            (s.events)(Event::LoginRefused);
+                            // Refused at login: for good, or for now.
+                            (s.events)(Event::LoginRefused(refusal(message)));
                             return Ok(one_line(message, MAX_SERVER_TEXT));
                         }
                         s.server_message(event).await?
@@ -1767,7 +1840,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     retention: Retention::NONE,
                     last: 0,
                     caught_up: false,
-                    welcome: None,
+                    welcome: Vec::new(),
+                    resealed: None,
                     moved: None,
                 },
             );
@@ -2290,15 +2364,17 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         if self.adding.remove(&address) {
             out.extend(self.finish_add(&address));
         }
+        // Keys first: a contact's changed key is noticed, and held if they
+        // were verified, before any invitation from them is looked at.
+        if let Some(key) = key {
+            out.extend(self.check_keys(&address, key));
+        }
         let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.invites)
             .into_iter()
             .partition(|(_, i)| i.from.eq_ignore_ascii_case(&address));
         self.invites = rest;
         for (id, invite) in mine {
             out.extend(self.invitation(id, invite));
-        }
-        if let Some(key) = key {
-            out.extend(self.check_keys(&address, key));
         }
         out.extend(self.tidy_all());
         out
@@ -2677,7 +2753,18 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         self.talk = Talk::Idle;
         self.held.clear();
         self.talk_to = None;
+        self.talk_target = None;
+        self.talk_scripted = false;
         self.my_stream = None;
+    }
+
+    /// Says whether our turn is on, where, and who asked for it.
+    fn emit_talking(&mut self, on: bool) {
+        self.emit(Event::Talking {
+            on,
+            to: self.talk_target.clone(),
+            scripted: self.talk_scripted,
+        });
     }
 
     /// Waiting for the server to give us the floor.
@@ -2788,13 +2875,33 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
     }
 
-    fn talk_start(&mut self, to: Target) -> Vec<Out> {
+    /// Asks for the floor in `to`; `scripted` when a program connected
+    /// through the control socket asked.
+    fn talk_start(&mut self, to: Target, scripted: bool) -> Vec<Out> {
+        // Not talking after all: says so, for the press that asked.
         let refuse = |s: &mut Self, why: String| {
             s.speaker.tone(Tone::Busy);
-            s.emit(Event::Talking(false));
+            s.emit(Event::Talking {
+                on: false,
+                to: Some(to.clone()),
+                scripted,
+            });
             s.say(why);
             Vec::new()
         };
+        if matches!(self.talk, Talk::Requesting | Talk::Talking) {
+            // The turn on now stays on, and the microphone with it: says
+            // so, rather than that talking stopped, so it can be stopped.
+            self.speaker.tone(Tone::Busy);
+            self.emit_talking(true);
+            let name = self
+                .talk_target
+                .as_ref()
+                .map_or("a conversation", target_name)
+                .to_string();
+            self.say(format!("Already talking to {name}. Stop first."));
+            return Vec::new();
+        }
         if self.talk != Talk::Idle {
             // The last turn is still being sent.
             return refuse(self, "Still finishing your last turn. Press again.".into());
@@ -2870,7 +2977,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         self.talk = Talk::Requesting;
         self.asked_at = Some(tokio::time::Instant::now());
         self.seq = 0;
-        self.emit(Event::Talking(true));
+        self.talk_target = Some(to);
+        self.talk_scripted = scripted;
+        self.emit_talking(true);
         vec![request]
     }
 
@@ -2888,7 +2997,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         if granted {
             self.speaker.tone(Tone::OwnEnd);
         }
-        self.emit(Event::Talking(false));
+        self.emit_talking(false);
     }
 
     /// A frame from the encoder; returns what to send.
@@ -2994,9 +3103,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         match self.talk {
             Talk::Requesting => {
                 self.mic.end_turn();
+                // Said before the turn is cleared, so it says where.
+                self.emit_talking(false);
                 self.turn_over();
                 self.speaker.tone(Tone::Busy);
-                self.emit(Event::Talking(false));
             }
             Talk::Releasing { granted: false } | Talk::Flushed => {
                 self.turn_over();
@@ -3012,7 +3122,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         self.mic.end_turn();
         if self.talk != Talk::Idle {
             self.speaker.tone(Tone::CutOff);
-            self.emit(Event::Talking(false));
+            self.emit_talking(false);
         }
         self.turn_over();
         self.say(format!(
@@ -3421,18 +3531,22 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
 
     async fn command(&mut self, command: Command) -> anyhow::Result<Vec<Out>> {
         Ok(match command {
-            Command::TalkStart(to) => self.talk_start(to),
+            Command::TalkStart(to) => self.talk_start(to, false),
+            Command::Scripted(inner) => match *inner {
+                // The control socket lets only these through; checked here
+                // too, whoever wraps a command.
+                ref c if !crate::control::allowed(c) => {
+                    self.say(crate::control::ONLY_WHERE_RUNNING);
+                    Vec::new()
+                }
+                Command::TalkStart(to) => self.talk_start(to, true),
+                other => Box::pin(self.command(other)).await?,
+            },
             Command::TalkStop => {
                 self.release();
                 Vec::new()
             }
-            Command::AddChannel(name) | Command::CreateChannel(name)
-                if self
-                    .vault
-                    .channels
-                    .iter()
-                    .any(|c| c.eq_ignore_ascii_case(name.trim())) =>
-            {
+            Command::AddChannel(name) | Command::CreateChannel(name) if self.has_channel(&name) => {
                 self.say(format!("{} is already in your channels.", name.trim()));
                 Vec::new()
             }
@@ -3466,8 +3580,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     format!("Removed {name}.")
                 });
                 self.edit(move |v| {
-                    v.channels.retain(|c| !c.eq_ignore_ascii_case(&name));
-                    v.private_channels.remove(&heimdall_proto::name_key(&name));
+                    channels::decline(v, &id);
+                    channels::forget_channel(v, &name, &id);
                 })
             }
             Command::Remove(Target::Contact(name)) => {
@@ -3833,6 +3947,23 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 pending,
                 accounts,
             } => {
+                // Names and notes come from strangers signing up: each on
+                // one line, so none can pass as another line in a terminal.
+                let pending = pending
+                    .into_iter()
+                    .map(|p| PendingSignup {
+                        name: one_line(&p.name, MAX_SERVER_TEXT),
+                        note: one_line(&p.note, MAX_SERVER_TEXT),
+                        ..p
+                    })
+                    .collect();
+                let accounts = accounts
+                    .into_iter()
+                    .map(|a| AccountInfo {
+                        name: one_line(&a.name, MAX_SERVER_TEXT),
+                        ..a
+                    })
+                    .collect();
                 self.emit(Event::Admin {
                     signups,
                     pending,
@@ -3901,7 +4032,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                             "{verb} {name}. Channels are public: the server can see who is in them."
                         ));
                         out.extend(self.edit(move |v| {
-                            if !v.channels.iter().any(|c| c.eq_ignore_ascii_case(&name)) {
+                            if !v.channels.iter().any(|c| channels::same_channel(c, &name)) {
                                 v.channels.push(name.clone());
                             }
                         }));
@@ -3929,6 +4060,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     r.retention = retention;
                     r.last = last;
                     r.caught_up = false;
+                    // Every copy kept comes again after this.
+                    r.welcome.clear();
                 }
                 out.extend(self.channel_state(&id, channel, talk_limit));
                 out.extend(self.fetch(&id));
@@ -4020,6 +4153,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             } => {
                 // A room the channel moved away from, and this device was
                 // never in its group: no joining it; the move is unreadable.
+                // Nothing is deleted for it, signed or not.
                 if self.rooms.get(&id).is_some_and(|r| r.moved.is_some())
                     && self.keys.epoch(&id).is_none()
                 {
@@ -4035,9 +4169,22 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             RoomEvent::Moved {
                 room: id,
                 new_room,
+                version,
+                signature,
                 epoch,
                 data,
-            } => out.extend(self.moved(&id, new_room, epoch, data)),
+            } => out.extend(self.moved(
+                &id,
+                channels::Moved {
+                    new_room,
+                    version,
+                    signature,
+                    epoch,
+                    data,
+                    checked: false,
+                    told: false,
+                },
+            )),
             RoomEvent::Accepted { room: id, epoch } => out.extend(self.room_accepted(id, epoch)),
             RoomEvent::Rejected { room: id, reason } => out.extend(self.room_rejected(id, reason)),
             RoomEvent::Committed {
@@ -4136,10 +4283,22 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     self.incoming_end(stream, reason);
                 }
             }
-            RoomEvent::Error { message } => {
-                self.moves_failed();
+            RoomEvent::Error {
+                message,
+                room: id,
+                request,
+            } => {
                 let message = one_line(&message, MAX_SERVER_TEXT);
-                tracing::warn!("room error: {message}");
+                tracing::warn!(?id, ?request, "room error: {message}");
+                // A refusal of something this device did in the background,
+                // such as moving a channel or sealing its welcome message
+                // again, is dealt with there rather than said as it is.
+                if let (Some(id), Some(request)) = (&id, &request)
+                    && let Some(handled) = self.background_failed(id, request, &message)
+                {
+                    out.extend(handled);
+                    return out;
+                }
                 if matches!(self.talk_to, Some(Source::Room(_))) && self.awaiting_floor() {
                     self.refused(message)
                 } else {
@@ -4419,6 +4578,44 @@ mod tests {
     fn printable_text() {
         use super::{one_line, printable};
         assert_eq!(printable("a\x1b[2Jb\r\nc\td\u{202e}e"), "a[2Jb\nc de");
+        assert_eq!(printable("a\u{2028}b\u{2029}c\u{85}d"), "abcd");
         assert_eq!(one_line(" a\nb ", 2), "a ");
+        assert_eq!(
+            one_line("kim\nSam asks for an account", 500),
+            "kim Sam asks for an account"
+        );
+    }
+
+    /// Only what the server says of a bad password or a dead login throws
+    /// a saved login away.
+    #[test]
+    fn refusals_at_login() {
+        use super::{Refusal, refusal};
+        for m in [
+            "wrong username or password",
+            "that login link or saved login is no longer valid; log in with your password",
+            "this app was not given the right to talk; approve it again with talk ticked",
+        ] {
+            assert_eq!(refusal(m), Refusal::Invalid, "{m}");
+        }
+        for m in [
+            "this account is disabled",
+            "this account is waiting for an admin to approve it",
+            "this server speaks protocol version 9, the client speaks 8; update the client",
+        ] {
+            assert_eq!(refusal(m), Refusal::Blocked, "{m}");
+        }
+        for m in [
+            "too many attempts; wait a minute and try again",
+            "too many failed logins for this name; wait a quarter of an hour and try again",
+            "this account already has 8 connections; close some first",
+            "server error",
+            "timed out waiting for login",
+            "the server is busy; try again in a moment",
+            "this login was revoked or the account disabled while logging in",
+            "something new",
+        ] {
+            assert_eq!(refusal(m), Refusal::ForNow, "{m}");
+        }
     }
 }

@@ -1,8 +1,11 @@
 //! The app's side of the control socket, the part that needs no window:
-//! when to serve it, what to say when it cannot be served, and which talk
-//! turns this app started and which another program did.
+//! when to serve it, what to say when it cannot be served, and what to
+//! say when a script starts or stops talking.
 
 use std::io;
+
+use heimdall_core::engine::target_name;
+use heimdall_proto::Target;
 
 /// What to do with the control socket now.
 #[derive(Debug, PartialEq, Eq)]
@@ -35,64 +38,18 @@ pub fn control_problem(e: &io::Error) -> String {
     }
 }
 
-/// A change in talking, from the engine's `Talking` events.
-#[derive(Debug, PartialEq, Eq)]
-pub enum TurnChange {
-    /// A turn began; `here` if this app asked for it, otherwise a script
-    /// or another program did, through the control socket.
-    Started { here: bool },
-    /// The turn ended.
-    Ended { here: bool },
-    /// Nothing changed, such as a turn refused before it began.
-    Same,
-}
-
-/// Tells the turns this app asked for from those another program asked
-/// for. Every start this app sends is counted; the engine answers each
-/// with talking on, or with talking off when it refuses.
-#[derive(Debug, Default)]
-pub struct Turns {
-    /// Starts sent and not yet answered.
-    asked: u32,
-    /// In a turn, as the engine says.
-    on: bool,
-    /// This app started the turn.
-    here: bool,
-}
-
-impl Turns {
-    /// This app asked the engine to start talking.
-    pub fn asked(&mut self) {
-        self.asked += 1;
+/// What to say when the engine says talking is `on`, after it was
+/// `was_on`. A turn a script starts or ends through the control socket is
+/// announced; this app's own turns are not, as the user pressed talk.
+pub fn talking_news(was_on: bool, on: bool, to: Option<&Target>, scripted: bool) -> Option<String> {
+    if !scripted || was_on == on {
+        return None;
     }
-
-    /// The engine says talking is now `on`.
-    pub fn talking(&mut self, on: bool) -> TurnChange {
-        match (on, self.on) {
-            (true, false) => {
-                self.here = self.asked > 0;
-                self.asked = self.asked.saturating_sub(1);
-                self.on = true;
-                TurnChange::Started { here: self.here }
-            }
-            (false, true) => {
-                self.on = false;
-                TurnChange::Ended { here: self.here }
-            }
-            (false, false) => {
-                // A start refused: it was answered.
-                self.asked = self.asked.saturating_sub(1);
-                TurnChange::Same
-            }
-            (true, true) => TurnChange::Same,
-        }
-    }
-
-    /// In a turn another program started. This app's own safety stops
-    /// (focus lost, a menu opened) leave such a turn to that program.
-    pub fn foreign(&self) -> bool {
-        self.on && !self.here
-    }
+    Some(match (on, to) {
+        (true, Some(to)) => format!("A script started talking to {}.", target_name(to)),
+        (true, None) => "A script started talking.".into(),
+        (false, _) => "Stopped talking.".into(),
+    })
 }
 
 #[cfg(test)]
@@ -124,29 +81,19 @@ mod tests {
     }
 
     #[test]
-    fn own_turns_and_others_are_told_apart() {
-        let mut turns = Turns::default();
-        // A turn this app asked for.
-        turns.asked();
-        assert_eq!(turns.talking(true), TurnChange::Started { here: true });
-        assert!(!turns.foreign());
-        assert_eq!(turns.talking(false), TurnChange::Ended { here: true });
-
-        // A turn a script asked for.
-        assert_eq!(turns.talking(true), TurnChange::Started { here: false });
-        assert!(turns.foreign());
-        assert_eq!(turns.talking(false), TurnChange::Ended { here: false });
-        assert!(!turns.foreign());
-
-        // A start refused does not make the next script turn look like ours.
-        turns.asked();
-        assert_eq!(turns.talking(false), TurnChange::Same);
-        assert_eq!(turns.talking(true), TurnChange::Started { here: false });
-        assert_eq!(turns.talking(false), TurnChange::Ended { here: false });
-
-        // A quick tap: started and stopped before the engine answered.
-        turns.asked();
-        assert_eq!(turns.talking(true), TurnChange::Started { here: true });
-        assert_eq!(turns.talking(false), TurnChange::Ended { here: true });
+    fn script_turns_are_announced_with_where() {
+        let lobby = Target::Channel("Lobby".into());
+        assert_eq!(
+            talking_news(false, true, Some(&lobby), true).as_deref(),
+            Some("A script started talking to Lobby.")
+        );
+        assert_eq!(
+            talking_news(true, false, Some(&lobby), true).as_deref(),
+            Some("Stopped talking.")
+        );
+        // Already said; and this app's own turns are not announced.
+        assert_eq!(talking_news(true, true, Some(&lobby), true), None);
+        assert_eq!(talking_news(false, true, Some(&lobby), false), None);
+        assert_eq!(talking_news(true, false, Some(&lobby), false), None);
     }
 }

@@ -457,6 +457,12 @@ fn channel_command(rest: &str, ctx: &Context) -> Input {
         "join" | "add" => need("the channel's name, or a link to it"),
         "invitations" | "invites" | "inv" => Input::Invitations(args.to_string()),
         "leave" => match channel(args, ctx) {
+            Ok(name) if is_private(&name, ctx) => Input::Confirm(
+                Command::Remove(Target::Channel(name.clone())),
+                format!(
+                    "Leave {name}? It is invite-only, so coming back takes a new invitation, and its history on this device is deleted."
+                ),
+            ),
             Ok(name) => Input::Engine(Command::Remove(Target::Channel(name))),
             Err(e) => Input::Say(e),
         },
@@ -478,11 +484,12 @@ fn channel_command(rest: &str, ctx: &Context) -> Input {
         _ => {
             let (args, named) = in_channel(args, ctx);
             // A bare name works too where nothing else follows.
-            let named = match (named, sub.as_str()) {
-                (None, "who" | "info" | "show" | "rules" | "share" | "link") if !args.is_empty() => {
-                    Some(args)
-                }
-                (named, _) => named,
+            let (args, named) = match (named, sub.as_str()) {
+                (
+                    None,
+                    "who" | "info" | "show" | "rules" | "share" | "link" | "private" | "public",
+                ) if !args.is_empty() => ("", Some(args)),
+                (named, _) => (args, named),
             };
             let channel = match channel(named.unwrap_or(""), ctx) {
                 Ok(c) => c,
@@ -497,7 +504,12 @@ fn channel_command(rest: &str, ctx: &Context) -> Input {
                     who: args.to_string(),
                 }),
                 _ => match moderate(&sub, args) {
-                    Ok(what) => Input::Engine(Command::Moderate { channel, what }),
+                    Ok(what) => match confirm_moderation(&channel, &what, ctx) {
+                        Some(question) => {
+                            Input::Confirm(Command::Moderate { channel, what }, question)
+                        }
+                        None => Input::Engine(Command::Moderate { channel, what }),
+                    },
                     Err(e) => Input::Say(e),
                 },
             }
@@ -505,14 +517,44 @@ fn channel_command(rest: &str, ctx: &Context) -> Input {
     }
 }
 
+/// Whether the channel `name` in the list is invite-only.
+fn is_private(name: &str, ctx: &Context) -> bool {
+    matches!(find(name, ctx.items), Ok(Item::Channel(c)) if c.private)
+}
+
+/// The question to ask before a moderation command that is hard to undo,
+/// if it is one.
+fn confirm_moderation(channel: &str, what: &Moderate, ctx: &Context) -> Option<String> {
+    Some(match what {
+        Moderate::MakePrivate => format!(
+            "Make {channel} invite-only? Its members move to a new key, the server forgets its name, and anyone else then needs an invitation."
+        ),
+        Moderate::MakePublic => format!(
+            "Make {channel} public? The server learns its name, and anyone can add it by its name."
+        ),
+        Moderate::Ban(who) if is_private(channel, ctx) => format!(
+            "Ban {who} from {channel}? They are put out and kept out, and the channel moves to a new key."
+        ),
+        Moderate::Ban(who) => format!("Ban {who} from {channel}? They are put out and kept out."),
+        _ => return None,
+    })
+}
+
 /// Splits a closing `in CHANNEL` off `args`, if it names a channel in the
-/// list.
+/// list. `in` is matched in any case on `args` itself, so the split falls
+/// where it was found whatever other letters change size when lowered.
 fn in_channel<'a>(args: &'a str, ctx: &Context) -> (&'a str, Option<&'a str>) {
-    let lower = args.to_lowercase();
-    let at = if lower.starts_with("in ") {
+    let is_in = |at: usize, word: &str| {
+        args.get(at..at + word.len())
+            .is_some_and(|w| w.eq_ignore_ascii_case(word))
+    };
+    let at = if is_in(0, "in ") {
         Some(0)
     } else {
-        lower.rfind(" in ").map(|at| at + 1)
+        args.char_indices()
+            .map(|(i, _)| i)
+            .rfind(|&i| is_in(i, " in "))
+            .map(|at| at + 1)
     };
     match at {
         Some(at) => {
@@ -541,6 +583,9 @@ fn moderate(what: &str, arg: &str) -> Result<Moderate, String> {
     };
     match what {
         "info" | "show" | "rules" => Ok(Moderate::Show),
+        "private" | "public" if !arg.is_empty() => Err(format!(
+            "Type channel {what}, or channel {what} followed by the channel's name."
+        )),
         "private" => Ok(Moderate::MakePrivate),
         "public" => Ok(Moderate::MakePublic),
         "limit" => arg.parse::<u32>().map(Moderate::TalkLimit).map_err(|_| {
@@ -664,10 +709,12 @@ pub fn invitations(
                     } else {
                         ""
                     };
-                    let stranger = if i.contact {
-                        ""
-                    } else {
+                    let stranger = if !i.contact {
                         " (not in your contacts)"
+                    } else if i.verified {
+                        " (verified)"
+                    } else {
+                        ""
                     };
                     format!(
                         "{}: {}{stranger} invites you to {kind}{}.",
@@ -853,6 +900,11 @@ mod tests {
             run("channel leave lobby", None),
             Input::Engine(Command::Remove(Target::Channel(n))) if n == "Lobby"
         ));
+        // An invite-only channel takes a new invitation to come back.
+        assert!(matches!(
+            run("channel leave lab", None),
+            Input::Confirm(Command::Remove(Target::Channel(n)), _) if n == "Lab"
+        ));
         assert!(matches!(run("contact remove", None), Input::Say(_)));
     }
 
@@ -877,8 +929,19 @@ mod tests {
         let lobby = Target::Channel("Lobby".into());
         assert!(matches!(
             run("channel ban kim@example.net", Some(&lobby)),
-            Input::Engine(Command::Moderate { channel, what: Moderate::Ban(a) })
+            Input::Confirm(Command::Moderate { channel, what: Moderate::Ban(a) }, _)
                 if channel == "Lobby" && a == "kim@example.net"
+        ));
+        // Letters that grow when lowered before "in" do not shift the split.
+        assert!(matches!(
+            run("channel ban \u{130}\u{130}\u{130}\u{130} in lab", Some(&lobby)),
+            Input::Confirm(Command::Moderate { channel, what: Moderate::Ban(a) }, q)
+                if channel == "Lab" && a == "\u{130}\u{130}\u{130}\u{130}" && q.contains("new key")
+        ));
+        assert!(matches!(
+            run("channel kick \u{130}\u{130}\u{130}\u{130} IN Lab", Some(&lobby)),
+            Input::Engine(Command::Moderate { channel, what: Moderate::Kick(a) })
+                if channel == "Lab" && a == "\u{130}\u{130}\u{130}\u{130}"
         ));
         assert!(matches!(
             run("ch limit 30 in lab", Some(&lobby)),
@@ -903,8 +966,18 @@ mod tests {
         ));
         assert!(matches!(
             run("channel private in Lab", Some(&lobby)),
-            Input::Engine(Command::Moderate { channel, what: Moderate::MakePrivate })
+            Input::Confirm(Command::Moderate { channel, what: Moderate::MakePrivate }, _)
                 if channel == "Lab"
+        ));
+        // A bare name says which channel; anything else is not taken.
+        assert!(matches!(
+            run("channel public Lab", Some(&lobby)),
+            Input::Confirm(Command::Moderate { channel, what: Moderate::MakePublic }, _)
+                if channel == "Lab"
+        ));
+        assert!(matches!(
+            run("channel private nonsense", Some(&lobby)),
+            Input::Say(_)
         ));
     }
 

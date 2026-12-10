@@ -10,35 +10,74 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use heimdall_core::commands::{self, Context, Input, Item};
-use heimdall_core::control;
-use heimdall_core::engine::{self, Command, CommandSender, Event, Login, Secret, printable};
+use heimdall_core::control::{self, Hub};
+use heimdall_core::engine::{
+    self, Command, CommandSender, Event, Login, Refusal, Secret, printable,
+};
 use heimdall_core::terminal::Saved;
 use heimdall_core::{links, sounds};
 use heimdall_proto::{AdminRequest, ClientMessage};
 use parking_lot::Mutex;
 
-use crate::app::{Args, Printer, State, list, missed, on_event};
+use crate::app::{Args, Printer, STOP_BACKGROUND, State, list, missed, on_event, recovery};
 
 /// How long a one-shot command waits for the current state.
-const CATCH_UP: Duration = Duration::from_secs(3);
+const CATCH_UP: Duration = Duration::from_secs(5);
 /// A one-shot command ends after this long with nothing more said...
 const QUIET: Duration = Duration::from_millis(1500);
 /// ...or after this long in all.
 const MOST: Duration = Duration::from_secs(10);
 
-const NOT_RUNNING: &str = "Heimdall is not running here. Start it with heimdall-cli daemon, or systemctl --user start heimdall, or run heimdall-cli on its own to log in.";
+/// The daemon's exit status when starting it again would not help until
+/// someone does something: it has no login it can use (log in with
+/// `heimdall-cli login`), the server turned the account away, or another
+/// Heimdall serves the socket. The systemd unit does not restart it then.
+const GIVE_UP: u8 = 3;
+
+const NOT_RUNNING: &str = "Heimdall is not running here. Start it with heimdall-cli daemon, or systemctl --user start heimdall.service, or run heimdall-cli on its own to log in.";
+
+/// What a one-shot command heard, besides the session's state.
+#[derive(Default)]
+struct Heard {
+    /// Said before the command went: why Heimdall cannot do it, perhaps.
+    before: Vec<String>,
+    closed: Option<String>,
+    /// The command was turned down: only the program running Heimdall
+    /// may do it.
+    refused: bool,
+    /// What the engine last said of talking, after the command went.
+    talking: Option<bool>,
+}
 
 /// Runs the command given after the program's name through the Heimdall
 /// already running, prints what comes of it, and ends.
 pub(crate) fn one_shot(args: &Args) -> ExitCode {
     let line = args.words.join(" ");
     let first = args.words.first().map(|w| w.to_lowercase());
-    if !control::running() {
-        if matches!(first.as_deref(), Some("help" | "h" | "?")) {
-            println!("{}", commands::help(true, true));
+    // Words the shell's history and other programs would see: not taken,
+    // and not sent anywhere.
+    let (with_words, wants_words) = recovery(&line);
+    if with_words || wants_words {
+        err!(
+            "Recovery words are never taken on the command line, where the shell's history and other programs can see them. Recover in the program running Heimdall: for Heimdall in the background, stop it ({STOP_BACKGROUND}), run heimdall-cli on its own and type account recover; it asks for the words without showing them."
+        );
+        return ExitCode::FAILURE;
+    }
+    match first.as_deref() {
+        Some("quit" | "exit" | "q") => {
+            err!(
+                "heimdall-cli quit does nothing on its own: it would only end this command. To stop Heimdall running in the background: {STOP_BACKGROUND}, or Control+C where heimdall-cli daemon runs."
+            );
+            return ExitCode::FAILURE;
+        }
+        Some("help" | "h" | "?") if !control::running() => {
+            out!("{}", commands::help(true, true));
             return ExitCode::SUCCESS;
         }
-        eprintln!("{NOT_RUNNING}");
+        _ => {}
+    }
+    if !control::running() {
+        err!("{NOT_RUNNING}");
         return ExitCode::FAILURE;
     }
 
@@ -47,39 +86,80 @@ pub(crate) fn one_shot(args: &Args) -> ExitCode {
         quitting: true,
         ..State::default()
     }));
+    let heard = Arc::new(Mutex::new(Heard::default()));
     // Silent until the command is sent: what comes before is the state so
     // far, not news.
     let quiet = Arc::new(AtomicBool::new(true));
     let last = Arc::new(Mutex::new(Instant::now()));
-    let printer: Printer = {
-        let quiet = quiet.clone();
-        Arc::new(move |text: &str| {
-            if !quiet.load(Ordering::Relaxed) {
-                println!("{text}");
-            }
-        })
-    };
+    let printer: Printer = Arc::new(|text: &str| out!("{text}"));
+    let silent: Printer = Arc::new(|_: &str| {});
     let remote = {
-        let (state, last, printer) = (state.clone(), last.clone(), printer.clone());
+        let (state, heard, last, quiet) =
+            (state.clone(), heard.clone(), last.clone(), quiet.clone());
         let (closed_tx, _closed_rx) = mpsc::channel();
         control::connect(move |event| {
             *last.lock() = Instant::now();
-            on_event(event, "", &state, &printer, &closed_tx);
+            let quiet = quiet.load(Ordering::Relaxed);
+            {
+                let mut h = heard.lock();
+                match &event {
+                    Event::Say(text) if quiet => {
+                        h.before.push(text.clone());
+                        let n = h.before.len();
+                        if n > 5 {
+                            h.before.drain(..n - 5);
+                        }
+                    }
+                    Event::Say(text)
+                        if text == control::ONLY_WHERE_RUNNING
+                            || text == control::LINK_WHERE_RUNNING =>
+                    {
+                        h.refused = true
+                    }
+                    Event::Closed(reason) => h.closed = Some(reason.clone()),
+                    Event::Talking { on, .. } if !quiet => h.talking = Some(*on),
+                    _ => {}
+                }
+            }
+            // Only what answers a command: not other people's messages or
+            // turns, nor what other programs working Heimdall do.
+            let answers = !quiet
+                && matches!(
+                    event,
+                    Event::Say(_)
+                        | Event::ChannelLink { .. }
+                        | Event::History { .. }
+                        | Event::SafetyWords { .. }
+                        | Event::OwnStatus(_)
+                        | Event::Admin { .. }
+                        | Event::Closed(_)
+                );
+            on_event(
+                event,
+                "",
+                &state,
+                if answers { &printer } else { &silent },
+                &closed_tx,
+            );
         })
     };
     let remote = match remote {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("{NOT_RUNNING} ({e})");
+            err!("{NOT_RUNNING} ({e})");
             return ExitCode::FAILURE;
         }
     };
 
-    // The conversation list, so names can be found.
+    // The conversation list, so names can be found; or the end, from a
+    // Heimdall that cannot run (as when systemd started it with no login).
     let start = Instant::now();
     while start.elapsed() < CATCH_UP {
         std::thread::sleep(Duration::from_millis(50));
-        if state.lock().lists_seen && last.lock().elapsed() > Duration::from_millis(200) {
+        let s = state.lock();
+        if heard.lock().closed.is_some()
+            || s.connected && s.lists_seen && last.lock().elapsed() > Duration::from_millis(200)
+        {
             break;
         }
     }
@@ -96,26 +176,56 @@ pub(crate) fn one_shot(args: &Args) -> ExitCode {
     };
     let connected = state.lock().connected;
     let mut wait = false;
-    let mut send = |command: Command| {
-        remote.send(command);
-        wait = true;
-    };
     let mut code = ExitCode::SUCCESS;
-    let mut fail = |text: &str| {
-        eprintln!("{}", printable(text));
-        code = ExitCode::FAILURE;
+    let fail = |code: &mut ExitCode, text: &str| {
+        err!("{}", printable(text));
+        *code = ExitCode::FAILURE;
     };
+    // Why the running Heimdall cannot do what needs the server now.
+    let offline = || {
+        let h = heard.lock();
+        let mut why = h.before.join(" ");
+        if let Some(closed) = &h.closed {
+            if !why.is_empty() {
+                why.push(' ');
+            }
+            why.push_str(closed);
+        }
+        if why.is_empty() {
+            "Heimdall is running here but not connected to its server now; it keeps trying. Try again in a moment.".to_string()
+        } else {
+            format!("Heimdall is running here but cannot do that now. {why}")
+        }
+    };
+    // All but help and what is done here needs the running Heimdall
+    // connected, and the lists it has then.
+    let here = matches!(
+        input,
+        Input::Help
+            | Input::Sounds(_)
+            | Input::Log(_)
+            | Input::Say(_)
+            | Input::Toggle
+            | Input::Go(_)
+            | Input::Login
+            | Input::Logout
+            | Input::Quit
+    );
+    if !here && !connected {
+        fail(&mut code, &offline());
+        remote.finish();
+        return code;
+    }
+    let mut talk_to = None;
     match input {
-        Input::Toggle => fail("Say who to talk to: heimdall-cli talk NAME."),
+        Input::Toggle => fail(&mut code, "Say who to talk to: heimdall-cli talk NAME."),
         Input::TalkTo(target) => {
-            println!(
-                "Talking to {}. heimdall-cli stop ends the turn.",
-                engine::target_name(&target)
-            );
-            remote.send(Command::TalkStart(target));
+            remote.send(Command::TalkStart(target.clone()));
+            talk_to = Some(target);
+            wait = true;
         }
         Input::Stop => remote.send(Command::TalkStop),
-        Input::Go(_) => fail("To talk, type heimdall-cli talk NAME."),
+        Input::Go(_) => fail(&mut code, "To talk, type heimdall-cli talk NAME."),
         Input::List => {
             // Nothing is chosen for a single command.
             let mut s = state.lock();
@@ -128,12 +238,12 @@ pub(crate) fn one_shot(args: &Args) -> ExitCode {
                 .items
                 .iter()
                 .any(|i| matches!(i, Item::Channel(c) if c.admin));
-            println!("{}", commands::help(s.admin, channel_admin));
+            out!("{}", commands::help(s.admin, channel_admin));
         }
         Input::Missed => missed(&state.lock()),
         Input::Sounds(arg) => {
-            println!("{}", printable(&sounds::command(&arg)));
-            println!("Heimdall uses the new sounds once it starts again.");
+            out!("{}", printable(&sounds::command(&arg)));
+            out!("Heimdall uses the new sounds once it starts again.");
         }
         Input::Invitations(arg) => {
             let (waiting, auto_join) = {
@@ -141,33 +251,50 @@ pub(crate) fn one_shot(args: &Args) -> ExitCode {
                 (s.invitations.clone(), s.auto_join)
             };
             match commands::invitations(&arg, &waiting, auto_join) {
-                Ok(command) => send(command),
-                Err(text) => println!("{}", printable(&text)),
+                Ok(command) => {
+                    remote.send(command);
+                    wait = true;
+                }
+                Err(text) => out!("{}", printable(&text)),
             }
         }
-        Input::Say(text) => fail(&text),
-        Input::Engine(_) | Input::Confirm(..) | Input::AdminShow if !connected => {
-            fail("Heimdall is not connected to its server yet.")
+        Input::Say(text) => fail(&mut code, &text),
+        Input::Engine(command) | Input::Confirm(command, _) if !control::allowed(&command) => fail(
+            &mut code,
+            &format!(
+                "{} For Heimdall running in the background, stop it ({STOP_BACKGROUND}), then run heimdall-cli on its own.",
+                control::ONLY_WHERE_RUNNING
+            ),
+        ),
+        Input::Engine(command) => {
+            remote.send(command);
+            wait = true;
         }
-        Input::Engine(command) => send(command),
-        Input::Confirm(command, _) if args.yes => send(command),
-        Input::Confirm(_, question) => fail(&format!("{question} Add --yes to go ahead.")),
+        Input::Confirm(command, _) if args.yes => {
+            remote.send(command);
+            wait = true;
+        }
+        Input::Confirm(_, question) => {
+            fail(&mut code, &format!("{question} Add --yes to go ahead."))
+        }
         Input::AdminShow => {
             state.lock().show_admin = true;
-            send(Command::Send(ClientMessage::Admin(AdminRequest::State)));
+            remote.send(Command::Send(ClientMessage::Admin(AdminRequest::State)));
+            wait = true;
         }
         Input::Log(level) => {
-            let mut saved = Saved::load();
-            saved.log = level.name().to_string();
-            saved.store();
-            println!(
+            Saved::update(|s| s.log = level.name().to_string());
+            out!(
                 "Diagnostic log {} from the next start of Heimdall.",
                 level.name()
             );
         }
-        Input::Login | Input::Logout => {
-            fail("To log in or out, run heimdall-cli on its own, with Heimdall stopped.")
-        }
+        Input::Login | Input::Logout => fail(
+            &mut code,
+            &format!(
+                "To log in, run heimdall-cli login. To log out, stop Heimdall ({STOP_BACKGROUND}, or quit the program running it), then run heimdall-cli and type account logout."
+            ),
+        ),
         Input::Quit => {}
     }
 
@@ -175,22 +302,78 @@ pub(crate) fn one_shot(args: &Args) -> ExitCode {
         *last.lock() = Instant::now();
         quiet.store(false, Ordering::Relaxed);
         let start = Instant::now();
+        // A talk turn is turned down a moment after it is asked for: the
+        // same wait for quiet tells.
         while start.elapsed() < MOST && last.lock().elapsed() < QUIET {
             std::thread::sleep(Duration::from_millis(50));
         }
+        let h = heard.lock();
+        if h.refused || h.closed.is_some() {
+            code = ExitCode::FAILURE;
+        }
+        if let Some(target) = &talk_to {
+            if h.talking == Some(true) {
+                out!(
+                    "Talking to {}. heimdall-cli stop ends the turn.",
+                    printable(engine::target_name(target))
+                );
+            } else {
+                fail(&mut code, "Could not start talking.");
+            }
+        }
     }
+    // What was sent is written before this program ends.
+    remote.finish();
     code
 }
 
 /// What the daemon waits for.
 enum Note {
-    Closed { refused: bool, got_in: bool },
+    Closed {
+        refusal: Option<Refusal>,
+        got_in: bool,
+    },
+    /// The engine's thread ended without saying the session closed.
+    Gone {
+        got_in: bool,
+    },
     Stop,
+}
+
+/// Watches one engine session from its callback, and says on the notes how
+/// it ended, even if its thread dies without a word.
+struct Watch {
+    notes: mpsc::Sender<Note>,
+    refusal: Option<Refusal>,
+    got_in: bool,
+    told: bool,
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        if !self.told {
+            let _ = self.notes.send(Note::Gone {
+                got_in: self.got_in,
+            });
+        }
+    }
+}
+
+/// Says why the daemon stops for good, to its output and to the programs
+/// connecting (one of them may have started it, through systemd), then
+/// stops with [`GIVE_UP`].
+fn give_up(hub: &Hub, text: &str) -> ExitCode {
+    err!("{text}");
+    hub.tell(text);
+    // Programs connecting now, such as the one whose connecting had
+    // systemd start this, hear it.
+    std::thread::sleep(Duration::from_secs(2));
+    ExitCode::from(GIVE_UP)
 }
 
 /// Runs Heimdall in the background with the saved login, serving the
 /// control socket, until stopped. Logs in again if the connection ends.
-pub(crate) fn daemon(args: &Args, saved: &mut Saved) -> ExitCode {
+pub(crate) fn daemon(args: &Args) -> ExitCode {
     let sender: Arc<Mutex<Option<CommandSender>>> = Arc::default();
     let hub = {
         let sender = sender.clone();
@@ -202,8 +385,12 @@ pub(crate) fn daemon(args: &Args, saved: &mut Saved) -> ExitCode {
     };
     let hub = match hub {
         Ok(h) => h,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            err!("Heimdall is already running here: {e}.");
+            return ExitCode::from(GIVE_UP);
+        }
         Err(e) => {
-            eprintln!("Heimdall is already running here: {e}.");
+            err!("Could not serve the control socket: {e}.");
             return ExitCode::FAILURE;
         }
     };
@@ -211,12 +398,12 @@ pub(crate) fn daemon(args: &Args, saved: &mut Saved) -> ExitCode {
     let address = args
         .address
         .clone()
-        .unwrap_or_else(|| saved.address.clone());
+        .unwrap_or_else(|| Saved::load().address);
     if !address.contains('@') {
-        eprintln!(
-            "Log in once with heimdall-cli first, or give your address: heimdall-cli daemon name@example.org."
+        return give_up(
+            &hub,
+            "Heimdall in the background has no login yet. Log in once with heimdall-cli login name@example.org; Heimdall in the background uses that login when it next starts.",
         );
-        return ExitCode::FAILURE;
     }
 
     let (notes_tx, notes) = mpsc::channel();
@@ -233,14 +420,16 @@ pub(crate) fn daemon(args: &Args, saved: &mut Saved) -> ExitCode {
         None if std::io::stdin().is_terminal() => {
             match rpassword::prompt_password(format!("Password for {address}: ")) {
                 Ok(p) if !p.is_empty() => Secret::Password(p),
-                _ => return ExitCode::FAILURE,
+                _ => return ExitCode::from(GIVE_UP),
             }
         }
         None => {
-            eprintln!(
-                "No saved login for {address}. Log in once with heimdall-cli {address}, then start Heimdall again."
+            return give_up(
+                &hub,
+                &format!(
+                    "Heimdall in the background has no login for {address}. Log in once with heimdall-cli login {address}; Heimdall in the background uses that login when it next starts."
+                ),
             );
-            return ExitCode::FAILURE;
         }
     };
 
@@ -250,7 +439,7 @@ pub(crate) fn daemon(args: &Args, saved: &mut Saved) -> ExitCode {
         let server = args
             .server
             .clone()
-            .or_else(|| saved.servers.get(&address.to_lowercase()).cloned())
+            .or_else(|| Saved::load().servers.get(&address.to_lowercase()).cloned())
             .unwrap_or_default();
         let login = Login {
             server,
@@ -259,35 +448,44 @@ pub(crate) fn daemon(args: &Args, saved: &mut Saved) -> ExitCode {
             remember_as: uses_password.then(|| format!("{} (background)", links::device_label())),
             key_store: links::key_store(&address),
         };
-        println!("Connecting as {address}...");
+        out!("Connecting as {address}...");
         let handle = {
-            let (hub, notes_tx, address) = (hub.clone(), notes_tx.clone(), address.clone());
+            let (hub, address) = (hub.clone(), address.clone());
             let mut token = None;
-            let (mut refused, mut got_in) = (false, false);
+            let mut watch = Watch {
+                notes: notes_tx.clone(),
+                refusal: None,
+                got_in: false,
+                told: false,
+            };
             engine::start(login, move |event| {
                 hub.publish(&event);
                 match event {
                     Event::DeviceToken(t) => token = Some(t),
                     Event::Connected { server, .. } => {
-                        got_in = true;
+                        watch.got_in = true;
                         // As the interactive client does: next time, no
                         // address or server is needed.
-                        let mut saved = Saved::load();
-                        saved.address = address.clone();
-                        saved.servers.insert(address.to_lowercase(), server);
-                        saved.store();
+                        Saved::update(|saved| {
+                            saved.address = address.clone();
+                            saved.servers.insert(address.to_lowercase(), server);
+                        });
                         if let Some(t) = token.take()
                             && let Err(e) = links::save_token(&address, &t)
                         {
-                            println!("Could not keep the login: {}.", printable(&e));
+                            out!("Could not keep the login: {}.", printable(&e));
                         }
-                        println!("Connected as {address}.");
+                        out!("Connected as {address}.");
                     }
-                    Event::Say(text) => println!("{}", printable(&text)),
-                    Event::LoginRefused => refused = true,
+                    Event::Say(text) => out!("{}", printable(&text)),
+                    Event::LoginRefused(refusal) => watch.refusal = Some(refusal),
                     Event::Closed(reason) => {
-                        println!("{}", printable(&reason));
-                        let _ = notes_tx.send(Note::Closed { refused, got_in });
+                        out!("{}", printable(&reason));
+                        watch.told = true;
+                        let _ = watch.notes.send(Note::Closed {
+                            refusal: watch.refusal,
+                            got_in: watch.got_in,
+                        });
                     }
                     _ => {}
                 }
@@ -298,32 +496,54 @@ pub(crate) fn daemon(args: &Args, saved: &mut Saved) -> ExitCode {
         let note = notes.recv().unwrap_or(Note::Stop);
         *sender.lock() = None;
         drop(handle);
-        match note {
+        let got_in = match note {
             Note::Stop => {
                 // A moment for the engine to say goodbye to the server.
                 let _ = notes.recv_timeout(Duration::from_secs(3));
                 return ExitCode::SUCCESS;
             }
-            Note::Closed { refused: true, .. } => {
+            Note::Closed {
+                refusal: Some(Refusal::Invalid),
+                ..
+            } => {
                 if !uses_password {
                     links::forget_token(&address);
                 }
-                eprintln!(
-                    "The server refused the login. Log in again with heimdall-cli {address}, then start Heimdall again."
+                return give_up(
+                    &hub,
+                    &format!(
+                        "The server turned down the login for {address}: it is no longer good. Log in again with heimdall-cli login {address}; Heimdall in the background uses that login when it next starts."
+                    ),
                 );
-                return ExitCode::FAILURE;
             }
-            Note::Closed { got_in, .. } => {
-                if got_in {
-                    delay = Duration::from_secs(5);
-                }
-                println!("Connecting again in {} seconds.", delay.as_secs());
-                if let Ok(Note::Stop) = notes.recv_timeout(delay) {
-                    return ExitCode::SUCCESS;
-                }
-                delay = (delay * 2).min(Duration::from_secs(60));
+            Note::Closed {
+                refusal: Some(Refusal::Blocked),
+                ..
+            } => {
+                return give_up(
+                    &hub,
+                    &format!(
+                        "The server turned the login for {address} away until something changes, as it said. The login is kept: once that is sorted out, start Heimdall again (systemctl --user restart heimdall.service)."
+                    ),
+                );
             }
+            Note::Closed { got_in, .. } => got_in,
+            Note::Gone { got_in } => {
+                err!("Heimdall's engine stopped unexpectedly.");
+                hub.publish(&Event::Closed(
+                    "Heimdall in the background stopped unexpectedly; it starts again.".into(),
+                ));
+                got_in
+            }
+        };
+        if got_in {
+            delay = Duration::from_secs(5);
         }
+        out!("Connecting again in {} seconds.", delay.as_secs());
+        if let Ok(Note::Stop) = notes.recv_timeout(delay) {
+            return ExitCode::SUCCESS;
+        }
+        delay = (delay * 2).min(Duration::from_secs(60));
         // A password login kept a token: use it from now on.
         if let Some(token) = links::saved_token(&address) {
             secret = Secret::Token(token);

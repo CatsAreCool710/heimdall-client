@@ -712,34 +712,63 @@ impl History {
     /// do; so do the server's numbers and the cursors, as the new room counts
     /// afresh.
     pub fn move_room(&mut self, from: &str, to: &str) -> anyhow::Result<()> {
+        // All or nothing: a crash part way leaves the history where it was.
+        block(sqlx::query("BEGIN IMMEDIATE").execute(&mut self.conn))?;
+        match self.move_items(from, to) {
+            Ok(()) => {
+                block(sqlx::query("COMMIT").execute(&mut self.conn))?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = block(sqlx::query("ROLLBACK").execute(&mut self.conn));
+                Err(e)
+            }
+        }
+    }
+
+    /// The work of [`History::move_room`], inside its transaction: a few
+    /// hundred items at a time, so a long history is never all in memory.
+    fn move_items(&mut self, from: &str, to: &str) -> anyhow::Result<()> {
         // Id, uid, sealed sender and sealed body.
         type Row = (i64, String, Vec<u8>, Option<Vec<u8>>);
-        let rows: Vec<Row> = block(
-            sqlx::query_as("SELECT id, uid, who, body FROM items WHERE room = ?")
-                .bind(from)
-                .fetch_all(&mut self.conn),
-        )?;
+        const BATCH: i64 = 200;
         let welcome = self.welcome(from)?;
-        for (id, uid, who, body) in rows {
-            let Some(body) = body else { continue };
-            let (Some(who), Some(body)) = (
-                self.open_sealed(&aad(from, &uid, "who"), &who),
-                self.open_sealed(&aad(from, &uid, "body"), &body),
-            ) else {
-                continue;
-            };
-            let who = self.seal(&aad(to, &uid, "who"), &who)?;
-            let body = self.seal(&aad(to, &uid, "body"), &body)?;
-            block(
-                sqlx::query(
-                    "UPDATE OR IGNORE items SET room = ?, seq = 0, epoch = 0, who = ?, body = ? WHERE id = ?",
+        let mut after = i64::MIN;
+        loop {
+            let rows: Vec<Row> = block(
+                sqlx::query_as(
+                    "SELECT id, uid, who, body FROM items WHERE room = ? AND id > ? ORDER BY id LIMIT ?",
                 )
-                .bind(to)
-                .bind(who)
-                .bind(body)
-                .bind(id)
-                .execute(&mut self.conn),
+                .bind(from)
+                .bind(after)
+                .bind(BATCH)
+                .fetch_all(&mut self.conn),
             )?;
+            let Some(last) = rows.last().map(|r| r.0) else {
+                break;
+            };
+            after = last;
+            for (id, uid, who, body) in rows {
+                let Some(body) = body else { continue };
+                let (Some(who), Some(body)) = (
+                    self.open_sealed(&aad(from, &uid, "who"), &who),
+                    self.open_sealed(&aad(from, &uid, "body"), &body),
+                ) else {
+                    continue;
+                };
+                let who = self.seal(&aad(to, &uid, "who"), &who)?;
+                let body = self.seal(&aad(to, &uid, "body"), &body)?;
+                block(
+                    sqlx::query(
+                        "UPDATE OR IGNORE items SET room = ?, seq = 0, epoch = 0, who = ?, body = ? WHERE id = ?",
+                    )
+                    .bind(to)
+                    .bind(who)
+                    .bind(body)
+                    .bind(id)
+                    .execute(&mut self.conn),
+                )?;
+            }
         }
         self.drop_room(from)?;
         if let Some(welcome) = welcome {
@@ -958,6 +987,17 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(h.welcome("new").unwrap().as_deref(), Some(b"hi".as_slice()));
         assert!(h.welcome("old").unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_long_history_moves_in_batches() {
+        let mut h = open().await;
+        for i in 0..450 {
+            h.add(text("old", &format!("u{i}"), i, "x")).unwrap();
+        }
+        h.move_room("old", "new").unwrap();
+        assert!(h.items("old", 1000).unwrap().is_empty());
+        assert_eq!(h.items("new", 1000).unwrap().len(), 450);
     }
 
     #[tokio::test(flavor = "multi_thread")]
