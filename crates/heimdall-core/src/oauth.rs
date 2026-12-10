@@ -131,12 +131,16 @@ impl BrowserLogin {
 
 /// An endpoint on the host we reached the server at, over the scheme we
 /// reached it with: a server not told its public address says https even
-/// when it is a plain test server.
+/// when it is a plain test server. Never from https down to http, though,
+/// except for a test server on this computer or the local network: the
+/// code and token would go in the clear.
 fn rebase(endpoint: &str, base: &str) -> String {
     let (Ok(mut url), Ok(base)) = (reqwest::Url::parse(endpoint), reqwest::Url::parse(base)) else {
         return endpoint.to_string();
     };
-    if url.host_str() == base.host_str() && url.port() == base.port() {
+    let downgrade = url.scheme() == "https" && base.scheme() != "https";
+    let local = base.host_str().is_some_and(engine::is_local_host);
+    if url.host_str() == base.host_str() && url.port() == base.port() && (!downgrade || local) {
         let _ = url.set_scheme(base.scheme());
     }
     url.to_string()
@@ -181,6 +185,14 @@ mod tests {
             rebase(
                 "https://heimdall.example.org/oauth/token",
                 "https://heimdall.example.org"
+            ),
+            "https://heimdall.example.org/oauth/token"
+        );
+        // Not down to plain http on a host out on the internet.
+        assert_eq!(
+            rebase(
+                "https://heimdall.example.org/oauth/token",
+                "http://heimdall.example.org"
             ),
             "https://heimdall.example.org/oauth/token"
         );

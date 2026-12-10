@@ -125,8 +125,13 @@ its login back when you quit.
 Log in with your address (`kim@example.org`) and password. The app finds
 the server from the address. The Server box is only for when it cannot, such
 as a test server: it takes a host, `host:port`, or a full `ws://` or `wss://`
-URL. The address is still typed in full:
-this computer keeps its keys for the account under it.
+URL. A host on its own is reached over TLS (`wss://`), so the password
+never goes in the clear; only a server on this computer or the local
+network (`localhost`, a name ending in `.localhost` or `.test`, or a private
+IP address) gets plain `ws://` on port 7373. Type `ws://` yourself for any
+other server without TLS. The address is still typed in full:
+this computer keeps its keys for the account under it, and the app ends
+the session if the server logs it in as anyone else.
 
 The app connects over QUIC (UDP) when the server offers it, and over the
 WebSocket when UDP is blocked; the log says which. Over QUIC a lost bit of

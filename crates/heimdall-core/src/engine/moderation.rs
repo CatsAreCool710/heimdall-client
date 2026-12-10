@@ -22,6 +22,10 @@ pub(super) struct ChannelInfo {
     pub rules: Option<Policy>,
     /// The longest turn, in seconds.
     pub talk_limit: u32,
+    /// The server gave older rules than this account has seen, or none,
+    /// and no newer ones are known here: a ban may be missing from them,
+    /// so no audio goes to the channel until they come.
+    pub missing: bool,
 }
 
 /// A change to a channel's rules. Kept until the server takes it, so
@@ -211,16 +215,47 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             .get(id)
             .and_then(|r| r.channel.clone())
             .unwrap_or_default();
-        // Rules never go back to an older version.
-        let rules = match (rules, before.rules.clone()) {
-            (Some(new), Some(old)) if new.version < old.version => Some(old),
-            (new, old) => new.or(old),
+        // Rules never go back to an older version: not to one older than
+        // this session has, nor than this account has accepted before, on
+        // any device (the vault keeps that). Once there were rules, none
+        // is not taken either. Otherwise the server could undo a ban.
+        let seen = self.vault.rules_versions.get(&key).copied();
+        let incoming = rules.as_ref().map(|p| p.version);
+        let (rules, rolled_back) = match (rules, before.rules.clone()) {
+            (Some(new), old) if seen.is_some_and(|v| new.version < v) => (old, true),
+            (None, old) if seen.is_some() => (old, true),
+            (Some(new), Some(old)) if new.version < old.version => (Some(old), false),
+            (new, old) => (new.or(old), false),
         };
+        let missing = seen.is_some_and(|v| rules.as_ref().is_none_or(|r| r.version < v));
+        if rolled_back {
+            tracing::warn!(channel = %name, ?incoming, ?seen, "channel rules rolled back");
+            if missing && !before.missing {
+                self.say(format!(
+                    "The server gave {name} older rules than you have seen, or none, perhaps to undo a ban. Your talk does not go to {name} until the newest rules come back."
+                ));
+            } else if !missing && !before.missing && incoming.is_some() {
+                self.say(format!(
+                    "The server gave {name} older rules than you have seen, so they are ignored."
+                ));
+            }
+        } else if let Some(version) = incoming
+            && rules.as_ref().is_some_and(|r| r.version == version)
+            && seen.is_none_or(|v| version > v)
+        {
+            // The newest rules accepted, remembered for every device.
+            let k = key.clone();
+            out.extend(self.edit(move |v| {
+                let at = v.rules_versions.entry(k.clone()).or_default();
+                *at = (*at).max(version);
+            }));
+        }
         if let Some(r) = self.rooms.get_mut(id) {
             r.channel = Some(super::moderation::ChannelInfo {
                 admin_key: admin_key.clone(),
                 rules: rules.clone(),
                 talk_limit,
+                missing,
             });
         }
         if before.talk_limit != 0 && before.talk_limit != talk_limit {

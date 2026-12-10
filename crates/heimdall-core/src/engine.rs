@@ -25,9 +25,9 @@ use heimdall_e2ee::{
 };
 use heimdall_proto::{
     AccountInfo, AudioDown, AudioUp, Availability, ChannelInfo, ClientMessage, ContactInfo,
-    DEFAULT_PORT, DeviceCert, ECHO, IdentityInfo, InboxItem, PROTOCOL_VERSION, PendingSignup,
-    RoomCommit, RoomEvent, RoomRequest, ServerMessage, SignupMode, Status, Target, address_key,
-    is_echo,
+    DEFAULT_PORT, DeviceCert, ECHO, IdentityInfo, InboxItem, MAX_STATUS_MESSAGE, PROTOCOL_VERSION,
+    PendingSignup, RoomCommit, RoomEvent, RoomRequest, ServerMessage, SignupMode, Status, Target,
+    address_key, is_echo, name_key, same_address,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -42,7 +42,8 @@ pub use moderation::Moderate;
 #[derive(Debug, Clone)]
 pub struct Login {
     /// A host, host:port, or a ws:// or wss:// URL. Empty to find the
-    /// server from the address's domain.
+    /// server from the address's domain. A host alone is reached over TLS
+    /// (wss://), unless it is on this computer or the local network.
     pub server: String,
     /// An address, name@domain. A bare name works when `server` is given.
     pub username: String,
@@ -195,6 +196,13 @@ async fn connect_route(
         // the WebSocket alone.
         let ws = server_url(&login.server);
         let quic = match web_base(&ws) {
+            // Where to find QUIC and its certificate is only taken from a
+            // document that came over https, or from a test server here:
+            // over plain http anyone in between could point us elsewhere.
+            Some(base) if !trusted_base(&base) => {
+                tracing::info!("not asking about QUIC over plain http");
+                None
+            }
             Some(base) => tokio::time::timeout(
                 Duration::from_secs(3),
                 discover_at(&format!("{base}/.well-known/heimdall")),
@@ -219,6 +227,14 @@ async fn connect_route(
         doc.websocket
     )));
     Ok((doc.websocket, doc.quic))
+}
+
+/// Whether what a server's web pages at `base` say can be trusted for how
+/// to connect: they came over https, or from a test server on this
+/// computer or the local network.
+fn trusted_base(base: &str) -> bool {
+    reqwest::Url::parse(base)
+        .is_ok_and(|url| url.scheme() == "https" || url.host_str().is_some_and(is_local_host))
 }
 
 /// The WebSocket for `server` as typed, or else for the address's domain.
@@ -293,8 +309,15 @@ pub enum Command {
     /// is not linked.
     Recover(String),
     /// An account request that needs no bookkeeping here, such as
-    /// administration or push settings.
+    /// administration or push settings. [`ClientMessage::ForgetDevice`]
+    /// logs out for good: this device's keys are deleted when the session
+    /// ends.
     Send(ClientMessage),
+    /// Gives this session's login back to the server, keeping this
+    /// device's keys: for a session that was not to be remembered, on
+    /// leaving. The keys are shared with remembered sessions of the account
+    /// on this computer, so they must not go.
+    GiveBackLogin,
     Quit,
 }
 
@@ -377,16 +400,91 @@ pub trait Speaker {
     fn tone(&mut self, tone: Tone);
 }
 
-/// Turns what the user typed into a WebSocket URL.
+/// Whether a host is this computer or the local network, where a test
+/// server may run without TLS: loopback, localhost, a name under
+/// .localhost or .test, or a private IP address.
+pub fn is_local_host(host: &str) -> bool {
+    use std::net::IpAddr;
+    let host = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".test") {
+        return true;
+    }
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        Ok(IpAddr::V6(ip)) => {
+            ip.is_loopback()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+                || ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_loopback() || v4.is_private())
+        }
+        Err(_) => false,
+    }
+}
+
+/// The host of `host:port`, `[v6]:port` or a bare host.
+fn host_part(authority: &str) -> &str {
+    if let Some(rest) = authority.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(rest);
+    }
+    match authority.split_once(':') {
+        // One colon: a port. More: an IPv6 address without brackets.
+        Some((host, port)) if !port.contains(':') => host,
+        _ => authority,
+    }
+}
+
+/// Text from elsewhere (the server, other people) made safe to show and
+/// speak: no control characters, which could move a terminal's cursor or
+/// change its colours, and no marks that reverse the way text reads. Line
+/// breaks are kept; tabs become spaces.
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| match c {
+            '\n' => Some('\n'),
+            '\t' => Some(' '),
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => None,
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect()
+}
+
+/// As [`printable`], on one line and at most `max` characters long.
+fn one_line(text: &str, max: usize) -> String {
+    printable(text)
+        .replace('\n', " ")
+        .trim()
+        .chars()
+        .take(max)
+        .collect()
+}
+
+/// The longest message from the server shown, in characters.
+const MAX_SERVER_TEXT: usize = 500;
+
+/// Turns what the user typed into a WebSocket URL. A host without a scheme
+/// is reached over TLS (wss://, on the standard port unless one is given),
+/// so the password never goes in the clear; only a test server on this
+/// computer or the local network gets plain ws:// on Heimdall's port.
 pub fn server_url(server: &str) -> String {
     let server = server.trim().trim_end_matches('/');
     let (scheme, rest) = match server.split_once("://") {
         Some((scheme, rest)) => (scheme.to_string(), rest),
-        None => ("ws".to_string(), server),
+        None => (String::new(), server),
     };
     let (host, path) = match rest.split_once('/') {
         Some((host, path)) => (host, format!("/{path}")),
         None => (rest, "/ws".to_string()),
+    };
+    let scheme = match scheme.as_str() {
+        "" if is_local_host(host_part(host)) => "ws".to_string(),
+        "" => "wss".to_string(),
+        _ => scheme,
     };
     // Add the default port unless one is given. A bracketed IPv6 address
     // only has a port after the closing bracket.
@@ -455,8 +553,14 @@ enum Source {
 struct Incoming {
     from: String,
     source: Source,
+    /// Who the turn's signed note says is talking: their address and
+    /// device. Audio sealed by anyone else in the room is dropped. None for
+    /// Echo.
+    talker: Option<(String, String)>,
     /// A verified contact whose keys changed: not played until accepted.
     held: bool,
+    /// Not heard (solo on another conversation): its audio is dropped.
+    ignored: bool,
     /// Already told the user a frame would not open.
     warned: bool,
     /// Frames played and frames that would not open, for the log.
@@ -532,6 +636,57 @@ struct Vault {
     /// seen, or one it handed over to since.
     #[serde(default)]
     channel_keys: std::collections::BTreeMap<String, String>,
+    /// Contacts taken off the list, by us or by them: the keys trusted for
+    /// them, so adding them again, or an invitation from them, with other
+    /// keys counts as their keys changing rather than someone new.
+    #[serde(default)]
+    removed: Vec<RemovedContact>,
+    /// The newest version of each channel's rules accepted, by channel
+    /// (lower case): the server may not hand back older ones, which could
+    /// leave out a ban, on another device or after a restart.
+    #[serde(default)]
+    rules_versions: std::collections::BTreeMap<String, u64>,
+}
+
+/// What is kept of a contact taken off the list.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct RemovedContact {
+    name: String,
+    /// The identity key trusted for them, base64.
+    key: String,
+    #[serde(default)]
+    verified: bool,
+}
+
+/// Removed contacts kept; the oldest go first.
+const MAX_REMOVED: usize = 500;
+
+impl Vault {
+    /// Takes a contact off the list, remembering the keys trusted for them.
+    fn remove_contact(&mut self, name: &str) {
+        let (gone, kept): (Vec<SavedContact>, Vec<SavedContact>) =
+            std::mem::take(&mut self.contacts)
+                .into_iter()
+                .partition(|c| c.name.eq_ignore_ascii_case(name.trim()));
+        self.contacts = kept;
+        for c in gone {
+            self.removed
+                .retain(|r| !r.name.eq_ignore_ascii_case(&c.name));
+            self.removed.push(RemovedContact {
+                name: c.name,
+                key: c.key,
+                verified: c.verified,
+            });
+        }
+        let extra = self.removed.len().saturating_sub(MAX_REMOVED);
+        self.removed.drain(..extra);
+    }
+
+    /// A contact is on the list again: what was kept of them is in it now.
+    fn forget_removed(&mut self, name: &str) {
+        self.removed
+            .retain(|r| !r.name.eq_ignore_ascii_case(name.trim()));
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -690,6 +845,9 @@ struct Session<'a, M: Mic, S: Speaker> {
     url: String,
     /// Whether the connection is QUIC.
     quic: bool,
+    /// The address, or bare name, the login was for, as typed. Empty for
+    /// a token alone.
+    login_as: String,
     mic: &'a M,
     speaker: &'a mut S,
     events: &'a mut (dyn FnMut(Event) + Send),
@@ -789,6 +947,8 @@ const FLOOR_WAIT: Duration = Duration::from_secs(5);
 const EARLY_KEEP: Duration = Duration::from_secs(1);
 /// At most a second of it.
 const MAX_EARLY: usize = 50;
+/// Most incoming turns followed at once; more are not heard.
+const MAX_INCOMING: usize = 16;
 
 /// Sleeps until `at`, or forever without one.
 async fn sleep_until(at: Option<tokio::time::Instant>) {
@@ -825,6 +985,7 @@ async fn session<M: Mic, S: Speaker>(
 
     let device = login.remember_as.clone();
     let key_device = Some(keys.id().to_string());
+    let login_as = login.username.trim().to_string();
     let first = match login.secret {
         Secret::Password(password) => ClientMessage::Login {
             username: login.username,
@@ -845,6 +1006,7 @@ async fn session<M: Mic, S: Speaker>(
     let mut s = Session {
         url: url.clone(),
         quic: link.is_quic(),
+        login_as,
         mic,
         speaker,
         events,
@@ -916,7 +1078,7 @@ async fn session<M: Mic, S: Speaker>(
                         {
                             // Refused at login.
                             (s.events)(Event::LoginRefused);
-                            return Ok(message.clone());
+                            return Ok(one_line(message, MAX_SERVER_TEXT));
                         }
                         s.server_message(event).await?
                     }
@@ -1417,9 +1579,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
     }
 
-    /// Whether audio may go to the room now.
+    /// Whether audio may go to the room now: everyone in it checks out,
+    /// against the newest rules for a channel.
     fn room_clean(&self, id: &str) -> bool {
-        self.rooms.get(id).is_some_and(|r| r.clean)
+        self.rooms
+            .get(id)
+            .is_some_and(|r| r.clean && !r.channel.as_ref().is_some_and(|c| c.missing))
     }
 
     fn tidy_all(&mut self) -> Vec<Out> {
@@ -1678,6 +1843,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             };
             r.subs.insert(from, Some(member.address.clone()));
             if member.address != self.address {
+                let status = Status {
+                    message: one_line(&status.message, MAX_STATUS_MESSAGE),
+                    ..status
+                };
                 self.statuses.insert(member.address.clone(), status);
             }
             if hello {
@@ -1691,10 +1860,15 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         out
     }
 
-    /// Who sealed a note, by name, if anyone we know.
+    /// Who sealed a note to talk, by name, if anyone we know.
     fn note_sender(&mut self, id: &str, note: &[u8]) -> Option<String> {
+        self.talker(id, note).map(|m| self.display(&m.address))
+    }
+
+    /// The member who sealed and signed a note to talk, if it checks out.
+    fn talker(&mut self, id: &str, note: &[u8]) -> Option<Member> {
         let (note, member) = self.open_note(id, note)?;
-        matches!(note, Note::Talk).then(|| self.display(&member.address))
+        matches!(note, Note::Talk).then_some(member)
     }
 
     // --- the directory, contacts and invitations --------------------------
@@ -1797,32 +1971,66 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             return Vec::new();
         }
         let name = c.name.clone();
+        self.keys_changed(&name, c.verified);
         if c.verified {
-            self.say(format!(
-                "Warning: {name}'s keys changed since you verified them. Their audio is held until you accept the new keys. Compare safety words with {name} first, in person or by phone."
-            ));
-            self.emit(Event::KeysChanged {
-                contact: name.clone(),
-                verified: true,
-            });
             self.edit(move |v| {
                 if let Some(c) = v.contacts.iter_mut().find(|c| c.name == name) {
                     c.new_key = Some(new_key.clone());
                 }
             })
         } else {
-            self.say(format!(
-                "{name}'s keys changed, perhaps because they set up the app again. Compare safety words with them if you want to be sure."
-            ));
-            self.emit(Event::KeysChanged {
-                contact: name.clone(),
-                verified: false,
-            });
             self.edit(move |v| {
                 if let Some(c) = v.contacts.iter_mut().find(|c| c.name == name) {
                     c.key = new_key.clone();
                 }
             })
+        }
+    }
+
+    /// Tells the user someone's keys changed.
+    fn keys_changed(&mut self, name: &str, verified: bool) {
+        self.say(if verified {
+            format!(
+                "Warning: {name}'s keys changed since you verified them. Their audio is held until you accept the new keys. Compare safety words with {name} first, in person or by phone."
+            )
+        } else {
+            format!(
+                "{name}'s keys changed, perhaps because they set up the app again. Compare safety words with them if you want to be sure."
+            )
+        });
+        self.emit(Event::KeysChanged {
+            contact: name.to_string(),
+            verified,
+        });
+    }
+
+    /// What to save for someone becoming a contact whose published key is
+    /// `key`: the key to trust, whether verified, and a new key waiting to
+    /// be accepted. Keys trusted for them before, on the list or before
+    /// they were taken off it, still count: other keys now are a key
+    /// change, held until accepted if they were verified.
+    fn trust_for(&mut self, name: &str, key: &str) -> (String, bool, Option<String>) {
+        let before = self
+            .contact(name)
+            .map(|c| (c.key.clone(), c.verified))
+            .or_else(|| {
+                self.vault
+                    .removed
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(name.trim()))
+                    .map(|r| (r.key.clone(), r.verified))
+            });
+        match before {
+            None => (key.to_string(), false, None),
+            Some((old, verified)) if old == key => (old, verified, None),
+            Some((old, true)) => {
+                self.keys_changed(name, true);
+                (old, true, Some(key.to_string()))
+            }
+            Some((_, false)) => {
+                self.keys_changed(name, false);
+                (key.to_string(), false, None)
+            }
         }
     }
 
@@ -1871,10 +2079,11 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             return Vec::new();
         };
         let key = heimdall_proto::to_b64(&identity.identity_key);
-        // They added us first: join the room they made.
+        // They added us first: join the room they made. With new keys
+        // waiting to be accepted, they stay out of it until then.
         if let Some(c) = self.contact(&name).cloned()
             && !c.added
-            && c.keys().contains(&identity.identity_key)
+            && (c.keys().contains(&identity.identity_key) || c.new_key.as_ref() == Some(&key))
         {
             self.say(format!("Added {name}. You can talk to each other now."));
             return self.edit(move |v| {
@@ -1907,11 +2116,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         self.say(format!(
             "Added {name}. You can talk once {name} adds you back."
         ));
+        let (key, verified, new_key) = self.trust_for(&name, &key);
         let saved = SavedContact {
             name: name.clone(),
             key,
-            verified: false,
-            new_key: None,
+            verified,
+            new_key,
             room: heimdall_proto::to_b64(&room_key.to_bytes()),
             added: true,
             since: unix_now(),
@@ -1923,6 +2133,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         out.extend(self.edit(move |v| {
             v.contacts
                 .retain(|c| !c.name.eq_ignore_ascii_case(&saved.name));
+            v.forget_removed(&saved.name);
             v.contacts.push(saved.clone());
         }));
         out
@@ -1990,11 +2201,14 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 self.say(format!(
                     "{name} added you as a contact. Add {name} back to talk to each other."
                 ));
+                // Someone removed before, back with other keys: the server
+                // alone may be behind it.
+                let (key, verified, new_key) = self.trust_for(&name, &key);
                 let saved = SavedContact {
                     name: name.clone(),
                     key,
-                    verified: false,
-                    new_key: None,
+                    verified,
+                    new_key,
                     room: room_b64,
                     added: false,
                     since: invite.time,
@@ -2005,6 +2219,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                         .iter()
                         .any(|c| c.name.eq_ignore_ascii_case(&saved.name))
                     {
+                        v.forget_removed(&saved.name);
                         v.contacts.push(saved.clone());
                     }
                 }));
@@ -2116,7 +2331,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             .map(|(s, _)| *s)
             .collect();
         for stream in streams {
-            if let Some(incoming) = self.streams.remove(&stream) {
+            if let Some(incoming) = self.streams.remove(&stream)
+                && !incoming.ignored
+            {
                 tracing::debug!(stream, frames = incoming.frames, "turn ended with its room");
                 self.speaker.voice_ended(stream);
             }
@@ -2137,15 +2354,28 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             }
             return;
         };
-        if incoming.held {
+        if incoming.held || incoming.ignored {
             return;
         }
         let opened = match &incoming.source {
             Source::Echo => self.echo.decrypt(&frame.payload),
-            Source::Room(id) => self
-                .keys
-                .decrypt(id, &frame.payload)
-                .map(|(voice, _)| voice),
+            Source::Room(id) => match self.keys.decrypt(id, &frame.payload) {
+                // Only the talker the turn's note named is played: another
+                // member cannot slip their audio into someone else's turn.
+                Ok((voice, Some(m)))
+                    if incoming
+                        .talker
+                        .as_ref()
+                        .is_some_and(|(a, d)| *a == m.address && *d == m.device) =>
+                {
+                    Ok(voice)
+                }
+                Ok(_) => {
+                    tracing::debug!(stream = frame.stream, "a frame from someone not talking");
+                    return;
+                }
+                Err(e) => Err(e),
+            },
         };
         let stream = frame.stream;
         match opened {
@@ -2369,13 +2599,22 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         ));
     }
 
-    fn incoming_start(&mut self, stream: u32, from: String, source: Source, held: bool) {
+    fn incoming_start(
+        &mut self,
+        stream: u32,
+        from: String,
+        source: Source,
+        talker: Option<(String, String)>,
+        held: bool,
+    ) {
         self.streams.insert(
             stream,
             Incoming {
                 from,
                 source,
+                talker,
                 held,
+                ignored: false,
                 warned: false,
                 frames: 0,
                 failed: 0,
@@ -2395,10 +2634,39 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
     }
 
+    /// A turn not to be heard: kept track of only so its audio is dropped
+    /// as it comes, instead of waiting among the early audio.
+    fn ignore_stream(
+        &mut self,
+        stream: u32,
+        from: String,
+        source: Source,
+        talker: Option<(String, String)>,
+    ) {
+        self.streams.insert(
+            stream,
+            Incoming {
+                from,
+                source,
+                talker,
+                held: false,
+                ignored: true,
+                warned: false,
+                frames: 0,
+                failed: 0,
+            },
+        );
+        self.early
+            .retain(|(_, bytes)| AudioDown::decode(bytes).is_ok_and(|f| f.stream != stream));
+    }
+
     fn incoming_end(&mut self, stream: u32, reason: Option<String>) {
         let Some(incoming) = self.streams.remove(&stream) else {
             return;
         };
+        if incoming.ignored {
+            return;
+        }
         let speaker_stream = stream;
         tracing::debug!(
             stream,
@@ -2435,10 +2703,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             message: link.message.clone(),
         })];
         self.link = Some(link);
-        self.say(format!(
+        // Not through say: the code is not written to the log.
+        tracing::debug!("said: the code to link this device");
+        self.emit(Event::Say(format!(
             "This device is not linked to your account yet. On a device where you already use Heimdall, choose Link a device and type the code {}. Or start over with new keys, which unlinks your other devices.",
             spaced(&code)
-        ));
+        )));
         self.emit(Event::NeedsLink { code });
         out
     }
@@ -2646,6 +2916,33 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
 
     // --- handlers -------------------------------------------------------------
 
+    /// Why a login's welcome is not to be believed, if it is not: it must
+    /// be for the account the login named. Otherwise a server could pass
+    /// itself off as another account's, and have the app keep its login
+    /// under that account, or send it that account's saved login next time.
+    fn wrong_account(&self, name: &str, address: &str, domain: &str) -> Option<String> {
+        let safe = one_line(address, MAX_SERVER_TEXT);
+        if !same_address(address, &format!("{name}@{domain}")) {
+            return Some(format!(
+                "The server's answer did not add up: it named the account {safe} and {}. The session was ended.",
+                one_line(&format!("{name}@{domain}"), MAX_SERVER_TEXT)
+            ));
+        }
+        let ok = match heimdall_proto::split_address(&self.login_as) {
+            // A token alone names no account.
+            _ if self.login_as.is_empty() => true,
+            (_, Some(_)) => same_address(&self.login_as, address),
+            // A bare name: the server it was typed for has the domain.
+            (local, None) => name_key(local) == name_key(name),
+        };
+        (!ok).then(|| {
+            format!(
+                "The server logged you in as {safe}, not as {}. The session was ended so nothing is kept for the wrong account.",
+                self.login_as
+            )
+        })
+    }
+
     async fn command(&mut self, command: Command) -> anyhow::Result<Vec<Out>> {
         Ok(match command {
             Command::TalkStart(to) => self.talk_start(to),
@@ -2703,9 +3000,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     }
                 }
                 self.say(format!("Removed {name}."));
-                out.extend(
-                    self.edit(move |v| v.contacts.retain(|c| !c.name.eq_ignore_ascii_case(&name))),
-                );
+                out.extend(self.edit(move |v| v.remove_contact(&name)));
                 out
             }
             Command::Moderate { channel, what } => self.moderate(&channel, what),
@@ -2838,6 +3133,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 }
                 vec![account(msg)]
             }
+            Command::GiveBackLogin => vec![account(ClientMessage::ForgetDevice)],
             Command::Quit => Vec::new(),
         })
     }
@@ -2857,7 +3153,16 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 devices,
                 ..
             } => {
-                self.say(format!("Logged in to {server} as {address}."));
+                if let Some(why) = self.wrong_account(&name, &address, &domain) {
+                    tracing::warn!("the server logged in another account than asked");
+                    self.end = Some(why);
+                    return Ok(out);
+                }
+                self.say(format!(
+                    "Logged in to {} as {}.",
+                    one_line(&server, MAX_SERVER_TEXT),
+                    one_line(&address, MAX_SERVER_TEXT)
+                ));
                 if let Some(token) = device_token {
                     self.emit(Event::DeviceToken(token));
                 }
@@ -2962,7 +3267,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             ServerMessage::EchoStarted { stream } => {
                 // No announcement: speech here would talk over the start
                 // of the playback. The incoming tone says it.
-                self.incoming_start(stream, ECHO.into(), Source::Echo, false);
+                self.incoming_start(stream, ECHO.into(), Source::Echo, None, false);
             }
             ServerMessage::EchoEnded { stream, reason } => {
                 if self.my_stream == Some(stream) && self.talk_to == Some(Source::Echo) {
@@ -2982,9 +3287,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     accounts,
                 });
             }
-            ServerMessage::Notice { message } => self.say(message),
+            ServerMessage::Notice { message } => self.say(one_line(&message, MAX_SERVER_TEXT)),
             ServerMessage::Room { event } => out.extend(self.room_event(event)),
             ServerMessage::Error { message } => {
+                let message = one_line(&message, MAX_SERVER_TEXT);
                 tracing::warn!("server error: {message}");
                 if self.talk_to == Some(Source::Echo) && self.awaiting_floor() {
                     self.refused(message)
@@ -3095,11 +3401,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 self.room_gone(&id);
                 if let Target::Contact(name) = r.conversation {
                     self.say(format!("{name} removed you as a contact."));
-                    out.extend(
-                        self.edit(move |v| {
-                            v.contacts.retain(|c| !c.name.eq_ignore_ascii_case(&name))
-                        }),
-                    );
+                    // On the server's word alone: the keys trusted for them
+                    // are kept, so they cannot come back with others
+                    // unnoticed.
+                    out.extend(self.edit(move |v| v.remove_contact(&name)));
                 }
             }
             RoomEvent::State {
@@ -3141,28 +3446,46 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 note,
                 ..
             } => {
-                let from = self
-                    .note_sender(&id, &note)
-                    .unwrap_or_else(|| "Someone".into());
-                let conversation = self.rooms.get(&id).map(|r| r.conversation.clone());
-                if let (Some(solo), Some(c)) = (&self.solo, &conversation)
-                    && solo != c
-                {
-                    // Solo on another conversation: not heard, not said.
+                // Only for a room this device has open, and only with a
+                // note that a member sealed and signed: otherwise it is
+                // nobody we can name, so not played.
+                let Some(conversation) = self
+                    .rooms
+                    .get(&id)
+                    .filter(|r| r.opened)
+                    .map(|r| r.conversation.clone())
+                else {
+                    tracing::debug!(stream, "a turn in a room not open here");
+                    return out;
+                };
+                let Some(talker) = self.talker(&id, &note) else {
+                    tracing::debug!(stream, "a turn whose note does not check out");
+                    return out;
+                };
+                if self.streams.len() >= MAX_INCOMING && !self.streams.contains_key(&stream) {
+                    tracing::debug!(stream, "too many turns at once");
+                    return out;
+                }
+                let from = self.display(&talker.address);
+                let talker = Some((talker.address, talker.device));
+                if self.solo.as_ref().is_some_and(|solo| *solo != conversation) {
+                    // Solo on another conversation: not heard, not said,
+                    // and its audio dropped as it comes.
                     tracing::debug!(%from, "not heard: solo");
+                    self.ignore_stream(stream, from, Source::Room(id), talker);
                     return out;
                 }
                 let held = match &conversation {
-                    Some(Target::Contact(name)) => {
+                    Target::Contact(name) => {
                         self.contact(name).is_some_and(|c| c.new_key.is_some())
                     }
-                    _ => false,
+                    Target::Channel(_) => false,
                 };
-                self.incoming_start(stream, from.clone(), Source::Room(id), held);
+                self.incoming_start(stream, from.clone(), Source::Room(id), talker, held);
                 self.say(match conversation {
                     _ if held => format!("{from} is talking, but their audio is held until you accept their new keys."),
-                    Some(Target::Channel(c)) => format!("{from} talking in {c}."),
-                    _ => format!("{from} talking to you."),
+                    Target::Channel(c) => format!("{from} talking in {c}."),
+                    Target::Contact(_) => format!("{from} talking to you."),
                 });
             }
             RoomEvent::TalkEnded { stream, reason, .. } => {
@@ -3176,6 +3499,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 }
             }
             RoomEvent::Error { message } => {
+                let message = one_line(&message, MAX_SERVER_TEXT);
                 tracing::warn!("room error: {message}");
                 if matches!(self.talk_to, Some(Source::Room(_))) && self.awaiting_floor() {
                     self.refused(message)
@@ -3358,8 +3682,20 @@ mod tests {
 
     #[test]
     fn urls() {
+        // On this computer or the local network: a plain test server.
         assert_eq!(server_url("127.0.0.1"), "ws://127.0.0.1:7373/ws");
-        assert_eq!(server_url("example.org:9000"), "ws://example.org:9000/ws");
+        assert_eq!(server_url("localhost:9000"), "ws://localhost:9000/ws");
+        assert_eq!(server_url("heimdall.test"), "ws://heimdall.test:7373/ws");
+        assert_eq!(server_url("ptt.localhost"), "ws://ptt.localhost:7373/ws");
+        assert_eq!(server_url("192.168.1.20"), "ws://192.168.1.20:7373/ws");
+        assert_eq!(server_url("10.0.0.5:8000"), "ws://10.0.0.5:8000/ws");
+        // Anywhere else, TLS, on the standard port unless one is given.
+        assert_eq!(server_url("example.org"), "wss://example.org/ws");
+        assert_eq!(server_url("example.org:9000"), "wss://example.org:9000/ws");
+        assert_eq!(server_url("203.0.113.7"), "wss://203.0.113.7/ws");
+        assert_eq!(server_url("[2001:db8::1]"), "wss://[2001:db8::1]/ws");
+        assert_eq!(server_url("example.test.org"), "wss://example.test.org/ws");
+        // A scheme typed is taken as it is.
         assert_eq!(server_url("ws://example.org"), "ws://example.org:7373/ws");
         assert_eq!(
             server_url("wss://ptt.example.org"),
@@ -3371,5 +3707,39 @@ mod tests {
         );
         assert_eq!(server_url("[::1]"), "ws://[::1]:7373/ws");
         assert_eq!(server_url("[::1]:8000"), "ws://[::1]:8000/ws");
+    }
+
+    #[test]
+    fn local_hosts() {
+        use super::is_local_host;
+        for host in [
+            "localhost",
+            "LOCALHOST.",
+            "a.localhost",
+            "kim.test",
+            "127.0.0.1",
+            "172.16.4.1",
+            "[::1]",
+            "fd00::1",
+            "fe80::1",
+        ] {
+            assert!(is_local_host(host), "{host}");
+        }
+        for host in [
+            "example.org",
+            "8.8.8.8",
+            "2001:db8::1",
+            "test",
+            "localhost.org",
+        ] {
+            assert!(!is_local_host(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn printable_text() {
+        use super::{one_line, printable};
+        assert_eq!(printable("a\x1b[2Jb\r\nc\td\u{202e}e"), "a[2Jb\nc de");
+        assert_eq!(one_line(" a\nb ", 2), "a ");
     }
 }
