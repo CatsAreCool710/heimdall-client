@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use heimdall_e2ee::account::clean_code;
 use heimdall_e2ee::{
-    AccountSecret, Applied, Device, Invite, Link, LocalKey, Member, RoomKey, link_code,
-    safety_words,
+    AccountSecret, Applied, Device, Invite, Link, LocalKey, Member, RoomKey, TURN_LEN, Turn,
+    link_code, new_turn, safety_words,
 };
 use heimdall_proto::{
     AccountInfo, AudioDown, AudioUp, Availability, ChannelInfo, ClientMessage, ContactInfo,
@@ -557,6 +557,8 @@ struct Incoming {
     /// device. Audio sealed by anyone else in the room is dropped. None for
     /// Echo.
     talker: Option<(String, String)>,
+    /// The turn's id: only audio sealed for this turn opens.
+    turn: Turn,
     /// A verified contact whose keys changed: not played until accepted.
     held: bool,
     /// Not heard (solo on another conversation): its audio is dropped.
@@ -580,8 +582,9 @@ enum Note {
         #[serde(default)]
         hello: bool,
     },
-    /// Sent with a request to talk, so listeners know who it is.
-    Talk,
+    /// Sent with a request to talk, so listeners know who it is. `turn`
+    /// is the turn's random id: its audio opens only with it.
+    Talk { turn: String },
 }
 
 /// A note as sealed: its body, stamped with the time, and the sending
@@ -917,6 +920,12 @@ struct Session<'a, M: Mic, S: Speaker> {
     wipe: bool,
     /// Audio for turns not announced yet, with when it came.
     early: Vec<(Instant, Vec<u8>)>,
+    /// Our turn's id, for sealing its audio.
+    turn: Turn,
+    /// The id of our last Echo turn: only its playback opens.
+    echo_turn: Turn,
+    /// Others' turn ids seen lately, so a note sent again is ignored.
+    seen_turns: HashMap<Turn, Instant>,
     /// Set to end the session, with the reason.
     end: Option<String>,
 }
@@ -1050,6 +1059,9 @@ async fn session<M: Mic, S: Speaker>(
         refreshing: HashSet::new(),
         wipe: false,
         early: Vec::new(),
+        turn: new_turn(),
+        echo_turn: new_turn(),
+        seen_turns: HashMap::new(),
         end: None,
     };
 
@@ -1867,13 +1879,17 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
 
     /// Who sealed a note to talk, by name, if anyone we know.
     fn note_sender(&mut self, id: &str, note: &[u8]) -> Option<String> {
-        self.talker(id, note).map(|m| self.display(&m.address))
+        self.talker(id, note).map(|(m, _)| self.display(&m.address))
     }
 
-    /// The member who sealed and signed a note to talk, if it checks out.
-    fn talker(&mut self, id: &str, note: &[u8]) -> Option<Member> {
-        let (note, member) = self.open_note(id, note)?;
-        matches!(note, Note::Talk).then_some(member)
+    /// The member who sealed and signed a note to talk, and the turn it
+    /// starts, if it checks out.
+    fn talker(&mut self, id: &str, note: &[u8]) -> Option<(Member, Turn)> {
+        let (Note::Talk { turn }, member) = self.open_note(id, note)? else {
+            return None;
+        };
+        let turn = heimdall_proto::from_b64(&turn)?.try_into().ok()?;
+        Some((member, turn))
     }
 
     // --- the directory, contacts and invitations --------------------------
@@ -2278,11 +2294,11 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     /// drops it: audio never leaves unencrypted.
     fn audio(&mut self, payload: Vec<u8>) -> Option<Out> {
         let sealed = match &self.talk_to {
-            Some(Source::Echo) => self.echo.encrypt(&payload),
+            Some(Source::Echo) => self.echo.encrypt(&self.turn, &payload),
             // Someone who should not be there turned up mid-turn: nothing
             // more goes out until they are taken out.
             Some(Source::Room(id)) if !self.room_clean(id) => return None,
-            Some(Source::Room(id)) => self.keys.encrypt(id, &payload),
+            Some(Source::Room(id)) => self.keys.encrypt_audio(id, &self.turn, &payload),
             None => return None,
         };
         let frame = AudioUp {
@@ -2363,8 +2379,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             return;
         }
         let opened = match &incoming.source {
-            Source::Echo => self.echo.decrypt(&frame.payload),
-            Source::Room(id) => match self.keys.decrypt(id, &frame.payload) {
+            Source::Echo => self.echo.decrypt(&incoming.turn, &frame.payload),
+            Source::Room(id) => match self.keys.decrypt_audio(id, &incoming.turn, &frame.payload) {
                 // Only the talker the turn's note named is played: another
                 // member cannot slip their audio into someone else's turn.
                 Ok((voice, Some(m)))
@@ -2410,8 +2426,13 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             // The last turn is still being sent.
             return refuse(self, "Still finishing your last turn. Press again.".into());
         }
+        // A new id for every turn: its audio opens only with it.
+        let turn = new_turn();
         let (source, request) = match &to {
-            Target::Contact(c) if is_echo(c) => (Source::Echo, account(ClientMessage::EchoStart)),
+            Target::Contact(c) if is_echo(c) => {
+                self.echo_turn = turn;
+                (Source::Echo, account(ClientMessage::EchoStart))
+            }
             _ => {
                 let name = target_name(&to).to_string();
                 let Some(id) = self.room_of(&to) else {
@@ -2448,7 +2469,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                         ),
                     );
                 }
-                let Some(note) = self.seal(&id, &Note::Talk) else {
+                let note = Note::Talk {
+                    turn: heimdall_proto::to_b64(&turn),
+                };
+                let Some(note) = self.seal(&id, &note) else {
                     return refuse(self, format!("Encryption for {name} is not ready."));
                 };
                 (
@@ -2463,6 +2487,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         };
         tracing::debug!(to = target_name(&to), "asking for the floor");
         self.talk_to = Some(source);
+        self.turn = turn;
         self.mic.begin_turn();
         self.talk = Talk::Requesting;
         self.asked_at = Some(tokio::time::Instant::now());
@@ -2610,6 +2635,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         from: String,
         source: Source,
         talker: Option<(String, String)>,
+        turn: Turn,
         held: bool,
     ) {
         self.streams.insert(
@@ -2618,6 +2644,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 from,
                 source,
                 talker,
+                turn,
                 held,
                 ignored: false,
                 warned: false,
@@ -2654,6 +2681,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 from,
                 source,
                 talker,
+                // Its audio is dropped unopened.
+                turn: [0; TURN_LEN],
                 held: false,
                 ignored: true,
                 warned: false,
@@ -3272,7 +3301,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             ServerMessage::EchoStarted { stream } => {
                 // No announcement: speech here would talk over the start
                 // of the playback. The incoming tone says it.
-                self.incoming_start(stream, ECHO.into(), Source::Echo, None, false);
+                let turn = self.echo_turn;
+                self.incoming_start(stream, ECHO.into(), Source::Echo, None, turn, false);
             }
             ServerMessage::EchoEnded { stream, reason } => {
                 if self.my_stream == Some(stream) && self.talk_to == Some(Source::Echo) {
@@ -3463,10 +3493,18 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     tracing::debug!(stream, "a turn in a room not open here");
                     return out;
                 };
-                let Some(talker) = self.talker(&id, &note) else {
+                let Some((talker, turn)) = self.talker(&id, &note) else {
                     tracing::debug!(stream, "a turn whose note does not check out");
                     return out;
                 };
+                // A turn's note comes once: the same turn again is the
+                // server playing it a second time.
+                self.seen_turns
+                    .retain(|_, at| at.elapsed().as_secs() <= 2 * NOTE_FRESH_SECONDS);
+                if self.seen_turns.insert(turn, Instant::now()).is_some() {
+                    tracing::warn!(stream, "a turn that was already played");
+                    return out;
+                }
                 if self.streams.len() >= MAX_INCOMING && !self.streams.contains_key(&stream) {
                     tracing::debug!(stream, "too many turns at once");
                     return out;
@@ -3486,7 +3524,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     }
                     Target::Channel(_) => false,
                 };
-                self.incoming_start(stream, from.clone(), Source::Room(id), talker, held);
+                self.incoming_start(stream, from.clone(), Source::Room(id), talker, turn, held);
                 self.say(match conversation {
                     _ if held => format!("{from} is talking, but their audio is held until you accept their new keys."),
                     Target::Channel(c) => format!("{from} talking in {c}."),
