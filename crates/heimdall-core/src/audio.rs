@@ -2,8 +2,11 @@
 //! transmission tones.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc as std_mpsc};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc as std_mpsc};
+
+// No lock poisoning: a panic on the audio thread must not stop the engine.
+use parking_lot::Mutex;
 
 use anyhow::{Context, anyhow};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -77,18 +80,56 @@ impl Resampler {
 enum Chunk {
     /// Mono samples at the device rate.
     Samples(Vec<f32>),
-    /// A new talk turn begins: drop anything left over.
-    Reset,
-    /// The talk turn ended: encode what is left, then send the end marker.
-    Flush,
+    /// Talk turn n begins: drop anything left over.
+    Reset(u64),
+    /// Talk turn n ended: encode what is left, then send the end marker.
+    /// Ignored when another turn has begun since.
+    Flush(u64),
+}
+
+/// Which talk turn the microphone sends, kept in one atomic so the
+/// microphone, the engine and the hang-time thread always agree: a late end
+/// of one turn can never switch off the turn after it.
+#[derive(Default)]
+struct TurnGate {
+    /// The last turn number handed out.
+    last: AtomicU64,
+    /// The turn being sent, or 0 for none.
+    active: AtomicU64,
+}
+
+impl TurnGate {
+    /// A new turn's number; it is not sent until [`TurnGate::open`].
+    fn next(&self) -> u64 {
+        self.last.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn open(&self, turn: u64) {
+        self.active.store(turn, Ordering::SeqCst);
+    }
+
+    fn current(&self) -> u64 {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    fn is_open(&self) -> bool {
+        self.active.load(Ordering::Relaxed) != 0
+    }
+
+    /// Ends `turn` if it is still the one being sent.
+    fn close(&self, turn: u64) -> bool {
+        turn != 0
+            && self
+                .active
+                .compare_exchange(turn, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+    }
 }
 
 /// Microphone input. Audio is only encoded while a talk turn is active.
 pub struct Capture {
     _stream: cpal::Stream,
-    transmitting: Arc<AtomicBool>,
-    /// Counts talk turns, so a late end of one turn never ends the next.
-    turn: Arc<AtomicU64>,
+    gate: Arc<TurnGate>,
     chunks: std_mpsc::Sender<Chunk>,
     pub device_name: String,
 }
@@ -110,7 +151,7 @@ impl Capture {
         let rate = config.sample_rate;
         let channels = config.channels as usize;
 
-        let transmitting = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(TurnGate::default());
         let (chunks_tx, chunks_rx) = std_mpsc::channel();
 
         std::thread::Builder::new()
@@ -119,55 +160,43 @@ impl Capture {
             .context("starting encoder thread")?;
 
         let stream = match format {
-            SampleFormat::F32 => {
-                build_input::<f32>(&device, config, channels, &transmitting, &chunks_tx)
-            }
-            SampleFormat::I16 => {
-                build_input::<i16>(&device, config, channels, &transmitting, &chunks_tx)
-            }
-            SampleFormat::I32 => {
-                build_input::<i32>(&device, config, channels, &transmitting, &chunks_tx)
-            }
-            SampleFormat::U16 => {
-                build_input::<u16>(&device, config, channels, &transmitting, &chunks_tx)
-            }
+            SampleFormat::F32 => build_input::<f32>(&device, config, channels, &gate, &chunks_tx),
+            SampleFormat::I16 => build_input::<i16>(&device, config, channels, &gate, &chunks_tx),
+            SampleFormat::I32 => build_input::<i32>(&device, config, channels, &gate, &chunks_tx),
+            SampleFormat::U16 => build_input::<u16>(&device, config, channels, &gate, &chunks_tx),
             other => return Err(anyhow!("microphone sample format {other} is not supported")),
         }?;
         stream.play().context("starting microphone")?;
 
         Ok(Capture {
             _stream: stream,
-            transmitting,
-            turn: Arc::new(AtomicU64::new(0)),
+            gate,
             chunks: chunks_tx,
             device_name,
         })
     }
 
     pub fn begin_turn(&self) {
-        self.turn.fetch_add(1, Ordering::SeqCst);
-        let _ = self.chunks.send(Chunk::Reset);
-        self.transmitting.store(true, Ordering::SeqCst);
+        let turn = self.gate.next();
+        // The encoder hears of the turn before any of its samples.
+        let _ = self.chunks.send(Chunk::Reset(turn));
+        self.gate.open(turn);
     }
 
     /// Ends the turn after a short hang time; the end marker follows the
     /// last frame.
     pub fn end_turn(&self) {
-        if !self.transmitting.load(Ordering::SeqCst) {
+        let turn = self.gate.current();
+        if turn == 0 {
             return;
         }
-        let turn = self.turn.load(Ordering::SeqCst);
-        let (transmitting, turns, chunks) = (
-            self.transmitting.clone(),
-            self.turn.clone(),
-            self.chunks.clone(),
-        );
+        let (gate, chunks) = (self.gate.clone(), self.chunks.clone());
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(HANG_MS));
             // A new turn began meanwhile: it carries on, and this one's end
             // marker is not sent.
-            if turns.load(Ordering::SeqCst) == turn && transmitting.swap(false, Ordering::SeqCst) {
-                let _ = chunks.send(Chunk::Flush);
+            if gate.close(turn) {
+                let _ = chunks.send(Chunk::Flush(turn));
             }
         });
     }
@@ -177,19 +206,19 @@ fn build_input<T>(
     device: &cpal::Device,
     config: StreamConfig,
     channels: usize,
-    transmitting: &Arc<AtomicBool>,
+    gate: &Arc<TurnGate>,
     chunks: &std_mpsc::Sender<Chunk>,
 ) -> anyhow::Result<cpal::Stream>
 where
     T: SizedSample + Send + 'static,
     f32: FromSample<T>,
 {
-    let transmitting = transmitting.clone();
+    let gate = gate.clone();
     let chunks = chunks.clone();
     let stream = device.build_input_stream(
         config,
         move |data: &[T], _: &cpal::InputCallbackInfo| {
-            if !transmitting.load(Ordering::Relaxed) {
+            if !gate.is_open() {
                 return;
             }
             let mono: Vec<f32> = data
@@ -224,6 +253,7 @@ fn encoder_thread(
     let mut encoder = new_encoder();
     let mut resampler = Resampler::new(device_rate, SAMPLE_RATE);
     let mut pending: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES * 4);
+    let mut turn = 0;
 
     let encode = |frame: &[f32], encoder: &mut Encoder| -> bool {
         let mut out = Vec::with_capacity(1275);
@@ -238,7 +268,8 @@ fn encoder_thread(
 
     while let Ok(chunk) = chunks.recv() {
         match chunk {
-            Chunk::Reset => {
+            Chunk::Reset(new) => {
+                turn = new;
                 pending.clear();
                 resampler = Resampler::new(device_rate, SAMPLE_RATE);
                 let _ = encoder.reset();
@@ -252,7 +283,8 @@ fn encoder_thread(
                     pending.drain(..FRAME_SAMPLES);
                 }
             }
-            Chunk::Flush => {
+            Chunk::Flush(ended) if ended != turn => {}
+            Chunk::Flush(_) => {
                 if !pending.is_empty() {
                     pending.resize(FRAME_SAMPLES, 0.0);
                     if !encode(&pending, &mut encoder) {
@@ -423,7 +455,7 @@ impl Playback {
 
     /// A new incoming talk turn: start buffering it.
     pub fn voice_started(&self, stream: u32) {
-        let mut p = self.shared.lock().unwrap();
+        let mut p = self.shared.lock();
         p.voices.insert(
             stream,
             VoiceStream {
@@ -435,7 +467,7 @@ impl Playback {
     }
 
     pub fn push_voice(&self, stream: u32, samples: &[f32]) {
-        let mut p = self.shared.lock().unwrap();
+        let mut p = self.shared.lock();
         let Some(v) = p.voices.get_mut(&stream) else {
             return;
         };
@@ -450,7 +482,7 @@ impl Playback {
     /// The incoming talk turn ended: play what is left, then the end tone.
     pub fn voice_ended(&self, stream: u32) {
         let tone = make_tone(Tone::IncomingEnd, self.rate);
-        let mut p = self.shared.lock().unwrap();
+        let mut p = self.shared.lock();
         if let Some(v) = p.voices.get_mut(&stream) {
             v.samples.extend(tone);
             v.ended = true;
@@ -460,7 +492,7 @@ impl Playback {
     /// Plays a tone right away, mixed over any voice.
     pub fn tone(&self, tone: Tone) {
         let samples = make_tone(tone, self.rate);
-        self.shared.lock().unwrap().tones.extend(samples);
+        self.shared.lock().tones.extend(samples);
     }
 }
 
@@ -521,7 +553,7 @@ where
     let stream = device.build_output_stream(
         config,
         move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-            let mut p = shared.lock().unwrap();
+            let mut p = shared.lock();
             for frame in data.chunks_mut(channels) {
                 let s = p.next_sample();
                 frame.fill(T::from_sample(s.clamp(-1.0, 1.0)));
@@ -572,6 +604,70 @@ fn device_label(device: &cpal::Device) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_end_never_stops_the_next_turn() {
+        let gate = TurnGate::default();
+        let first = gate.next();
+        gate.open(first);
+        // Let go, and press again before the hang time is up.
+        let ending = gate.current();
+        let second = gate.next();
+        gate.open(second);
+        assert!(!gate.close(ending), "the first turn's end came late");
+        assert!(gate.is_open());
+        assert!(gate.close(second));
+        assert!(!gate.is_open());
+    }
+
+    #[test]
+    fn turns_from_many_threads_end_up_with_the_last() {
+        let gate = Arc::new(TurnGate::default());
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let gate = gate.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..10_000 {
+                        let turn = gate.next();
+                        gate.open(turn);
+                        gate.close(turn.saturating_sub(1));
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let last = gate.next();
+        gate.open(last);
+        // Stale ends from every thread lose to the newest turn.
+        for stale in 1..last {
+            assert!(!gate.close(stale));
+        }
+        assert_eq!(gate.current(), last);
+    }
+
+    #[test]
+    fn the_encoder_ignores_an_old_turns_end() {
+        let (chunks, rx) = std_mpsc::channel();
+        let (packets, mut out) = tokio::sync::mpsc::unbounded_channel();
+        let encoder = std::thread::spawn(move || encoder_thread(SAMPLE_RATE, rx, packets));
+        chunks.send(Chunk::Reset(1)).unwrap();
+        chunks.send(Chunk::Reset(2)).unwrap();
+        chunks
+            .send(Chunk::Samples(vec![0.1; FRAME_SAMPLES]))
+            .unwrap();
+        // Turn 1's end, arriving after turn 2 began: no end marker.
+        chunks.send(Chunk::Flush(1)).unwrap();
+        chunks.send(Chunk::Flush(2)).unwrap();
+        drop(chunks);
+        encoder.join().unwrap();
+        let mut got = Vec::new();
+        while let Ok(p) = out.try_recv() {
+            got.push(p.is_empty());
+        }
+        assert_eq!(got, [false, true], "one frame, then one end marker");
+    }
 
     #[test]
     fn same_rate_passes_through() {

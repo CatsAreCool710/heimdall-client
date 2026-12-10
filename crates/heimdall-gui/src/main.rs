@@ -94,9 +94,15 @@ thread_local! {
 }
 
 /// Runs the pump; queued from other threads with `call_after`.
+///
+/// A dialog the pump opens runs its own event loop, which can call the pump
+/// again: that call does nothing, and the running pump picks up what came
+/// in once the dialog closes, in order.
 fn pump() {
     PUMP.with(|p| {
-        if let Some(f) = p.borrow_mut().as_mut() {
+        if let Ok(mut p) = p.try_borrow_mut()
+            && let Some(f) = p.as_mut()
+        {
             f();
         }
     });
@@ -1739,7 +1745,11 @@ fn main() {
             frame.on_close(move |event| {
                 // Closing keeps a saved login; only Log out forgets it.
                 app.borrow_mut().engine = None;
-                PUMP.with(|p| p.borrow_mut().take());
+                PUMP.with(|p| {
+                    if let Ok(mut p) = p.try_borrow_mut() {
+                        p.take();
+                    }
+                });
                 event.skip(true);
             });
         }

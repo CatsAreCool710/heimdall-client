@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 heimdall-core = { path = "../heimdall-core" }
 heimdall-proto = { path = "../../protocol/crates/heimdall-proto" }
+parking_lot = "0.12.5"
 
 # Linux only: elsewhere the program just says so.
 [target.'cfg(target_os = "linux")'.dependencies]

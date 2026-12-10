@@ -4,8 +4,10 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+
+use parking_lot::Mutex;
 use std::time::Duration;
 
 use clap::Parser;
@@ -105,7 +107,7 @@ type Printer = Arc<Mutex<Box<dyn ExternalPrinter + Send>>>;
 
 fn print(printer: &Printer, text: impl Into<String>) {
     let text = text.into();
-    let mut p = printer.lock().unwrap();
+    let mut p = printer.lock();
     if p.print(format!("{text}\n")).is_err() {
         println!("{text}");
     }
@@ -133,7 +135,7 @@ impl ConditionalEventHandler for TalkKey {
 
 fn toggle(state: &Arc<Mutex<State>>, engine: &Arc<Mutex<Option<Handle>>>, printer: &Printer) {
     let command = {
-        let mut s = state.lock().unwrap();
+        let mut s = state.lock();
         if !s.connected {
             None
         } else if s.talking {
@@ -160,7 +162,7 @@ fn toggle(state: &Arc<Mutex<State>>, engine: &Arc<Mutex<Option<Handle>>>, printe
 }
 
 fn send(engine: &Arc<Mutex<Option<Handle>>>, command: Command) {
-    if let Some(e) = engine.lock().unwrap().as_ref() {
+    if let Some(e) = engine.lock().as_ref() {
         e.send(command);
     }
 }
@@ -218,7 +220,7 @@ fn run(args: Args, saved: &mut Saved) -> anyhow::Result<()> {
             }
             continue;
         }
-        let refused = std::mem::take(&mut state.lock().unwrap().refused);
+        let refused = std::mem::take(&mut state.lock().refused);
         let server = args
             .server
             .clone()
@@ -262,7 +264,7 @@ fn run(args: Args, saved: &mut Saved) -> anyhow::Result<()> {
         let uses_password = matches!(secret, Secret::Password(_));
         let temporary = from_browser.is_some() && !remember;
         {
-            let mut s = state.lock().unwrap();
+            let mut s = state.lock();
             *s = State {
                 remember,
                 saved_login: saved_login.filter(|_| remember),
@@ -287,7 +289,7 @@ fn run(args: Args, saved: &mut Saved) -> anyhow::Result<()> {
                 on_event(event, &state, &printer, &closed_tx);
             })
         };
-        *engine.lock().unwrap() = Some(handle);
+        *engine.lock() = Some(handle);
 
         // --- the input line ---------------------------------------------------
         let again = loop {
@@ -300,7 +302,7 @@ fn run(args: Args, saved: &mut Saved) -> anyhow::Result<()> {
                 let _ = rl.add_history_entry(line.trim());
             }
             let input = {
-                let s = state.lock().unwrap();
+                let s = state.lock();
                 commands::parse(
                     &line,
                     &Context {
@@ -312,18 +314,18 @@ fn run(args: Args, saved: &mut Saved) -> anyhow::Result<()> {
             match input {
                 Input::Toggle => toggle(&state, &engine, &printer),
                 Input::Stop => {
-                    state.lock().unwrap().talking = false;
+                    state.lock().talking = false;
                     send(&engine, Command::TalkStop);
                 }
                 Input::Go(target) => {
                     println!("Talking goes to {}.", engine::target_name(&target));
-                    state.lock().unwrap().current = Some(target);
+                    state.lock().current = Some(target);
                 }
-                Input::List => list(&state.lock().unwrap()),
+                Input::List => list(&state.lock()),
                 Input::Help => println!("{HELP}"),
                 Input::Say(text) => println!("{text}"),
                 Input::Engine(command) => {
-                    if state.lock().unwrap().connected {
+                    if state.lock().connected {
                         send(&engine, command);
                     } else {
                         println!("Not connected. Type login.");
@@ -336,11 +338,11 @@ fn run(args: Args, saved: &mut Saved) -> anyhow::Result<()> {
                         Err(_) => break false,
                     }
                 }
-                Input::AdminShow if !state.lock().unwrap().connected => {
+                Input::AdminShow if !state.lock().connected => {
                     println!("Not connected. Type login.");
                 }
                 Input::AdminShow => {
-                    state.lock().unwrap().show_admin = true;
+                    state.lock().show_admin = true;
                     send(
                         &engine,
                         Command::Send(ClientMessage::Admin(AdminRequest::State)),
@@ -353,7 +355,7 @@ fn run(args: Args, saved: &mut Saved) -> anyhow::Result<()> {
                     println!("Diagnostic log {}.", level.name());
                 }
                 Input::Logout => {
-                    let address = state.lock().unwrap().address.clone();
+                    let address = state.lock().address.clone();
                     if !address.is_empty() && links::saved_token(&address).is_some() {
                         send(&engine, Command::Send(ClientMessage::ForgetDevice));
                         links::forget_token(&address);
@@ -362,7 +364,7 @@ fn run(args: Args, saved: &mut Saved) -> anyhow::Result<()> {
                     break false;
                 }
                 Input::Login => {
-                    if state.lock().unwrap().connected {
+                    if state.lock().connected {
                         println!("Already logged in.");
                     } else {
                         break true;
@@ -378,10 +380,10 @@ fn run(args: Args, saved: &mut Saved) -> anyhow::Result<()> {
         };
 
         // --- end of the session -----------------------------------------------
-        state.lock().unwrap().quitting = !again;
-        let connected = state.lock().unwrap().connected;
-        let got_in = state.lock().unwrap().address.clone();
-        *engine.lock().unwrap() = None;
+        state.lock().quitting = !again;
+        let connected = state.lock().connected;
+        let got_in = state.lock().address.clone();
+        *engine.lock() = None;
         if connected {
             let _ = closed_rx.recv_timeout(Duration::from_secs(3));
         }
@@ -443,9 +445,9 @@ fn browser_login(rl: &mut DefaultEditor, server: &str, address: &str) -> Option<
 fn on_event(event: Event, state: &Mutex<State>, printer: &Printer, closed: &mpsc::Sender<()>) {
     let say = |text: String| print(printer, text);
     match event {
-        Event::DeviceToken(token) => state.lock().unwrap().new_token = Some(token),
+        Event::DeviceToken(token) => state.lock().new_token = Some(token),
         Event::Connected { address, server, admin, .. } => {
-            let mut s = state.lock().unwrap();
+            let mut s = state.lock();
             s.connected = true;
             s.address = address.clone();
             if let Some(token) = s.new_token.take()
@@ -472,7 +474,7 @@ fn on_event(event: Event, state: &Mutex<State>, printer: &Printer, closed: &mpsc
             pending,
             accounts,
         } => {
-            let mut s = state.lock().unwrap();
+            let mut s = state.lock();
             let show = std::mem::take(&mut s.show_admin);
             for p in &pending {
                 if s.pending_seen.insert(p.name.clone()) && !show {
@@ -522,7 +524,7 @@ fn on_event(event: Event, state: &Mutex<State>, printer: &Printer, closed: &mpsc
             }
         }
         Event::Lists { channels, contacts } => {
-            let mut s = state.lock().unwrap();
+            let mut s = state.lock();
             s.items = channels
                 .into_iter()
                 .map(Item::Channel)
@@ -548,7 +550,7 @@ fn on_event(event: Event, state: &Mutex<State>, printer: &Printer, closed: &mpsc
         Event::Say(text) => say(text),
         Event::Secured(_) | Event::Linked => {}
         Event::Talking(on) => {
-            let mut s = state.lock().unwrap();
+            let mut s = state.lock();
             // Our own key press already set it; otherwise the engine ended
             // the turn and says why itself.
             let by_us = !on && !s.talking;
@@ -589,14 +591,14 @@ fn on_event(event: Event, state: &Mutex<State>, printer: &Printer, closed: &mpsc
             }
         }
         Event::LoginRefused => {
-            let mut s = state.lock().unwrap();
+            let mut s = state.lock();
             s.refused = true;
             if let Some(address) = s.saved_login.take() {
                 links::forget_token(&address);
             }
         }
         Event::Closed(reason) => {
-            let mut s = state.lock().unwrap();
+            let mut s = state.lock();
             let refused = s.refused;
             let quitting = s.quitting;
             s.connected = false;
