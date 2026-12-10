@@ -159,19 +159,13 @@ fn draw_login(frame: &mut Frame, model: &mut Model) {
         ),
         LoginMode::Browser => (
             "Heimdall: log in with your browser",
-            "Type the code and press Enter. Escape goes back to logging in with the password. F10 quits.",
+            "Approve the login on the web page with the code shown. Escape goes back to logging in with the password. F10 quits.",
         ),
     };
     let mut lines = vec![
         Line::styled(bar(heading, width), heading_style(model, true)),
         Line::raw(""),
     ];
-    if form.mode == LoginMode::Browser {
-        lines.push(Line::raw(format!(
-            "Address: {}",
-            printable(&form.address.text)
-        )));
-    }
     let first_row = lines.len();
     let mut cursor_row = first_row;
     let mut cursor_x = 0;

@@ -49,6 +49,17 @@ wxWidgets and takes a while. Keep `nvdaControllerClient64.dll` and
 `SAAPI64.dll` next to the program: they let it speak through NVDA and
 other screen readers.
 
+The app keeps each account's keys and history in two database files
+encrypted with SQLCipher, with their key in the Windows Credential Manager
+(a portable copy keeps the key in a file in its `data` folder instead).
+Building it compiles OpenSSL for SQLCipher, which needs Strawberry Perl
+(`winget install StrawberryPerl.StrawberryPerl`) and NASM (`winget install
+NASM.NASM`). Git Bash's own Perl cannot build OpenSSL: point the build at
+Strawberry's with `OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe`, and
+put NASM on `PATH`. Files made by an earlier version cannot be opened:
+delete the account's `.db` files in the `keys` folder and link the device
+again.
+
 ### Installer and portable copy
 
 With [NSIS](https://nsis.sourceforge.io) 3 installed
@@ -142,12 +153,21 @@ runs in the background. If it does, the login is kept for it and
 logged in before (`systemctl --user restart heimdall.service`). Otherwise
 it stays as the interactive client.
 
-With `--browser` it never sees the password: it prints a web address to
-open in any browser, on a phone if you like. Log in there and allow the
-app; the page shows a code to type back. The app then shows on your
-account page, where you can log it out. With `--no-remember` too, it gives
-its login back when you quit. A server whose web pages are off says so,
-and you log in with the password instead.
+With `--browser` it never sees the password: it prints a web address and
+a short code (OAuth device authorization, RFC 8628). Open the address in
+any browser, on a phone if you like, log in there with your password or a
+passkey, and type the code; `heimdall-cli` logs in by itself once you
+approve it. The code works for 15 minutes; Control+C gives up. The app
+then shows on your account page, where you can log it out. With
+`--no-remember` too, it gives its login back when you quit. A server whose
+web pages are off says so, and you log in with the password instead.
+
+Passwords never leave the app: logging in, signing up and changing the
+password use OPAQUE (RFC 9807), so the server keeps only a record it
+cannot guess passwords from, and learns nothing it could log in with.
+If your account has a second factor on, logging in with the password
+then asks for a code: the 6-digit code from your authenticator app, or a
+backup code. With passkeys only, use a backup code or `--browser`.
 
 `heimdall-cli account signup [ADDRESS]` makes a new account, then logs in
 and keeps the login as `heimdall-cli login` does. It asks for the address
@@ -192,7 +212,15 @@ three, pasted where it is not shown.
     `devices` numbers the devices that stay logged in as you, and
     `forget-device N` logs out number N, after asking; `paste` asks for a
     Heimdall link, unseen: a channel link adds the channel, and a login
-    link or invitation says what it is for.
+    link or invitation says what it is for. Second factors: `security`
+    shows what is on; `totp on` shows a secret (as text and an
+    `otpauth://` link) to add to an authenticator app, `totp confirm
+    CODE` turns it on with a code the app shows (backup codes are shown
+    then, once), `totp off CODE` turns it off; `backup-codes CODE` makes
+    new backup codes; `passkeys` lists passkeys and `passkey remove N`
+    removes one (they are added on the account web page); `code CODE`
+    answers a login that asks for one; `approve CODE` logs in a browser
+    whose "log in with the app" page shows that code.
   - `server invite create [PEOPLE] [DAYS]` makes an invitation that lets
     someone sign up even when sign-ups are closed, and shows its link and
     code this once; `server invite list` and `server invite revoke ID`.
@@ -307,10 +335,14 @@ On the login screen:
   show as stars. If the account must wait for an admin's approval, it
   says so and goes back to logging in. F2 again or Escape goes back.
 - **F3** logs in with your browser instead of the password, as the
-  address typed: with a desktop (`DISPLAY` or `WAYLAND_DISPLAY` set) it
-  opens the browser; it always shows the web address, to open on this or
-  any other device, then asks for the code the page shows. A server whose
-  web pages are off says so. Escape goes back.
+  address typed: it shows a web address and a short code. Open the
+  address on this or any other device (with a desktop, `DISPLAY` or
+  `WAYLAND_DISPLAY` set, the browser opens too), log in there with your
+  password or a passkey, and type the code; the app logs in once you
+  approve it. A server whose web pages are off says so. Escape gives up.
+- An account with a second factor asks for a code after the password, on
+  the command line (not shown): the authenticator app's code or a backup
+  code. Escape gives up the login.
 
 In the command line, `account password` and `account paste` ask on the
 command line itself, which shows stars until they are answered (Escape
@@ -386,12 +418,28 @@ invitations work like passwords.
 - A channel link adds the channel. Before you are logged in, it is kept
   and added once you are; one the system opens is added only after asking.
 
+Your password never leaves the app: logging in, signing up and changing
+it use OPAQUE (RFC 9807), so the server keeps only a record it cannot
+guess passwords from. If your account has a second factor on, the app
+asks for a code after the password: the 6-digit code from your
+authenticator app, or a backup code. Cancel gives up the login.
+
 Log in with your browser, on the login page, logs in through the server's
-web page instead of typing the password into the app: type your address,
-choose it, log in on the page that opens (or copy its address to another
-device, such as your phone) and allow Heimdall, then type the code the
-page shows. A server with its web pages off says it does not offer this;
-log in with your password there.
+web page instead of typing the password into the app, with your password
+or a passkey there. Type your address, choose it, then one of two ways:
+
+- In the browser on this computer: the server's page opens; log in and
+  allow Heimdall, and the browser comes back to the app by itself (to a
+  one-off address on this computer, `http://127.0.0.1:PORT`, as RFC 8252
+  describes). The page's address is there to copy if the browser did not
+  open.
+- Show a code to approve on another device: the app shows a web address
+  and a short code. Open the address on your phone, say, log in, and type
+  the code; the app logs in once you approve it. The code works for 15
+  minutes.
+
+A server with its web pages off says it does not offer this; log in with
+your password there.
 
 Create a new account, on the login page, asks for the address you want, a
 password typed twice (checked before anything is sent), an invitation code
@@ -407,6 +455,14 @@ Once logged in, the File menu also has:
 - Change password: the current one, then the new one twice, all hidden.
   This device stays logged in (its saved login is replaced); your other
   devices and browsers are logged out.
+- Login security: what is on (authenticator app, passkeys, backup codes
+  left). Set up an authenticator app shows the secret as text, with a Copy
+  button, and the `otpauth://` link; type a code the app shows to turn it
+  on, and the backup codes are shown once, to copy and keep. Turn it off,
+  or make new backup codes, with a code from the app or a backup code.
+  Passkeys are listed, to remove one; Add a passkey opens your account
+  page, where browsers make them. Approve a browser's login logs in a
+  browser whose "log in with the app" page shows a code.
 - Devices: the devices and browsers that stay logged in as you, this one
   marked. Forget device logs the selected one out, after asking; it is not
   offered for this device, which File, Log out is for.
@@ -441,7 +497,8 @@ said.
   Ctrl+Shift+A add a channel, Ctrl+K add a contact, Ctrl+D remove, Ctrl+W
   who is online. Ctrl+Shift+I invites a contact to the selected channel.
 - Ctrl+Shift+V shows the safety words for the selected contact, to verify
-  them. Ctrl+Shift+L links a new device with the code it shows.
+  them: two rows of twelve words, one for each of you, which you both see
+  in the same order. Ctrl+Shift+L links a new device with the code it shows.
   Ctrl+Shift+K opens the Heimdall link on the clipboard.
 - Ctrl+1, Ctrl+2 and Ctrl+3 set your status to available, away or busy;
   Ctrl+Shift+M sets a status message.
@@ -462,8 +519,8 @@ said.
   the Applications key or Shift+F10 opens its menu (copy, mark unheard,
   delete from this computer, delete for everyone, clear).
   Deleting for everyone sends a signed note: other devices delete their
-  copy only if it comes from the sender or carries a channel admin's
-  signature, never on the server's word alone.
+  copy only if it comes from the sender or from one of the channel's
+  admins, never on the server's word alone.
 - Ctrl+P plays the missed turns of the selected conversation one after
   another, downloading them from the server; live talk comes first.
   Ctrl+Shift+P plays the last one again; Ctrl+Shift+X stops playing.
@@ -476,7 +533,9 @@ said.
   can set the longest turn, kick, ban, make others admins, choose which
   servers' accounts may join, how long its history is kept, and its
   welcome message. An admin who talks while someone else is
-  talking takes the floor.
+  talking takes the floor. Admins act under their own account's keys:
+  there is no channel password or shared key, and an admin who is taken
+  off can do nothing more.
 - Invite-only channels: only people with an invitation or a link can
   join, and the server does not know their names. Channel, Copy invite
   link copies a link to share; pasting one in Add channel joins it.

@@ -171,7 +171,8 @@ pub enum LoginMode {
     LogIn,
     /// Making a new account.
     SignUp,
-    /// Logging in on the server's web page, waiting for its code.
+    /// Logging in on the server's web page, from any device, with a code
+    /// shown here: waiting for the approval.
     Browser,
 }
 
@@ -187,8 +188,6 @@ pub enum LoginField {
     Invite,
     /// For the admins who approve new accounts.
     Note,
-    /// The code the web page shows.
-    Code,
 }
 
 impl LoginField {
@@ -200,7 +199,6 @@ impl LoginField {
             LoginField::Again => "Password again: ",
             LoginField::Invite => "Invitation, if you have one: ",
             LoginField::Note => "Note for the admins, if you like: ",
-            LoginField::Code => "Code from the page: ",
         }
     }
 
@@ -224,7 +222,6 @@ pub struct LoginForm {
     pub again: Field,
     pub invite: Field,
     pub note: Field,
-    pub code: Field,
     /// From an invitation link: the domain a bare name is on, and the
     /// server to connect to, if it said.
     pub domain: Option<String>,
@@ -249,7 +246,7 @@ impl LoginForm {
                 LoginField::Invite,
                 LoginField::Note,
             ],
-            LoginMode::Browser => &[LoginField::Code],
+            LoginMode::Browser => &[LoginField::Address],
         }
     }
 
@@ -260,7 +257,6 @@ impl LoginForm {
             LoginField::Again => &self.again,
             LoginField::Invite => &self.invite,
             LoginField::Note => &self.note,
-            LoginField::Code => &self.code,
         }
     }
 
@@ -271,7 +267,6 @@ impl LoginForm {
             LoginField::Again => &mut self.again,
             LoginField::Invite => &mut self.invite,
             LoginField::Note => &mut self.note,
-            LoginField::Code => &mut self.code,
         }
     }
 
@@ -301,7 +296,6 @@ impl LoginForm {
     /// Back to logging in with a password, on the address or the password.
     pub fn log_in_mode(&mut self) {
         self.mode = LoginMode::LogIn;
-        self.code.take();
         self.field = if self.address.text.contains('@') {
             LoginField::Password
         } else {
@@ -336,6 +330,8 @@ pub enum Hidden {
     },
     /// account paste.
     Link,
+    /// A login asks for a second-factor code.
+    SecondFactor,
 }
 
 impl std::fmt::Debug for Hidden {
@@ -346,6 +342,7 @@ impl std::fmt::Debug for Hidden {
             Hidden::NewPassword { .. } => "NewPassword",
             Hidden::NewAgain { .. } => "NewAgain",
             Hidden::Link => "Link",
+            Hidden::SecondFactor => "SecondFactor",
         })
     }
 }
@@ -439,10 +436,6 @@ pub enum Action {
     /// Start logging in on the server's web page.
     BrowserStart {
         address: String,
-    },
-    /// The code the web page showed.
-    BrowserFinish {
-        code: String,
     },
     /// Logging in through the web page is left.
     BrowserCancel,
@@ -584,7 +577,6 @@ impl Model {
         // the rest, to try again.
         self.login.password.take();
         self.login.again.take();
-        self.login.code.take();
         self.login.link = None;
         self.login.message.clear();
     }
@@ -708,6 +700,7 @@ impl Model {
             Some(Pending::Hidden(Hidden::NewPassword { .. })) => "New password, not shown: ",
             Some(Pending::Hidden(Hidden::NewAgain { .. })) => "New password again: ",
             Some(Pending::Hidden(Hidden::Link)) => "Paste the link, not shown: ",
+            Some(Pending::Hidden(Hidden::SecondFactor)) => "Code, not shown: ",
             Some(_) => "Type yes to go ahead: ",
             None => "Command: ",
         }
@@ -793,8 +786,7 @@ impl Model {
         self.login.forget_signup();
         self.login.link = None;
         self.login.mode = LoginMode::Browser;
-        self.login.field = LoginField::Code;
-        self.login.code.take();
+        self.login.field = LoginField::Address;
         self.login.message = vec![format!(
             "Finding the server for {}, to log in with your browser...",
             printable(&address)
@@ -802,21 +794,27 @@ impl Model {
         vec![Action::BrowserStart { address }]
     }
 
-    /// The server's web page is ready to log in on: where it is.
-    pub fn browser_ready(&mut self, url: &str, opened: bool) {
+    /// The server is ready for the login to be approved: where, and the
+    /// code to type there.
+    pub fn browser_ready(&mut self, url: &str, code: &str, minutes: u64, opened: bool) {
         if self.login.mode != LoginMode::Browser {
             return;
         }
         let address = printable(self.login.address.text.trim());
         self.login.message = vec![
             if opened {
-                "Your browser should open at the page to log in. If it does not, open this address in a browser, on this or any other device:".to_string()
+                "Your browser should open at the page to approve the login. If it does not, open this address in a browser, on this or any other device, such as a phone:".to_string()
             } else {
-                "Open this address in a browser, on this or any other device:".to_string()
+                "Open this address in a browser, on this or any other device, such as a phone:"
+                    .to_string()
             },
             printable(url),
             format!(
-                "Log in there as {address} and allow the app. Then type the code the page shows, and press Enter."
+                "Log in there as {address}, with your password or a passkey, and type this code: {}",
+                printable(code)
+            ),
+            format!(
+                "The code works for {minutes} minutes. Waiting for the approval; Escape gives up."
             ),
         ];
     }
@@ -902,16 +900,10 @@ impl Model {
             LoginMode::LogIn => {}
             LoginMode::SignUp => return self.signup_enter(),
             LoginMode::Browser => {
-                let code = self.login.code.text.trim().to_string();
-                if code.is_empty() {
-                    self.login.message = vec![
-                        "Type the code the page shows, or press Escape to log in with your password.".into(),
-                    ];
-                    return Vec::new();
-                }
-                self.login.code.take();
-                self.login.message = vec!["Checking the code...".into()];
-                return vec![Action::BrowserFinish { code }];
+                self.login.message.push(
+                    "Still waiting for the approval on the web page. Escape gives up.".into(),
+                );
+                return Vec::new();
             }
         }
         if let Some(link) = self.login.link.take() {
@@ -1092,8 +1084,12 @@ impl Model {
             self.focus = self.before_help;
             return Vec::new();
         }
-        if self.pending.take().is_some() {
+        if let Some(pending) = self.pending.take() {
             self.input.take();
+            if matches!(pending, Pending::Hidden(Hidden::SecondFactor)) {
+                // Giving up the code gives up the login.
+                return vec![Action::Engine(Command::Quit)];
+            }
             self.say("Left as it was.");
             return Vec::new();
         }
@@ -1327,6 +1323,15 @@ impl Model {
 
     /// A hidden answer typed: on to the next question, or done.
     fn hidden_answer(&mut self, hidden: Hidden, line: &str) -> Vec<Action> {
+        if matches!(hidden, Hidden::SecondFactor) {
+            if line.trim().is_empty() {
+                self.pending = Some(Pending::Hidden(Hidden::SecondFactor));
+                self.say("Type the code, or press Escape to give up logging in.");
+                return Vec::new();
+            }
+            // Not connected yet: straight to the engine, which waits for it.
+            return vec![Action::Engine(Command::SecondFactor(line.trim().into()))];
+        }
         if line.trim().is_empty() {
             self.say("Left as it was.");
             return Vec::new();
@@ -1350,9 +1355,18 @@ impl Model {
                 Vec::new()
             }
             Hidden::NewAgain { old, new } => {
-                self.engine_command(Command::Send(ClientMessage::ChangePassword { old, new }))
+                if let Err(problem) = heimdall_core::check_new_password(&new) {
+                    self.say(format!("{}. Left as it was.", printable(&problem)));
+                    return Vec::new();
+                }
+                self.say("Changing the password...");
+                self.engine_command(Command::ChangePassword {
+                    current: old.into(),
+                    new: new.into(),
+                })
             }
             Hidden::Link => self.open_pasted(line),
+            Hidden::SecondFactor => Vec::new(),
         }
     }
 
@@ -1459,6 +1473,10 @@ impl Model {
                 if self.attached && !control::allowed(&command) =>
             {
                 self.say(ONLY_WHERE_RUNNING)
+            }
+            // Answers a login that is not through yet.
+            Input::Engine(Command::SecondFactor(code)) => {
+                return vec![Action::Engine(Command::SecondFactor(code))];
             }
             Input::Engine(command) => return self.engine_command(command),
             Input::ChangePassword | Input::ForgetDevice(_) if self.attached => {
@@ -1727,9 +1745,12 @@ impl Model {
                 "A new device wants to be linked. Type account link followed by the code it shows.",
             ),
             Event::SafetyWords { contact, words } => {
-                self.say(format!("Safety words with {contact}: {}.", words.join(" ")));
+                self.say(format!("Safety words with {contact}, in two rows."));
+                for row in &words {
+                    self.say(format!("{}.", row.line()));
+                }
                 self.say(format!(
-                    "Compare them with {contact}. If they match, type contact verify {contact}."
+                    "Compare both rows with {contact}, who sees the same two rows in the same order. If they match, type contact verify {contact}."
                 ));
             }
             Event::KeysChanged { contact, verified } => {
@@ -1741,6 +1762,19 @@ impl Model {
             }
             // The engine says it, and the program keeps the new login.
             Event::PasswordChanged => {}
+            Event::SecondFactorNeeded { totp, problem } => {
+                if let Some(problem) = problem {
+                    self.say(problem);
+                }
+                self.say(if totp {
+                    "Your account asks for a second factor. Type the 6-digit code from your authenticator app, or a backup code, and press Enter. Escape gives up logging in."
+                } else {
+                    "Your account asks for a second factor. Type a backup code and press Enter, or press Escape and log in with your browser (F3) to use a passkey."
+                });
+                self.pending = Some(Pending::Hidden(Hidden::SecondFactor));
+                self.focus = Focus::Command;
+            }
+            Event::Security(event) => self.say(commands::security_lines(&event)),
             Event::SignupPending { .. } => {
                 // The account is made: next, logging in once approved.
                 self.signup_pending = true;
@@ -2352,13 +2386,20 @@ mod tests {
         type_text(&mut m, "new secret");
         let a = enter(&mut m);
         assert!(
-            matches!(&a[..], [Action::Engine(Command::Send(ClientMessage::ChangePassword { old, new }))] if old == "old secret" && new == "new secret"),
+            matches!(&a[..], [Action::Engine(Command::ChangePassword { current, new })] if current.0 == "old secret" && new.0 == "new secret"),
             "{a:?}"
         );
         assert!(!m.hides_input());
         // The passwords are nowhere to be brought back or read.
         assert_eq!(m.typed, vec!["account password".to_string()]);
         assert!(!m.log.iter().any(|l| l.contains("secret")));
+
+        // Too short a new password is never sent.
+        m.submit("account password");
+        m.submit("old secret");
+        m.submit("short");
+        assert!(m.submit("short").is_empty());
+        assert!(m.log.last().unwrap().contains("at least 8"));
 
         // Different new passwords, or Escape, leave it.
         m.submit("account password");
@@ -2615,7 +2656,7 @@ mod tests {
     }
 
     #[test]
-    fn logging_in_with_the_browser_asks_for_the_code() {
+    fn logging_in_with_the_browser_shows_a_code_to_approve() {
         let mut m = Model::new(false);
         assert!(m.key(key(KeyCode::F(3))).is_empty());
         assert!(m.login.message[0].contains("full address"));
@@ -2625,24 +2666,43 @@ mod tests {
             matches!(&a[..], [Action::BrowserStart { address }] if address == "kim@example.org")
         );
         assert_eq!(m.login.mode, LoginMode::Browser);
-        m.browser_ready("https://ptt.example.org/oauth/authorize?x=1", false);
-        assert_eq!(
-            m.login.message[1],
-            "https://ptt.example.org/oauth/authorize?x=1"
-        );
+        m.browser_ready("https://ptt.example.org/device", "BCDF-GHJK", 15, false);
+        assert_eq!(m.login.message[1], "https://ptt.example.org/device");
+        assert!(m.login.message[2].ends_with("type this code: BCDF-GHJK"));
+        assert!(m.login.message[3].contains("15 minutes"));
+        // Enter only says it still waits.
         assert!(enter(&mut m).is_empty());
-        type_text(&mut m, "code123");
-        let a = enter(&mut m);
-        assert!(matches!(&a[..], [Action::BrowserFinish { code }] if code == "code123"));
+        assert!(m.login.message.last().unwrap().contains("Still waiting"));
         m.browser_failed(&format!("{}.", heimdall_core::oauth::NO_WEB_LOGIN));
         assert_eq!(m.login.mode, LoginMode::LogIn);
         assert!(m.login.message[0].starts_with(heimdall_core::oauth::NO_WEB_LOGIN));
-        // Escape while waiting for the code goes back.
+        // Escape while waiting goes back.
         m.key(key(KeyCode::F(3)));
         assert!(matches!(
             &m.key(key(KeyCode::Esc))[..],
             [Action::BrowserCancel]
         ));
         assert_eq!(m.login.mode, LoginMode::LogIn);
+    }
+
+    #[test]
+    fn a_login_asking_for_a_code_asks_on_the_command_line() {
+        let mut m = Model::new(false);
+        m.new_session(false);
+        m.event(Event::SecondFactorNeeded {
+            totp: true,
+            problem: None,
+        });
+        assert_eq!(m.prompt(), "Code, not shown: ");
+        assert!(matches!(
+            &m.submit("123 456")[..],
+            [Action::Engine(Command::SecondFactor(code))] if code.0 == "123 456"
+        ));
+        // Asked again, with why; Escape gives the login up.
+        m.event(Event::SecondFactorNeeded {
+            totp: true,
+            problem: Some("That code is not right.".into()),
+        });
+        assert!(matches!(&m.escape()[..], [Action::Engine(Command::Quit)]));
     }
 }

@@ -1,24 +1,45 @@
-//! Channel moderation on this device: the channel's admin key (held by its
-//! admins), its signed rules, and what admins can do with them.
+//! Channel moderation on this device: who the channel's admins are, its
+//! signed rules, and what admins can do with them.
 //!
-//! Everything is signed with the channel's admin key and names people by
-//! full address, so another server, or a member, can check it without
-//! trusting the server that keeps it. Bans and server rules are enforced
-//! here, by every member: anyone they rule out is taken out of the
-//! encrypted group.
+//! A channel's admins are named, with their accounts' identity keys, in a
+//! chain of signed rosters. Each admin signs what they do with their own
+//! identity key, so another server, or a member, can check it without
+//! trusting the server that keeps it, and can tell which admin did it.
+//! Bans and server rules are enforced here, by every member: anyone they
+//! rule out is taken out of the encrypted group.
 
-use heimdall_e2ee::{ChannelAdmin, Invite};
-use heimdall_proto::moderation::{ChannelState, Domains, Policy};
-use heimdall_proto::{RoomRequest, from_b64, to_b64};
+use heimdall_e2ee::AccountSecret;
+use heimdall_proto::RoomRequest;
+use heimdall_proto::moderation::{
+    Admin, ChannelState, Domains, NextRoster, Policy, RosterPin, SignedRoster,
+};
 
 use super::{Mic, Out, Session, Speaker, Target, room};
 
-/// What this device knows of a channel's moderation.
+/// The newest roster of a channel's admins this account accepted: kept in
+/// the vault, so every device follows the channel's chain of rosters on
+/// from it, and knows the admins' keys before the server says anything.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct TrustedRoster {
+    pub pin: RosterPin,
+    pub admins: Vec<Admin>,
+}
+
+/// What this device knows of a channel's moderation in this session. Who
+/// its admins are is in the vault ([`TrustedRoster`]).
 #[derive(Debug, Clone, Default)]
 pub(super) struct ChannelInfo {
-    /// The admin key, checked against the one this device knew before.
-    pub admin_key: Option<Vec<u8>>,
-    /// The rules, as signed by the admin key.
+    /// The number of the roster the rules must be signed under; 0 while
+    /// the channel has no admins that this device knows of.
+    pub roster: u64,
+    /// Where the next roster goes in the channel's chain. Only there when
+    /// the server's chain is the one this device follows: without it no
+    /// admin action is signed.
+    pub next: Option<NextRoster>,
+    /// The server's chain of rosters did not follow from the one this
+    /// account accepted, and the user was told.
+    pub broken: bool,
+    /// The rules, as signed by one of the admins.
     pub rules: Option<Policy>,
     /// The longest turn, in seconds.
     pub talk_limit: u32,
@@ -26,9 +47,6 @@ pub(super) struct ChannelInfo {
     /// and no newer ones are known here: a ban may be missing from them,
     /// so no audio goes to the channel until they come.
     pub missing: bool,
-    /// Where the next handover of the admin key goes in the channel's
-    /// chain, when the server's key is the one this device accepted.
-    pub next_handover: Option<heimdall_proto::moderation::NextHandover>,
 }
 
 /// A change to a channel's rules. Kept until the server takes it, so
@@ -39,8 +57,11 @@ pub(super) enum RuleChange {
     TalkLimit(u32),
     Ban(String),
     Unban(String),
-    AddAdmin(String),
+    /// A new admin: their address and identity key.
+    AddAdmin(Admin),
     RemoveAdmin(String),
+    /// Nothing but a new version: a new channel's first rules.
+    Start,
     Domains(Domains),
     History(heimdall_proto::Retention),
     /// The hash of the sealed welcome message, or none.
@@ -48,24 +69,30 @@ pub(super) enum RuleChange {
 }
 
 impl RuleChange {
-    fn apply(&self, p: &mut Policy) {
+    /// Makes the change to the rules and to the list of admins.
+    fn apply(&self, p: &mut Policy, admins: &mut Vec<Admin>) {
+        use heimdall_proto::same_address;
         match self {
             RuleChange::TalkLimit(seconds) => p.talk_limit = *seconds,
             RuleChange::Ban(address) => {
-                if !p.banned.iter().any(|b| b.eq_ignore_ascii_case(address)) {
+                if !p.banned.iter().any(|b| same_address(b, address)) {
                     p.banned.push(address.clone());
                 }
-                p.admins.retain(|a| !a.eq_ignore_ascii_case(address));
+                admins.retain(|a| !same_address(&a.address, address));
             }
-            RuleChange::Unban(address) => p.banned.retain(|b| !b.eq_ignore_ascii_case(address)),
-            RuleChange::AddAdmin(address) => {
-                if !p.is_admin(address) {
-                    p.admins.push(address.clone());
+            RuleChange::Unban(address) => p.banned.retain(|b| !same_address(b, address)),
+            RuleChange::AddAdmin(admin) => {
+                if !admins
+                    .iter()
+                    .any(|a| a.key == admin.key || same_address(&a.address, &admin.address))
+                {
+                    admins.push(admin.clone());
                 }
             }
             RuleChange::RemoveAdmin(address) => {
-                p.admins.retain(|a| !a.eq_ignore_ascii_case(address))
+                admins.retain(|a| !same_address(&a.address, address))
             }
+            RuleChange::Start => {}
             RuleChange::Domains(domains) => p.domains = domains.clone(),
             RuleChange::History(r) => p.history = Some(*r),
             RuleChange::Welcome(hash) => p.welcome = hash.clone(),
@@ -105,10 +132,10 @@ pub enum Moderate {
     /// Put someone out and keep them out.
     Ban(String),
     Unban(String),
-    /// Hand the admin key to someone.
+    /// Make someone an admin: their identity key goes on the channel's
+    /// list of admins.
     MakeAdmin(String),
-    /// Take someone's admin rights: the key changes, and the other admins
-    /// get the new one.
+    /// Take someone's admin rights: they come off the list of admins.
     RemoveAdmin(String),
     /// Which servers' accounts may be in the channel.
     Servers(Domains),
@@ -131,28 +158,54 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     }
 
     fn channel_key(channel: &str) -> String {
-        heimdall_proto::name_key(channel)
+        heimdall_proto::channel_key(channel)
     }
 
-    /// The admin key this device holds for `channel`.
-    pub(super) fn admin_of(&self, channel: &str) -> Option<ChannelAdmin> {
-        let seed = self.vault.admin_keys.get(&Self::channel_key(channel))?;
-        let bytes: [u8; 32] = from_b64(seed)?.try_into().ok()?;
-        Some(ChannelAdmin::from_bytes(&bytes))
+    /// The admins this account trusts for `channel`: the newest roster it
+    /// accepted.
+    pub(super) fn channel_admins(&self, channel: &str) -> Vec<Admin> {
+        self.vault
+            .channel_rosters
+            .get(&Self::channel_key(channel))
+            .map(|t| t.admins.clone())
+            .unwrap_or_default()
     }
 
-    /// Whether this device is an admin of `channel`: it holds an admin key,
-    /// and it is the channel's current one (or the channel's state has
-    /// not come yet).
+    /// The identity keys of the admins trusted for the channel in room
+    /// `id`; none for a contact's room.
+    pub(super) fn admin_keys(&self, id: &str) -> Vec<Vec<u8>> {
+        match self.rooms.get(id).map(|r| &r.conversation) {
+            Some(Target::Channel(name)) => self
+                .channel_admins(name)
+                .into_iter()
+                .map(|a| a.key)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether this account is an admin of `channel`: its identity key is
+    /// on the roster trusted for it.
     pub(super) fn is_admin_of(&self, channel: &str) -> bool {
-        let Some(mine) = self.admin_of(channel) else {
+        let Some(mine) = self.keys.secret().map(|s| s.identity_key()) else {
             return false;
         };
-        let id = self.channel_id(channel);
-        match self.rooms.get(&id).and_then(|r| r.channel.as_ref()) {
-            Some(c) => c.admin_key.as_ref().is_none_or(|k| *k == mine.public()),
-            None => true,
+        self.channel_admins(channel).iter().any(|a| a.key == mine)
+    }
+
+    /// The account secret to sign admin actions in room `id` with: there
+    /// when this account is an admin of the channel and the server's chain
+    /// of rosters is the one this device follows.
+    fn acting_admin(&self, id: &str) -> Option<AccountSecret> {
+        let r = self.rooms.get(id)?;
+        let Target::Channel(name) = &r.conversation else {
+            return None;
+        };
+        r.channel.as_ref()?.next.as_ref()?;
+        if !self.is_admin_of(name) {
+            return None;
         }
+        self.keys.secret().cloned()
     }
 
     /// The rules this device trusts for the room, if it is a channel's.
@@ -166,54 +219,43 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         self.admin_signature(id, "talk")
     }
 
-    /// This device's admin signature on `action` in a channel, if it is
+    /// This account's admin signature on `action` in a channel, if it is
     /// an admin there.
     pub(super) fn admin_signature(&self, id: &str, action: &str) -> Option<Vec<u8>> {
-        let Target::Channel(name) = &self.rooms.get(id)?.conversation else {
-            return None;
-        };
-        let admin = self.admin_of(name)?;
+        let secret = self.acting_admin(id)?;
         let challenge = self.challenge.as_ref()?;
-        // Only if the server knows this key as the channel's.
-        let info = self.rooms.get(id)?.channel.as_ref()?;
-        (info.admin_key.as_ref() == Some(&admin.public()))
-            .then(|| admin.sign_action(challenge, id, action))
+        Some(secret.sign_admin_action(challenge, id, action))
     }
 
-    /// This device's admin signature deleting item `uid` of a channel for
-    /// everyone, which members check with the channel's admin key.
-    pub(super) fn removal_signature(&self, id: &str, uid: &str) -> Option<Vec<u8>> {
-        let Target::Channel(name) = &self.rooms.get(id)?.conversation else {
-            return None;
+    /// The first roster of a channel made in `room`, naming this account
+    /// as its one admin, with what to remember of it.
+    pub(super) fn first_roster(&self, room: &str) -> Option<(SignedRoster, TrustedRoster)> {
+        let secret = self.keys.secret()?;
+        let admins = vec![Admin {
+            address: self.address.clone(),
+            key: secret.identity_key(),
+        }];
+        let signed = secret.sign_roster(&NextRoster::first(room).roster(admins.clone()));
+        let pin = RosterPin {
+            origin: room.to_string(),
+            index: 1,
+            hash: signed.hash().to_vec(),
         };
-        let admin = self.admin_of(name)?;
-        let info = self.rooms.get(id)?.channel.as_ref()?;
-        (info.admin_key.as_ref() == Some(&admin.public())).then(|| admin.sign_removal(id, uid))
+        Some((signed, TrustedRoster { pin, admins }))
     }
 
-    /// A new channel: its admin key, kept until the server says it exists.
-    pub(super) fn new_channel_admin(&mut self, query: &str) -> Vec<u8> {
-        let admin = ChannelAdmin::generate();
-        let public = admin.public();
-        self.creating.insert(query.to_string(), admin);
-        public
-    }
-
-    /// The channel `name` was made from `query`: this device is its admin.
+    /// The channel `name` was made from `query`: this account is its admin.
     pub(super) fn channel_created(&mut self, query: &str, name: &str) -> Vec<Out> {
-        let Some(admin) = self.creating.remove(query) else {
+        let Some(trusted) = self.creating.remove(query) else {
             return Vec::new();
         };
         let key = Self::channel_key(name);
-        let seed = to_b64(&admin.to_bytes());
-        let public = to_b64(&admin.public());
         self.edit(move |v| {
-            v.admin_keys.insert(key.clone(), seed.clone());
-            v.channel_keys.insert(key.clone(), public.clone());
+            v.channel_rosters.insert(key.clone(), trusted.clone());
         })
     }
 
-    /// The server told us a channel's admin key and rules, on opening its
+    /// The server told us a channel's admins and rules, on opening its
     /// room or when they changed.
     pub(super) fn channel_state(
         &mut self,
@@ -229,55 +271,56 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         };
         let key = Self::channel_key(&name);
         let mut out = Vec::new();
-        let state = state.unwrap_or(ChannelState {
-            admin_key: None,
-            handovers: Vec::new(),
-            policy: None,
-        });
-        let pinned = self.vault.channel_keys.get(&key).and_then(|k| from_b64(k));
-        let admin_key = match (&state.admin_key, &pinned) {
-            (None, None) => None,
-            (Some(current), None) => {
-                // The first key seen for the channel is trusted from then on.
-                let public = to_b64(current);
-                let k = key.clone();
-                out.extend(self.edit(move |v| {
-                    v.channel_keys.insert(k.clone(), public.clone());
-                }));
-                Some(current.clone())
-            }
-            (Some(current), Some(known)) if current == known => Some(current.clone()),
-            (Some(current), Some(known)) if state.follows_from(id, known) => {
-                let public = to_b64(current);
-                let k = key.clone();
-                out.extend(self.edit(move |v| {
-                    v.channel_keys.insert(k.clone(), public.clone());
-                }));
-                Some(current.clone())
-            }
-            (_, Some(known)) => {
-                tracing::warn!(channel = %name, "admin key that does not follow from the known one");
-                self.say(format!(
-                    "The server gave {name} admin keys that do not follow from the ones you knew, so its rules are ignored."
-                ));
-                Some(known.clone())
-            }
-        };
-        let next_handover = state
-            .admin_key
-            .as_ref()
-            .filter(|k| admin_key.as_ref() == Some(*k))
-            .and_then(|_| state.next_handover(id));
-        let rules = admin_key
-            .as_ref()
-            .zip(state.policy.as_ref())
-            .and_then(|(k, p)| p.open(k))
-            .filter(|p| p.room == id);
+        let state = state.unwrap_or_default();
         let before = self
             .rooms
             .get(id)
             .and_then(|r| r.channel.clone())
             .unwrap_or_default();
+        let was_admin = self.is_admin_of(&name);
+        // The chain of rosters must lead on from the roster this account
+        // accepted before. The first one seen for a channel is trusted
+        // from then on, as a contact's key is.
+        let trusted = self.vault.channel_rosters.get(&key).cloned();
+        let found = state.admins(trusted.as_ref().map(|t| &t.pin));
+        let mut broken = false;
+        let (admins, roster, next) = match (found, trusted) {
+            (Some(found), trusted) => {
+                if trusted.as_ref().map(|t| &t.pin) != Some(&found.pin) {
+                    let newest = TrustedRoster {
+                        pin: found.pin.clone(),
+                        admins: found.roster.admins.clone(),
+                    };
+                    let k = key.clone();
+                    out.extend(self.edit(move |v| {
+                        v.channel_rosters.insert(k.clone(), newest.clone());
+                    }));
+                }
+                let next = found.next();
+                (found.roster.admins, found.roster.index, next)
+            }
+            (None, None) => {
+                if !state.rosters.is_empty() {
+                    tracing::warn!(channel = %name, "a list of admins that does not check out");
+                }
+                (Vec::new(), 0, None)
+            }
+            (None, Some(known)) => {
+                broken = true;
+                tracing::warn!(channel = %name, "admins that do not follow from the known ones");
+                if !before.broken {
+                    self.say(format!(
+                        "The server gave {name} a list of admins that does not follow from the one you knew, so it and its rules are ignored."
+                    ));
+                }
+                (known.admins, known.pin.index, None)
+            }
+        };
+        let rules = next
+            .as_ref()
+            .zip(state.policy.as_ref())
+            .and_then(|(_, p)| p.open(&admins, roster))
+            .filter(|p| p.room == id);
         // Rules never go back to an older version: not to one older than
         // this session has, nor than this account has accepted before, on
         // any device (the vault keeps that). Once there were rules, none
@@ -313,14 +356,15 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 *at = (*at).max(version);
             }));
         }
-        let was_admin = self.is_admin_of(&name);
+        let first_rules = rules.is_none() && seen.is_none();
         if let Some(r) = self.rooms.get_mut(id) {
             r.channel = Some(super::moderation::ChannelInfo {
-                admin_key: admin_key.clone(),
-                rules: rules.clone(),
+                roster,
+                next,
+                broken,
+                rules,
                 talk_limit,
                 missing,
-                next_handover,
             });
         }
         if before.talk_limit != 0 && before.talk_limit != talk_limit {
@@ -328,34 +372,28 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 "Turns in {name} can now be up to {talk_limit} seconds."
             ));
         }
-        // An admin key we hold that is no longer the channel's: our admin
-        // rights were taken.
-        if let Some(mine) = self.admin_of(&name)
-            && admin_key.as_ref().is_some_and(|k| *k != mine.public())
-        {
-            self.say(format!("You are no longer an admin of {name}."));
-            let k = key.clone();
-            out.extend(self.edit(move |v| {
-                v.admin_keys.remove(&k);
-            }));
-        }
-        let me = self.address.clone();
-        // A channel we made, with no rules yet: we are its admin.
-        if rules.is_none()
-            && let Some(mine) = self.admin_of(&name)
-            && admin_key.as_ref() == Some(&mine.public())
-        {
-            out.extend(self.publish(id, RuleChange::AddAdmin(me.clone())));
-        }
-        // New rules may rule members out.
-        out.extend(self.tidy(id));
-        // The lists say which channels we admin.
-        if self.is_admin_of(&name) != was_admin {
+        // The roster changed who the admins are: perhaps us.
+        let is_admin = self.is_admin_of(&name);
+        if is_admin != was_admin {
+            self.say(if is_admin {
+                format!("You are now an admin of {name}.")
+            } else {
+                format!("You are no longer an admin of {name}.")
+            });
+            // The lists say which channels we admin.
             self.lists_changed();
         }
+        // A channel we made, with no rules yet: its first ones.
+        if first_rules && self.acting_admin(id).is_some() {
+            out.extend(self.publish(id, RuleChange::Start));
+        }
+        // Changes that waited for the channel's state can go now.
+        out.extend(self.send_rules(id));
+        // New rules may rule members out.
+        out.extend(self.tidy(id));
         // The rules may pin a new welcome message, or none.
         out.extend(self.check_welcome(id));
-        // A move said before the admin key was known can be checked now.
+        // A move said before the admins were known can be checked now.
         out.extend(self.check_moved(id));
         out
     }
@@ -373,20 +411,39 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
 
     /// Signs and sends the channel's newest known rules with this device's
     /// waiting changes made on top, unless some are on their way already.
+    /// A change to who the admins are goes as the channel's next roster,
+    /// with the rules signed again under it.
     fn send_rules(&mut self, id: &str) -> Vec<Out> {
-        let admin = match self.rooms.get(id).map(|r| r.conversation.clone()) {
-            Some(Target::Channel(name)) => self.admin_of(&name),
-            _ => None,
+        if !self.pending_rules.contains_key(id) {
+            return Vec::new();
+        }
+        let name = match self.rooms.get(id).map(|r| r.conversation.clone()) {
+            Some(Target::Channel(name)) if self.is_admin_of(&name) => name,
+            _ => {
+                // No longer an admin, or no longer in the channel.
+                self.pending_rules.remove(id);
+                return Vec::new();
+            }
         };
-        let Some(admin) = admin else {
-            // No longer an admin, or no longer in the channel.
-            self.pending_rules.remove(id);
+        // The channel's state must have come, to sign under its roster.
+        let Some(secret) = self.acting_admin(id) else {
+            return Vec::new();
+        };
+        let Some((roster, Some(next))) = self
+            .rooms
+            .get(id)
+            .and_then(|r| r.channel.as_ref())
+            .map(|c| (c.roster, c.next.clone()))
+        else {
             return Vec::new();
         };
         let mut rules = self.channel_rules(id).unwrap_or_else(|| Policy {
             room: id.to_string(),
             ..Policy::default()
         });
+        // Made invite-only or not, and it stays so.
+        let private = self.private_room(id);
+        let before = self.channel_admins(&name);
         let Some(pending) = self.pending_rules.get_mut(id) else {
             return Vec::new();
         };
@@ -394,27 +451,42 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             return Vec::new();
         }
         rules.version += 1;
-        // Made invite-only or not, and it stays so.
-        let private = self.private_room(id);
-        let Some(pending) = self.pending_rules.get_mut(id) else {
-            return Vec::new();
-        };
         rules.private = private;
+        let mut admins = before.clone();
         for change in &pending.changes {
-            change.apply(&mut rules);
+            change.apply(&mut rules, &mut admins);
         }
-        let policy = admin.sign_policy(&rules);
-        pending.sent = Some((policy.policy.clone(), pending.changes.len()));
-        if let Some(info) = self.rooms.get_mut(id).and_then(|r| r.channel.as_mut()) {
+        // A channel is never left without admins.
+        if admins.is_empty() || admins.len() > heimdall_proto::moderation::MAX_ADMINS {
+            admins = before.clone();
+        }
+        let request = if admins == before {
+            rules.roster = roster;
+            let policy = secret.sign_policy(&rules);
+            pending.sent = Some((policy.policy.clone(), pending.changes.len()));
+            RoomRequest::SetPolicy {
+                room: id.to_string(),
+                policy,
+            }
+        } else {
+            rules.roster = next.index;
+            let policy = secret.sign_policy(&rules);
+            pending.sent = Some((policy.policy.clone(), pending.changes.len()));
+            RoomRequest::SetAdmins {
+                room: id.to_string(),
+                roster: secret.sign_roster(&next.roster(admins)),
+                policy,
+            }
+        };
+        if let Some(info) = self.rooms.get_mut(id).and_then(|r| r.channel.as_mut())
+            && rules.roster == roster
+        {
             info.rules = Some(rules);
         }
-        vec![room(RoomRequest::SetPolicy {
-            room: id.to_string(),
-            policy,
-        })]
+        vec![room(request)]
     }
 
-    /// A channel's rules or admin key changed: take them in, and if they
+    /// A channel's rules or admins changed: take them in, and if they
     /// are the ones this device sent, send any changes waiting behind them.
     pub(super) fn rules_changed(
         &mut self,
@@ -533,97 +605,6 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         self.edit(move |v| super::channels::forget_channel(v, &name, &room))
     }
 
-    /// An invitation that hands us a channel's admin key.
-    pub(super) fn admin_granted(&mut self, from: &str, invite: &Invite) -> Vec<Out> {
-        let (Some(grant), Some(seed), Some(room_key)) =
-            (invite.admin.as_ref(), invite.admin_key(), invite.room_key())
-        else {
-            return Vec::new();
-        };
-        // Admin rights come only on the word of the key trusted for a
-        // contact: the directory alone could be lying.
-        let address = self.contact_address(from);
-        if self.trust(&address, &invite.identity.identity_key) == super::channels::Trust::Changed {
-            tracing::warn!("an admin key from a key not trusted for {from}");
-            self.say(format!(
-                "Admin rights from {from} came signed with keys you have not accepted for them, so they were ignored."
-            ));
-            return Vec::new();
-        }
-        let channel = grant.channel.clone();
-        if self.channel_room(&channel).to_bytes() != room_key {
-            tracing::warn!("an admin key for a channel that does not match its name");
-            return Vec::new();
-        }
-        let admin = ChannelAdmin::from_bytes(&seed);
-        let id = self.channel_id(&channel);
-        // If we know the channel's admin key, this must be it.
-        if let Some(known) = self
-            .rooms
-            .get(&id)
-            .and_then(|r| r.channel.as_ref())
-            .and_then(|c| c.admin_key.clone())
-            && known != admin.public()
-        {
-            tracing::warn!(%channel, "an admin key that is not the channel's");
-            return Vec::new();
-        }
-        self.say(format!("{from} made you an admin of {channel}."));
-        let key = Self::channel_key(&channel);
-        let seed = to_b64(&seed);
-        self.edit(move |v| {
-            v.admin_keys.insert(key.clone(), seed.clone());
-            if !v
-                .channels
-                .iter()
-                .any(|c| super::channels::same_channel(c, &channel))
-            {
-                v.channels.push(channel.clone());
-            }
-        })
-    }
-
-    /// Hands the admin key to `address`, sealed to their inbox. Refused,
-    /// with what to send meanwhile, for a contact whose published key is
-    /// not the one trusted for them, or while they are looked up.
-    fn grant_admin(
-        &mut self,
-        channel: &str,
-        address: &str,
-        admin: &ChannelAdmin,
-    ) -> Result<Vec<Out>, Vec<Out>> {
-        let who = self.display(address);
-        let (identity, trust) = self.sealing_identity(address, &who)?;
-        if trust == super::channels::Trust::Stranger {
-            self.say(format!(
-                "{who} is not in your contacts, so the admin key of {channel} went to keys nobody has verified. Add {who} and compare safety words to be sure."
-            ));
-        }
-        let Some(secret) = self.keys.secret() else {
-            return Err(Vec::new());
-        };
-        let room_key = self.channel_room(channel).to_bytes();
-        // For an invite-only channel the name goes too, so they can join.
-        let private = self.is_private(channel).then_some(channel);
-        match secret.invite(
-            &self.address,
-            address,
-            &identity,
-            &room_key,
-            Some((channel, &admin.to_bytes())),
-            private,
-        ) {
-            Ok(data) => Ok(vec![room(RoomRequest::Deliver {
-                to: address.to_string(),
-                data,
-            })]),
-            Err(e) => {
-                self.say(format!("Could not reach {who}: {e}."));
-                Err(Vec::new())
-            }
-        }
-    }
-
     /// Runs a moderation command for `channel`.
     pub(super) fn moderate(&mut self, channel: &str, what: Moderate) -> Vec<Out> {
         let id = self.channel_id(channel);
@@ -634,11 +615,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         if what == Moderate::Show {
             return self.show_rules(channel, &id);
         }
-        let Some(admin) = self.admin_of(channel) else {
+        if !self.is_admin_of(channel) {
             self.say(format!("Only admins of {channel} can do that."));
             return Vec::new();
-        };
-        let Some(challenge) = self.challenge.clone() else {
+        }
+        let (Some(admin), Some(challenge)) = (self.acting_admin(&id), self.challenge.clone())
+        else {
             self.say("Still connecting for conversations. Try again in a moment.");
             return Vec::new();
         };
@@ -691,75 +673,61 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             }
             Moderate::MakeAdmin(name) => {
                 let address = self.contact_address(&name);
-                if !self.directory.contains_key(&address) {
-                    self.say(format!("Looking up {name}. Try again in a moment."));
-                    return self.lookup(&address, true).into_iter().collect();
+                if self
+                    .channel_admins(channel)
+                    .iter()
+                    .any(|a| heimdall_proto::same_address(&a.address, &address))
+                {
+                    self.say(format!("{name} is an admin of {channel} already."));
+                    return Vec::new();
                 }
-                let mut out = match self.grant_admin(channel, &address, &admin) {
-                    Ok(out) => out,
+                // Their identity key goes on the list: never one that is
+                // not the key trusted for a contact.
+                let (identity, trust) = match self.sealing_identity(&address, &name) {
+                    Ok(found) => found,
                     Err(out) => return out,
                 };
-                out.extend(self.publish(&id, RuleChange::AddAdmin(address.clone())));
-                self.say(format!("Made {name} an admin of {channel}."));
+                let mut out = Vec::new();
+                // Someone not in the channel yet gets an invitation too.
+                if !self.keys.members(&id).iter().any(|m| m.address == address) {
+                    out.extend(self.invite_to_channel(channel, &name));
+                }
+                out.extend(self.publish(
+                    &id,
+                    RuleChange::AddAdmin(Admin {
+                        address,
+                        key: identity.identity_key,
+                    }),
+                ));
+                self.say(if trust == super::channels::Trust::Stranger {
+                    format!(
+                        "Made {name} an admin of {channel}. {name} is not in your contacts, so nobody has verified the keys the admin rights went to. Add {name} and compare safety words to be sure."
+                    )
+                } else {
+                    format!("Made {name} an admin of {channel}.")
+                });
                 out
             }
             Moderate::RemoveAdmin(name) => {
                 let address = self.contact_address(&name);
-                let others: Vec<String> = self
-                    .channel_rules(&id)
-                    .map(|p| p.admins)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|a| !a.eq_ignore_ascii_case(&address) && !a.eq_ignore_ascii_case(&me))
-                    .collect();
-                if let Some(missing) = others.iter().find(|a| !self.directory.contains_key(*a)) {
-                    let missing = missing.clone();
-                    self.say("Looking up the other admins. Try again in a moment.");
-                    return self.lookup(&missing, true).into_iter().collect();
-                }
-                // A new key: the old one, which they hold, stops working.
-                // It goes next in the channel's chain of handovers.
-                let Some(at) = self
-                    .rooms
-                    .get(&id)
-                    .and_then(|r| r.channel.as_ref())
-                    .and_then(|c| c.next_handover)
-                else {
-                    self.say("Try again once the channel's state has arrived.");
+                let admins = self.channel_admins(channel);
+                if !admins
+                    .iter()
+                    .any(|a| heimdall_proto::same_address(&a.address, &address))
+                {
+                    self.say(format!("{name} is not an admin of {channel}."));
                     return Vec::new();
-                };
-                let next = ChannelAdmin::generate();
-                let mut out = vec![room(RoomRequest::SetAdminKey {
-                    room: id.clone(),
-                    key: next.public(),
-                    signature: admin.hand_over(&id, &at, &next),
-                })];
-                let key = Self::channel_key(channel);
-                let (seed, public) = (to_b64(&next.to_bytes()), to_b64(&next.public()));
-                out.extend(self.edit(move |v| {
-                    v.admin_keys.insert(key.clone(), seed.clone());
-                    v.channel_keys.insert(key.clone(), public.clone());
-                }));
-                if let Some(info) = self.rooms.get_mut(&id).and_then(|r| r.channel.as_mut()) {
-                    info.admin_key = Some(next.public());
                 }
-                for other in &others {
-                    match self.grant_admin(channel, other, &next) {
-                        Ok(sent) => out.extend(sent),
-                        Err(held) => {
-                            out.extend(held);
-                            self.say(format!(
-                                "{} did not get the new admin key of {channel}. Make them an admin again once their keys check out.",
-                                self.display(other)
-                            ));
-                        }
-                    }
+                if admins.len() == 1 {
+                    self.say(format!(
+                        "{channel} needs at least one admin. Make someone else an admin first."
+                    ));
+                    return Vec::new();
                 }
-                out.extend(self.publish(&id, RuleChange::RemoveAdmin(address.clone())));
-                self.say(format!(
-                    "{name} is no longer an admin of {channel}. The other admins got the new admin key."
-                ));
-                out
+                // One more roster, without them: what they sign as an
+                // admin from now on counts for nothing.
+                self.say(format!("{name} is no longer an admin of {channel}."));
+                self.publish(&id, RuleChange::RemoveAdmin(address))
             }
             Moderate::Servers(domains) => {
                 self.say(match &domains {
@@ -812,7 +780,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         &mut self,
         id: &str,
         address: &str,
-        admin: &ChannelAdmin,
+        admin: &AccountSecret,
         challenge: &[u8],
     ) -> Vec<Out> {
         let subs: Vec<u32> = self
@@ -832,7 +800,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 room(RoomRequest::Kick {
                     room: id.to_string(),
                     sub: *sub,
-                    signature: admin.sign_action(challenge, id, &format!("kick {sub}")),
+                    signature: admin.sign_admin_action(challenge, id, &format!("kick {sub}")),
                 })
             })
             .collect();
@@ -844,7 +812,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         if had {
             match self
                 .keys
-                .tidy(&key, &|m| m.address != address && policy.keep(m))
+                .tidy(&key, &|m| m.address != address && policy.belongs(m))
             {
                 Ok(Some(c)) => out.push(Self::commit_message(id, c)),
                 Ok(None) => {}
@@ -864,15 +832,14 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             .and_then(|r| r.channel.clone())
             .unwrap_or_default();
         let mut parts = Vec::new();
-        match &info.rules {
-            Some(r) if !r.admins.is_empty() => {
-                let names: Vec<String> = r.admins.iter().map(|a| self.display(a)).collect();
-                parts.push(format!("Admins: {}.", names.join(", ")));
-            }
-            _ if info.admin_key.is_none() => parts.push("No admins.".into()),
-            _ => {}
+        let admins = self.channel_admins(channel);
+        if admins.is_empty() {
+            parts.push("No admins.".into());
+        } else {
+            let names: Vec<String> = admins.iter().map(|a| self.display(&a.address)).collect();
+            parts.push(format!("Admins: {}.", names.join(", ")));
         }
-        if self.admin_of(channel).is_some() {
+        if self.is_admin_of(channel) {
             parts.push("You are an admin.".into());
         }
         if info.talk_limit > 0 {

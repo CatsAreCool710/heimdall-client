@@ -66,8 +66,9 @@ pub(crate) struct Args {
     /// Do not stay logged in on this computer.
     #[arg(long, global = true)]
     pub(crate) no_remember: bool,
-    /// Log in by allowing this app on the server's web page, in any
-    /// browser, instead of typing your password here.
+    /// Log in by approving this app on the server's web page, in a
+    /// browser on any device, with a short code: instead of typing your
+    /// password here, or to use a passkey.
     #[arg(long, short, global = true)]
     pub(crate) browser: bool,
     #[command(subcommand)]
@@ -677,6 +678,19 @@ impl Line<'_> {
     }
 }
 
+/// How a login started here went, as far as the terminal waiting for it
+/// needs to know.
+#[derive(Debug, PartialEq)]
+enum Ready {
+    In,
+    Out,
+    /// The account asks for a second-factor code.
+    Code {
+        totp: bool,
+        problem: Option<String>,
+    },
+}
+
 /// Logs in and runs Heimdall here, serving the control socket.
 fn hosted(
     mut line: Line,
@@ -927,12 +941,16 @@ fn hosted(
                 }
                 hub.publish(&event);
                 let ready = match &event {
-                    Event::Connected { .. } => Some(true),
-                    Event::Closed(_) => Some(false),
+                    Event::Connected { .. } => Some(Ready::In),
+                    Event::Closed(_) => Some(Ready::Out),
+                    Event::SecondFactorNeeded { totp, problem } => Some(Ready::Code {
+                        totp: *totp,
+                        problem: problem.clone(),
+                    }),
                     _ => None,
                 };
                 on_event(event, &typed, &state, &printer, &closed_tx);
-                if ready == Some(true) {
+                if ready == Some(Ready::In) {
                     // The channel from a link given before logging in.
                     let join = join_after.lock().take();
                     if let Some(link) = join
@@ -950,7 +968,37 @@ fn hosted(
         *engine.lock() = Some(Backend::Here(handle));
 
         if wait_first {
-            if !ready_rx.recv().unwrap_or(false) {
+            // In, or not; asking for a code on the way if the account has
+            // a second factor.
+            let got_in = loop {
+                match ready_rx.recv() {
+                    Ok(Ready::In) => break true,
+                    Ok(Ready::Code { totp, problem }) => {
+                        if let Some(problem) = problem {
+                            out!("{}", printable(&problem));
+                        }
+                        let prompt = if totp {
+                            "The 6-digit code from your authenticator app, or a backup code: "
+                        } else {
+                            "A backup code (or log in with heimdall-cli login --browser to use a passkey): "
+                        };
+                        match line.read(prompt) {
+                            Ok(code) if !code.trim().is_empty() => {
+                                if let Some(s) = sender.lock().as_ref() {
+                                    s.send(Command::SecondFactor(code.trim().into()));
+                                }
+                            }
+                            _ => {
+                                if let Some(s) = sender.lock().as_ref() {
+                                    s.send(Command::Quit);
+                                }
+                            }
+                        }
+                    }
+                    Ok(Ready::Out) | Err(_) => break false,
+                }
+            };
+            if !got_in {
                 *sender.lock() = None;
                 *engine.lock() = None;
                 if state.lock().signup_pending {
@@ -1245,6 +1293,10 @@ fn input_loop(
             {
                 out!("{ONLY_WHERE_RUNNING}");
             }
+            // Answers a login that is not through yet.
+            Input::Engine(Command::SecondFactor(code)) => {
+                send(&engine, Command::SecondFactor(code));
+            }
             Input::Engine(command) => {
                 let mut s = state.lock();
                 if s.connected {
@@ -1274,9 +1326,17 @@ fn input_loop(
                     out!("The new passwords differ. Left as it was.");
                     continue;
                 }
+                if let Err(problem) = heimdall_core::check_new_password(&new) {
+                    out!("{}. Left as it was.", printable(&problem));
+                    continue;
+                }
+                out!("Changing the password...");
                 send(
                     &engine,
-                    Command::Send(ClientMessage::ChangePassword { old, new }),
+                    Command::ChangePassword {
+                        current: old.into(),
+                        new: new.into(),
+                    },
                 );
             }
             Input::ForgetDevice(n) => {
@@ -1435,12 +1495,13 @@ pub(crate) fn list(s: &State) {
     }
 }
 
-/// Logs in through the server's web page: shows the address to open and
-/// reads back the code it gives. The token, or None after saying why not.
-fn browser_login(line: &mut Line, server: &str, address: &str) -> Option<String> {
+/// Logs in through the server's web page, approved on any device: shows
+/// the address to open and the code to type there, then waits for the
+/// approval. The token, or None after saying why not.
+fn browser_login(_line: &mut Line, server: &str, address: &str) -> Option<String> {
     out!("Finding the server for {address}...");
     let name = format!("{} (terminal)", links::device_label());
-    let login = match heimdall_core::oauth::BrowserLogin::start(server, address, &name) {
+    let login = match heimdall_core::oauth::DeviceLogin::start(server, address, &name) {
         Ok(login) => login,
         Err(e) if e.chain().any(|c| c.to_string() == oauth::NO_WEB_LOGIN) => {
             out!("{}.", oauth::NO_WEB_LOGIN);
@@ -1454,15 +1515,17 @@ fn browser_login(line: &mut Line, server: &str, address: &str) -> Option<String>
             return None;
         }
     };
+    out!("Open this address in a browser, on this or any other device, such as a phone:");
+    out!("{}", printable(&login.verification_uri));
     out!(
-        "Open this address in a browser, on this or any other device. Log in there as {address} and allow the app:"
+        "Log in there as {address}, with your password or a passkey, and type this code: {}",
+        printable(&login.user_code)
     );
-    out!("{}", printable(&login.url));
-    let code = match line.read("Then type the code the page shows: ") {
-        Ok(code) if !code.trim().is_empty() => code,
-        _ => return None,
-    };
-    match login.finish(&code) {
+    out!(
+        "The code works for {} minutes. Waiting for the approval; press Control+C to give up.",
+        login.expires_in.as_secs().div_ceil(60)
+    );
+    match login.finish(&AtomicBool::new(false)) {
         Ok(token) => Some(token),
         Err(e) => {
             out!("{}.", printable(&format!("{e:#}")));
@@ -1880,9 +1943,12 @@ pub(crate) fn on_event(
             say("A new device wants to be linked. Type account link followed by the code it shows.".into())
         }
         Event::SafetyWords { contact, words } => {
-            say(format!("Safety words with {contact}: {}.", words.join(" ")));
+            say(format!("Safety words with {contact}, in two rows."));
+            for row in &words {
+                say(format!("{}.", row.line()));
+            }
             say(format!(
-                "Compare them with {contact}. If they match, type contact verify {contact}."
+                "Compare both rows with {contact}, who sees the same two rows in the same order. If they match, type contact verify {contact}."
             ));
         }
         Event::KeysChanged { contact, verified } => {
@@ -1893,6 +1959,20 @@ pub(crate) fn on_event(
             }
         }
         Event::SignupPending { .. } => state.lock().signup_pending = true,
+        Event::SecondFactorNeeded { totp, problem } => {
+            // A terminal waiting for this login asks for the code itself.
+            if !state.lock().quitting {
+                if let Some(problem) = problem {
+                    say(problem);
+                }
+                say(if totp {
+                    "Your account asks for a second factor. Type account code followed by the 6-digit code from your authenticator app, or a backup code.".into()
+                } else {
+                    "Your account asks for a second factor. Type account code followed by a backup code, or log in with heimdall-cli login --browser to use a passkey.".into()
+                });
+            }
+        }
+        Event::Security(event) => say(commands::security_lines(&event)),
         Event::PasswordChanged => {
             // The new token comes first: it replaces the login kept.
             let mut s = state.lock();

@@ -15,3 +15,7 @@ pub mod oauth;
 pub mod sounds;
 pub mod terminal;
 pub mod transport;
+
+/// The rules a new password must meet, checked in the app: the server
+/// never sees the password to check it (logins use OPAQUE).
+pub use heimdall_opaque::{MAX_PASSWORD_CHARS, MIN_PASSWORD_CHARS, check_new_password};

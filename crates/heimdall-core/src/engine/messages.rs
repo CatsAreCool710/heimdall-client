@@ -1,8 +1,11 @@
 //! Nudges, text messages, stored history and missed voice on this device
 //! (see the messages proposal).
 //!
-//! Text is a signed note sealed with the room's text keys; the server
-//! numbers and keeps it, unable to read it. Turns are recorded by the
+//! Text is an MLS application message: sealed and signed by the sending
+//! device's place in the room's group, with the sender encrypted too. The
+//! server numbers and keeps it, unable to read it or to tell who sent it
+//! from what it keeps. A message opens once, so what is opened is kept
+//! here and never opened again. Turns are recorded by the
 //! server as they are relayed, still sealed, for members who missed them.
 //! What this device heard, sent or caught up on goes into its own history
 //! ([`crate::history`]), sealed with a key only this device has.
@@ -38,9 +41,6 @@ const NUDGE_QUIET: Duration = Duration::from_secs(15);
 /// The most frames of one turn recorded here: 8 MiB of 60-byte frames is
 /// far more than any turn limit.
 pub(super) const MAX_RECORDED: usize = 60_000;
-/// Notes are padded to a multiple of this before sealing, so the server
-/// learns only a rough length.
-const PAD: usize = 256;
 /// A message id longer than this is not one of ours.
 const MAX_UID: usize = 64;
 /// The longest past epochs' keys are kept for reading stored history,
@@ -82,7 +82,6 @@ enum Opened {
     },
     Remove {
         uid: String,
-        admin: Option<Vec<u8>>,
         checked: Checked,
     },
 }
@@ -116,18 +115,14 @@ fn seconds(millis: u32) -> String {
 impl<M: Mic, S: Speaker> Session<'_, M, S> {
     // --- signed notes, without the freshness check ------------------------
 
-    /// A note's plain text, signed by this device and padded.
-    fn signed_plain(&mut self, id: &str, note: &Note) -> Option<Vec<u8>> {
-        let body = serde_json::to_string(&Stamped {
+    /// A text message or deletion as sealed: the note, stamped with the
+    /// time. MLS signs it with this device's key and pads it.
+    fn text_plain(note: &Note) -> Option<Vec<u8>> {
+        serde_json::to_vec(&Stamped {
             at: unix_now(),
             note: note.clone(),
         })
-        .ok()?;
-        let signature = to_b64(&self.keys.sign(id, body.as_bytes()));
-        let mut plain = serde_json::to_vec(&SignedNote { body, signature }).ok()?;
-        // JSON allows trailing white space.
-        plain.resize(plain.len().div_ceil(PAD) * PAD, b' ');
-        Some(plain)
+        .ok()
     }
 
     /// Checks a note's signature against the member who sealed it. Unlike
@@ -147,18 +142,30 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         })
     }
 
-    /// Opens a message: live ones only with the keys live audio uses,
-    /// stored ones with keys kept for history too. One signed after its
-    /// epoch ended was made by someone who kept that epoch's keys, and one
-    /// signed before the server could have kept it is an old one sent
-    /// again: both are refused.
-    fn open_message(&mut self, id: &str, data: &[u8], live: bool) -> Option<Opened> {
-        let opened = if live {
-            self.keys.open_text(id, data).ok()?
-        } else {
-            self.keys.open_stored_text(id, data).ok()?
+    /// Opens a message, live or from the server's store. It opens only
+    /// once: a copy that comes again, and this device's own messages, give
+    /// nothing. One signed after its epoch ended was made by someone who
+    /// kept that epoch's keys, and one signed before the server could have
+    /// kept it is an old one sent again: both are refused.
+    fn open_message(&mut self, id: &str, data: &[u8]) -> Option<Opened> {
+        let opened = match self.keys.open_text(id, data) {
+            Ok(opened) => opened,
+            Err(heimdall_e2ee::OpenError::Own | heimdall_e2ee::OpenError::Replayed) => {
+                return None;
+            }
+            Err(e) => {
+                tracing::debug!("a message that does not open: {e}");
+                return None;
+            }
         };
-        let checked = self.check_signed(id, &opened.payload, opened.sender?)?;
+        // MLS checked the sender's signature: this is who sealed it.
+        let member = opened.sender?;
+        let stamped: Stamped = serde_json::from_slice(&opened.payload).ok()?;
+        let checked = Checked {
+            note: stamped.note,
+            member,
+            at: stamped.at,
+        };
         if !self.in_window(checked.at, opened.ended, false) {
             tracing::debug!("a message signed outside its epoch or the server's window");
             return None;
@@ -171,10 +178,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     checked,
                 })
             }
-            Note::Remove { id: uid, admin } if !uid.is_empty() && uid.len() <= MAX_UID => {
+            Note::Remove { id: uid } if !uid.is_empty() && uid.len() <= MAX_UID => {
                 Some(Opened::Remove {
                     uid: uid.clone(),
-                    admin: admin.as_deref().and_then(from_b64),
                     checked,
                 })
             }
@@ -431,24 +437,22 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         data: &[u8],
         live: bool,
     ) -> Option<HistoryItem> {
-        let Some(opened) = self.open_message(id, data, live) else {
-            tracing::debug!(seq, "a message that does not open");
+        let Some(opened) = self.open_message(id, data) else {
+            // One of this device's own, coming back with its number: found
+            // by the hash of its sealed bytes, as it cannot be opened here.
+            self.number_own(id, seq, data);
             return None;
         };
         let (uid, body, checked) = match opened {
             Opened::Text { uid, body, checked } => (uid, body, checked),
-            Opened::Remove {
-                uid,
-                admin,
-                checked,
-            } => {
-                self.removal(id, &uid, admin.as_deref(), &checked.member);
+            Opened::Remove { uid, checked } => {
+                self.removal(id, &uid, &checked.member);
                 return None;
             }
         };
         // Someone in the group who should not be is not heard, live or
         // stored.
-        if !self.policy(id).keep(&checked.member) {
+        if !self.policy(id).trusted(&checked.member) {
             return None;
         }
         // Sent again long after: kept, but not as news.
@@ -486,24 +490,30 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
     }
 
-    /// A signed note deleting a message or turn for everyone: done here
-    /// if its sender sent it, or a channel admin signed it.
-    fn removal(&mut self, id: &str, uid: &str, admin: Option<&[u8]>, by: &Member) {
+    /// The server numbered a message this device sent: its item here
+    /// gets the number, which deleting it for everyone needs.
+    fn number_own(&mut self, id: &str, seq: u64, data: &[u8]) {
+        use sha2::Digest;
+        if seq == 0 {
+            return;
+        }
+        let hash = sha2::Sha256::digest(data);
+        let Ok(Some(uid)) = self.history.take_sent(id, &hash) else {
+            return;
+        };
+        if let Ok(Some(item)) = self.history.number(id, &uid, seq) {
+            self.item_changed(id, item, false);
+        }
+    }
+
+    /// A note deleting a message or turn for everyone, from the member
+    /// MLS says sealed it: done here if they sent the item, or their
+    /// account is one of the channel's admins.
+    fn removal(&mut self, id: &str, uid: &str, by: &Member) {
         let kept = self.history.by_uid(id, uid).ok().flatten();
         let by_sender = kept.as_ref().is_some_and(|i| i.from == by.address);
-        let by_admin = admin.is_some_and(|sig| {
-            self.rooms
-                .get(id)
-                .and_then(|r| r.channel.as_ref())
-                .and_then(|c| c.admin_key.as_ref())
-                .is_some_and(|key| {
-                    heimdall_proto::keys::verify(
-                        key,
-                        &heimdall_proto::keys::item_removal_message(id, uid),
-                        sig,
-                    )
-                })
-        });
+        let by_admin =
+            self.admin_keys(id).contains(&by.identity_key) && self.policy(id).trusted(by);
         if !by_sender && !by_admin {
             tracing::debug!("a deletion by someone who may not");
             return;
@@ -570,7 +580,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     /// otherwise kept as missed. Returns the item if it is new here.
     fn stored_turn(&mut self, id: &str, t: &TurnInfo) -> Option<HistoryItem> {
         let (member, turn, at) = self.open_turn_note(id, t.epoch, &t.note)?;
-        if !self.policy(id).keep(&member) {
+        if !self.policy(id).trusted(&member) {
             return None;
         }
         let uid = to_b64(&turn);
@@ -716,7 +726,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 ));
             }
         }
-        if !self.keys.is_ready(&id) || !self.rooms.get(&id).is_some_and(|r| r.opened) {
+        if !self.keys.is_ready(&id)
+            || self.keys.is_waiting(&id)
+            || !self.rooms.get(&id).is_some_and(|r| r.opened)
+        {
             return Err(format!(
                 "Encryption for {name} is still being set up. Try again in a moment."
             ));
@@ -753,9 +766,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             id: uid.clone(),
             body: text.clone(),
         };
-        let Some(data) = self
-            .signed_plain(&id, &note)
-            .and_then(|plain| self.keys.seal_text(&id, &plain).ok())
+        let Some(data) =
+            Self::text_plain(&note).and_then(|plain| self.keys.seal_text(&id, &plain).ok())
         else {
             self.say(format!(
                 "Encryption for {} is not ready.",
@@ -763,6 +775,17 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             ));
             return Vec::new();
         };
+        // This device cannot open its own message when it comes back with
+        // its number: it is known again by the hash of its sealed bytes.
+        {
+            use sha2::Digest;
+            if let Err(e) = self
+                .history
+                .keep_sent(&id, &sha2::Sha256::digest(&data), &uid)
+            {
+                tracing::warn!("remembering a sent message: {e:#}");
+            }
+        }
         let address = self.address.clone();
         self.keep(
             &id,
@@ -778,6 +801,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             true,
         );
         self.speaker.tone(Tone::MessageSent);
+        self.count_sent(&id);
         let owner = Some(self.owner(&id, &uid));
         vec![room(RoomRequest::Message {
             room: id,
@@ -904,29 +928,18 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
         let mut out = Vec::new();
         if everywhere {
-            // Others' devices are told in a signed note: the sender's own, or
-            // with a channel admin's signature they can check.
-            let removal = if found.own {
-                None
-            } else {
-                match self.removal_signature(&id, &found.uid) {
-                    Some(sig) => Some(to_b64(&sig)),
-                    None => {
-                        self.say(
-                            "Only its sender, or a channel's admins, can delete it for everyone.",
-                        );
-                        return out;
-                    }
-                }
-            };
+            // Others' devices are told in a note sealed as a message is,
+            // which says who sent it: they take it from the item's sender,
+            // or from one of the channel's admins.
+            let admin = matches!(&of, Target::Channel(c) if self.is_admin_of(c));
+            if !found.own && !admin {
+                self.say("Only its sender, or a channel's admins, can delete it for everyone.");
+                return out;
+            }
             let note = Note::Remove {
                 id: found.uid.clone(),
-                admin: removal,
             };
-            match self
-                .signed_plain(&id, &note)
-                .and_then(|plain| self.keys.seal_text(&id, &plain).ok())
-            {
+            match Self::text_plain(&note).and_then(|plain| self.keys.seal_text(&id, &plain).ok()) {
                 Some(data) => out.push(room(RoomRequest::Message {
                     room: id.clone(),
                     data,
@@ -1292,14 +1305,6 @@ mod tests {
         assert_eq!(ago(now - 120), "2 minutes ago");
         assert_eq!(ago(now - 7200), "2 hours ago");
         assert_eq!(days(u32::MAX), Duration::from_secs(36_500 * 86_400));
-    }
-
-    #[test]
-    fn padding_keeps_notes_readable() {
-        let mut plain = br#"{"body":"x","signature":"y"}"#.to_vec();
-        plain.resize(PAD, b' ');
-        let signed: SignedNote = serde_json::from_slice(&plain).unwrap();
-        assert_eq!(signed.body, "x");
     }
 
     #[test]

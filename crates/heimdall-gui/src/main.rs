@@ -105,6 +105,7 @@ const ID_CHANGE_PASSWORD: i32 = 1069;
 const ID_DEVICES: i32 = 1070;
 const ID_SERVER_INVITE: i32 = 1071;
 const ID_PASTE_LINK: i32 = 1072;
+const ID_SECURITY: i32 = 1073;
 const ID_LOG_OFF: i32 = 1025;
 const ID_LOG_NORMAL: i32 = 1026;
 const ID_LOG_DETAILED: i32 = 1027;
@@ -987,6 +988,11 @@ impl App {
             }
             // The engine says so; the new login came as DeviceToken.
             Event::PasswordChanged => {}
+            Event::SecondFactorNeeded { totp, problem } => {
+                // A dialog, so not while this event is handled.
+                account::soon(move |app| account::second_factor_dialog(app, totp, problem));
+            }
+            Event::Security(event) => account::soon(move |app| account::security_came(app, event)),
             Event::Devices(devices) => self.devices_came(devices),
             Event::InviteCreated { invite, code, link } => self.invite_created(invite, code, link),
             Event::Invites(invites) => self.invites_came(invites),
@@ -1636,6 +1642,7 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
         ID_LOG_OUT => app.borrow_mut().log_out(),
         ID_CHANGE_PASSWORD => account::change_password_dialog(app),
         ID_DEVICES => account::devices_dialog(app),
+        ID_SECURITY => account::security_dialog(app),
         ID_SERVER_INVITE => account::invite_dialog(app),
         ID_PASTE_LINK => account::paste_link(app),
         ID_QUIT => {
@@ -2167,19 +2174,24 @@ They are not shown again. To make new ones, choose File, Make a new recovery key
 /// Shows the safety words to compare with a contact and asks whether
 /// they match. A verified contact whose keys changed gets the new keys
 /// accepted if they do.
-fn safety_words_dialog(app: &Shared, contact: &str, words: &[String]) {
+fn safety_words_dialog(app: &Shared, contact: &str, words: &[heimdall_core::engine::SafetyRow]) {
     let frame = app.borrow().w.frame;
     let changed = app.borrow().keys_changed.iter().any(|c| c == contact);
-    let words = words.join(" ");
-    app.borrow_mut()
-        .say(&format!("Safety words with {contact}: {words}."));
+    // Two rows, one for each account, the same and in the same order on
+    // both sides.
+    let rows: Vec<String> = words.iter().map(|row| row.line()).collect();
+    app.borrow_mut().say(&format!(
+        "Safety words with {contact}, in two rows. {}.",
+        rows.join(". ")
+    ));
+    let words = rows.join("\n\n");
     let question = if changed {
         format!(
-            "{contact}'s keys changed. Read these words to {contact}, in person or by phone, and have them read theirs:\n\n{words}\n\nDo they match? Yes accepts the new keys and marks {contact} verified."
+            "{contact}'s keys changed. Read both rows of words to {contact}, in person or by phone, and have them read theirs. You both see the same two rows, in the same order:\n\n{words}\n\nDo they match? Yes accepts the new keys and marks {contact} verified."
         )
     } else {
         format!(
-            "Read these words to {contact}, in person or by phone, and have them read theirs:\n\n{words}\n\nDo they match? Yes marks {contact} verified."
+            "Read both rows of words to {contact}, in person or by phone, and have them read theirs. You both see the same two rows, in the same order:\n\n{words}\n\nDo they match? Yes marks {contact} verified."
         )
     };
     let matched = confirm(&frame, &question, &format!("Verify {contact}"));
@@ -2442,6 +2454,11 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
             "The devices that stay logged in as you, and logging one out",
         )
         .append_item(
+            ID_SECURITY,
+            "Login sec&urity...",
+            "Authenticator app, backup codes and passkeys; approving a browser's login",
+        )
+        .append_item(
             ID_SERVER_INVITE,
             "&Invite someone to this server...",
             "Make an invitation that lets someone create an account here",
@@ -2575,7 +2592,7 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
             .append_item(
                 ID_CH_UNADMIN,
                 "&Remove an admin...",
-                "Admins: take someone's admin rights; the admin key changes",
+                "Admins: take someone's admin rights in the selected channel",
             )
             .append_item(
                 ID_CH_SERVERS,

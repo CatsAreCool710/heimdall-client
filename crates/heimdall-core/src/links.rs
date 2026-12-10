@@ -243,10 +243,95 @@ pub fn key_store(address: &str) -> Option<PathBuf> {
     Some(dir.join(format!("{name}.db")))
 }
 
+/// The key that encrypts an account's key store and history files on
+/// this computer (SQLCipher): 32 random bytes, made the first time.
+///
+/// For a key store in the app's own data folder it is kept in the
+/// system's credential store (Windows Credential Manager, the macOS
+/// keychain, the Secret Service on Linux), so the files alone, in a backup
+/// or on a disk taken out of the computer, cannot be read. Where there is
+/// no credential store (a computer without a desktop), for a portable
+/// copy, and for a key store kept anywhere else, the key is in a file
+/// beside the key store that only this user can read. That keeps other
+/// users of the computer out, and a copy of the database alone is
+/// unreadable; someone who can read all of this user's files can read the
+/// key too.
+pub fn store_key(key_store: &Path) -> Result<zeroize::Zeroizing<[u8; 32]>, String> {
+    let read = |text: &str| {
+        heimdall_proto::from_b64(text.trim())
+            .and_then(|k| <[u8; 32]>::try_from(k).ok())
+            .map(zeroize::Zeroizing::new)
+            .ok_or_else(|| "the key kept for this device's key store is not a key".to_string())
+    };
+    let file = store_key_file(key_store);
+    let mut entry = store_key_entry(key_store);
+    if let Some(name) = &entry {
+        match keyring::Entry::new(SERVICE, name).and_then(|e| e.get_password()) {
+            Ok(text) => return read(&text),
+            Err(keyring::Error::NoEntry) => {}
+            Err(e) if file_fallback(&e) => entry = None,
+            // There is a key, but it would not open: a new one would not
+            // open the key store either.
+            Err(e) => {
+                return Err(format!(
+                    "the key of this device's key store would not open: {e}"
+                ));
+            }
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(&file) {
+        return read(&text);
+    }
+    let key = zeroize::Zeroizing::new(heimdall_e2ee::RoomKey::random().to_bytes());
+    let text = zeroize::Zeroizing::new(heimdall_proto::to_b64(&*key));
+    if let Some(name) = &entry {
+        match keyring::Entry::new(SERVICE, name).and_then(|e| e.set_password(&text)) {
+            Ok(()) => return Ok(key),
+            Err(e) => {
+                tracing::info!("no credential store ({e}); keeping the key store's key in a file")
+            }
+        }
+    }
+    write_private(&file, &text).map_err(|e| format!("could not keep the key store's key: {e}"))?;
+    Ok(key)
+}
+
+/// Forgets a key store's key, as logging out for good does.
+pub fn forget_store_key(key_store: &Path) {
+    let _ = std::fs::remove_file(store_key_file(key_store));
+    if let Some(name) = store_key_entry(key_store)
+        && let Ok(entry) = keyring::Entry::new(SERVICE, &name)
+    {
+        let _ = entry.delete_credential();
+    }
+}
+
+/// The file a key store's key is kept in when it is not in the
+/// credential store: beside the key store.
+fn store_key_file(key_store: &Path) -> PathBuf {
+    let mut name = key_store.file_name().unwrap_or_default().to_os_string();
+    name.push(".key");
+    key_store.with_file_name(name)
+}
+
+/// The credential store entry for a key store's key: only for a key
+/// store in the app's own data folder, and not for a portable copy.
+fn store_key_entry(key_store: &Path) -> Option<String> {
+    if portable_dir().is_some() {
+        return None;
+    }
+    let dir = data_dir()?.join("keys");
+    if key_store.parent() != Some(dir.as_path()) {
+        return None;
+    }
+    Some(format!("key store {}", key_store.file_name()?.to_str()?))
+}
+
 /// The files of a key store, after its `.db` name: the database, its
 /// journal, and the history kept next to it (see `history::path_for`).
 const KEY_STORE_FILES: &[&str] = &[
     "",
+    ".key",
     "-wal",
     "-shm",
     ".history",
@@ -605,6 +690,32 @@ fn is_local_host(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_store_outside_the_data_folder_keeps_its_key_in_a_file_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("kim.db");
+        assert_eq!(store_key_entry(&store), None, "not in the credential store");
+        let key = store_key(&store).unwrap();
+        let file = store_key_file(&store);
+        assert_eq!(file, dir.path().join("kim.db.key"));
+        assert!(file.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // The same key the next time, and another store has its own.
+        assert_eq!(*store_key(&store).unwrap(), *key);
+        assert_ne!(*store_key(&dir.path().join("sam.db")).unwrap(), *key);
+        // Logging out for good deletes it; a damaged file is not replaced
+        // by a new key, which would not open the key store.
+        forget_store_key(&store);
+        assert!(!file.exists());
+        std::fs::write(&file, "not a key").unwrap();
+        assert!(store_key(&store).is_err());
+    }
 
     #[test]
     fn every_kind_of_link_is_read_from_pasted_text() {

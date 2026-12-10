@@ -3,6 +3,7 @@
 
 use std::io::stdout;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,7 @@ use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::execute;
 use heimdall_core::control::{self, Hub, Remote};
 use heimdall_core::engine::{self, Command, CommandSender, Event, Handle, Login, Refusal, Secret};
-use heimdall_core::oauth::{self, BrowserLogin};
+use heimdall_core::oauth::{self, DeviceLogin};
 use heimdall_core::terminal::Saved;
 use heimdall_core::{links, logs, sounds};
 use heimdall_proto::ClientMessage;
@@ -65,11 +66,11 @@ enum Msg {
     Engine(u64, Event),
     /// Time to try the saved login again, for the session that ended.
     Retry(u64),
-    /// Logging in through the web page, for the try numbered: ready for
-    /// its code, or not, saying why.
-    Browser(u64, Box<Result<BrowserLogin, String>>),
-    /// The address and the login token the code was traded for, or why
-    /// not.
+    /// Logging in through the web page, for the try numbered: where to
+    /// approve it and the code to type there (address, code, minutes), or
+    /// why not.
+    Browser(u64, Result<(String, String, u64), String>),
+    /// The address and the login token the approval brought, or why not.
     BrowserToken(u64, Result<(String, String), String>),
 }
 
@@ -149,10 +150,10 @@ struct App {
     /// which address.
     retry: Duration,
     retry_address: Option<String>,
-    /// Logging in through the web page: which try is current, and the one
-    /// waiting for its code, with the address.
+    /// Logging in through the web page: which try is current, and what
+    /// gives the one waiting for approval up.
     browser_try: u64,
-    browser: Option<(String, BrowserLogin)>,
+    browser: Option<Arc<AtomicBool>>,
     done: bool,
 }
 
@@ -418,15 +419,13 @@ impl App {
             Msg::Browser(n, result) => {
                 // Not if the user has gone on to something else meanwhile.
                 if n == self.browser_try && self.model.login.mode == LoginMode::Browser {
-                    match *result {
-                        Ok(login) => {
+                    match result {
+                        Ok((url, code, minutes)) => {
                             // With a desktop, the browser is opened too;
                             // the address is always shown, to open on
                             // another device.
-                            let opened = has_display() && webbrowser::open(&login.url).is_ok();
-                            self.model.browser_ready(&login.url, opened);
-                            let address = self.model.login.address.text.trim().to_string();
-                            self.browser = Some((address, login));
+                            let opened = has_display() && webbrowser::open(&url).is_ok();
+                            self.model.browser_ready(&url, &code, minutes, opened);
                         }
                         Err(why) => self.model.browser_failed(&why),
                     }
@@ -636,7 +635,9 @@ impl App {
             ),
             Action::BrowserStart { address } => {
                 self.browser_try += 1;
-                self.browser = None;
+                if let Some(cancel) = self.browser.take() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
                 let (tx, n) = (self.tx.clone(), self.browser_try);
                 let server = self
                     .args
@@ -647,30 +648,36 @@ impl App {
                 let name = format!("{} (terminal)", links::device_label());
                 // Finding the server takes a moment: not on this thread,
                 // which draws the screen.
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.browser = Some(cancel.clone());
                 std::thread::spawn(move || {
-                    let started = BrowserLogin::start(&server, &address, &name)
-                        .map_err(|e| browser_error(&e));
-                    let _ = tx.send(Msg::Browser(n, Box::new(started)));
+                    let login = match DeviceLogin::start(&server, &address, &name) {
+                        Ok(login) => login,
+                        Err(e) => {
+                            let _ = tx.send(Msg::Browser(n, Err(browser_error(&e))));
+                            return;
+                        }
+                    };
+                    let shown = (
+                        login.verification_uri.clone(),
+                        login.user_code.clone(),
+                        login.expires_in.as_secs().div_ceil(60),
+                    );
+                    let _ = tx.send(Msg::Browser(n, Ok(shown)));
+                    let token = login
+                        .finish(&cancel)
+                        .map(|token| (address, token))
+                        .map_err(|e| format!("{e:#}."));
+                    if !cancel.load(Ordering::Relaxed) {
+                        let _ = tx.send(Msg::BrowserToken(n, token));
+                    }
                 });
             }
-            Action::BrowserFinish { code } => match self.browser.take() {
-                Some((address, login)) => {
-                    let (tx, n) = (self.tx.clone(), self.browser_try);
-                    std::thread::spawn(move || {
-                        let token = login
-                            .finish(&code)
-                            .map(|token| (address, token))
-                            .map_err(|e| format!("{e:#}."));
-                        let _ = tx.send(Msg::BrowserToken(n, token));
-                    });
-                }
-                None => self
-                    .model
-                    .browser_failed("The web page is not ready yet: wait for its address."),
-            },
             Action::BrowserCancel => {
                 self.browser_try += 1;
-                self.browser = None;
+                if let Some(cancel) = self.browser.take() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
             }
             Action::Relogin => {
                 let was_hosted = matches!(self.link, Link::Hosted(_));

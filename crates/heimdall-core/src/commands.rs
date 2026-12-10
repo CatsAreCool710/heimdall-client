@@ -5,7 +5,7 @@ use crate::engine::{Command, InvitationInfo, Moderate, describe_status};
 use heimdall_proto::moderation::Domains;
 use heimdall_proto::{
     AdminRequest, Availability, ChannelInfo, ClientMessage, ContactInfo, DeviceInfo, InviteInfo,
-    InviteRequest, Retention, SignupMode, Status, Target, is_echo,
+    InviteRequest, Retention, SecurityEvent, SecurityRequest, SignupMode, Status, Target, is_echo,
 };
 
 /// A row of the conversation list.
@@ -106,6 +106,120 @@ pub enum Input {
     Say(String),
 }
 
+/// The account commands about logging in safely: second factors, and
+/// approving a browser's login. `sub` is the word after `account`.
+fn account_security(sub: &str, args: &str) -> Input {
+    let security = |request: SecurityRequest| {
+        Input::Engine(Command::Send(ClientMessage::Security { request }))
+    };
+    let code: String = args.split_whitespace().collect::<Vec<_>>().join("");
+    let (word, rest) = split_word(args);
+    match sub {
+        "code" if code.is_empty() => Input::Say(
+            "Type account code followed by the code from your authenticator app, or a backup code."
+                .into(),
+        ),
+        "code" => Input::Engine(Command::SecondFactor(code.into())),
+        "security" | "passkeys" => security(SecurityRequest::Status),
+        "totp" => match word.as_str() {
+            "on" | "start" => security(SecurityRequest::TotpStart),
+            "confirm" if !rest.trim().is_empty() => security(SecurityRequest::TotpConfirm {
+                code: rest.split_whitespace().collect(),
+            }),
+            "off" if !rest.trim().is_empty() => security(SecurityRequest::TotpOff {
+                code: rest.split_whitespace().collect(),
+            }),
+            "confirm" => Input::Say(
+                "Type account totp confirm followed by the code your authenticator app shows."
+                    .into(),
+            ),
+            "off" => Input::Say(
+                "Type account totp off followed by a code from your authenticator app, or a backup code."
+                    .into(),
+            ),
+            _ => Input::Say(
+                "Type account totp on to set up an authenticator app, account totp confirm CODE to finish, or account totp off CODE to turn it off."
+                    .into(),
+            ),
+        },
+        "backup-codes" if code.is_empty() => Input::Say(
+            "Type account backup-codes followed by a code from your authenticator app or a backup code: the new codes replace the old ones."
+                .into(),
+        ),
+        "backup-codes" => security(SecurityRequest::NewBackupCodes { code }),
+        "passkey" => match (word.as_str(), rest.trim().parse::<i64>()) {
+            ("remove", Ok(id)) => Input::Confirm(
+                Command::Send(ClientMessage::Security {
+                    request: SecurityRequest::RemovePasskey { id },
+                }),
+                format!("Remove passkey {id}? It will no longer log you in."),
+            ),
+            _ => Input::Say(
+                "Type account passkey remove followed by the passkey's number from account passkeys. Passkeys are added on the account web page."
+                    .into(),
+            ),
+        },
+        "approve" if code.is_empty() => Input::Say(
+            "Type account approve followed by the code the browser's login page shows.".into(),
+        ),
+        _ => security(SecurityRequest::ApproveBrowser { code }),
+    }
+}
+
+/// What an answer about the account's second factors says, for a terminal.
+pub fn security_lines(event: &SecurityEvent) -> String {
+    let domain_time = crate::engine::describe_time;
+    match event {
+        SecurityEvent::Status { status } => {
+            let mut lines = vec![if status.totp {
+                "Authenticator app: on. account totp off CODE turns it off.".to_string()
+            } else {
+                "Authenticator app: off. account totp on sets one up.".to_string()
+            }];
+            if status.passkeys.is_empty() {
+                lines.push("Passkeys: none. Add one on the account web page.".into());
+            } else {
+                lines.push(format!("Passkeys: {}.", status.passkeys.len()));
+                for p in &status.passkeys {
+                    let used = p
+                        .last_used_at
+                        .map(|t| format!(", last used {}", domain_time(t)))
+                        .unwrap_or_default();
+                    lines.push(format!(
+                        "  {}. {}, added {}{used}.",
+                        p.id,
+                        crate::engine::printable(&p.name),
+                        domain_time(p.created_at)
+                    ));
+                }
+                lines.push("account passkey remove N removes number N.".into());
+            }
+            if status.second_factor() {
+                lines.push(format!(
+                    "Backup codes left: {}. account backup-codes CODE makes new ones.",
+                    status.backup_codes_left
+                ));
+            }
+            lines.join("\n")
+        }
+        SecurityEvent::TotpSetup { secret, uri } => format!(
+            "Add Heimdall to your authenticator app with this secret (time-based, 6 digits, every 30 seconds):\n{}\nOr open this link with the app: {}\nThen type account totp confirm followed by the code the app shows. Until then nothing changes.",
+            crate::engine::printable(secret),
+            crate::engine::printable(uri)
+        ),
+        SecurityEvent::BackupCodes { codes } => format!(
+            "Your backup codes. Each logs you in once if you lose your authenticator app or passkeys. Keep them somewhere safe and private; older ones no longer work:\n{}",
+            codes
+                .iter()
+                .map(String::as_str)
+                .map(crate::engine::printable)
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+        SecurityEvent::BrowserApproved => "The browser is logged in as you.".into(),
+    }
+}
+
 /// What a line is read against.
 pub struct Context<'a> {
     pub items: &'a [Item],
@@ -123,6 +237,7 @@ Channels: channel create NAME, or channel create private NAME for an invite-only
 Contacts: contact add ADDRESS, contact remove [NAME], contact words [NAME] shows the safety words, contact verify [NAME], contact unverify [NAME], contact accept [NAME] takes their new keys.
 History: history [NAME] shows what this device kept. history clear [NAME], or history clear all, deletes it from this device. history keep [NAME] DAYS HOURS sets how long the server keeps a conversation's messages and voice; history keep [NAME] off keeps none.
 Account: account devices lists the devices that stay logged in as you; account forget-device N logs out number N. account password changes your password and logs out your other devices. account paste asks for a Heimdall link (not shown) and opens it. account link CODE links a new device. account recovery makes a new recovery key. account recover WORDS restores keys on an unlinked device. account startover makes new keys on an unlinked device. account changekeys shuts out every other device. account login after a disconnect. account logout forgets this computer's login and keys, after asking.
+  account security shows your second factors. account totp on sets up an authenticator app; account totp confirm CODE finishes; account totp off CODE turns it off. account backup-codes CODE makes new backup codes. account passkeys lists passkeys; account passkey remove N removes one. account code CODE answers a login that asks for a code. account approve CODE logs in a browser that shows that code.
 Channel admins: channel limit SECONDS, kick NAME, ban NAME, unban NAME, admin NAME, unadmin NAME, servers open, servers allow DOMAIN..., servers block DOMAIN..., keep DAYS HOURS or keep off, private makes it invite-only, public makes it public; each can end with in CHANNEL. channel welcome TEXT or welcome off sets the chosen channel's welcome message.
 Invitations: server invite create makes a code that lets one person sign up, even when sign-ups are closed; admins may add how many people and how many days, as in server invite create 5 30. server invite list lists those waiting; server invite revoke ID withdraws one. Members may make them only if the server allows it.
 Server admins: server shows sign-ups and accounts. server signups closed, approval or open. server approve NAME, reject NAME, disable NAME, enable NAME. server announce TEXT tells everyone. server motd TEXT sets the message of the day; server motd off clears it.
@@ -189,6 +304,10 @@ pub fn parse(line: &str, ctx: &Context) -> Input {
             | "password" | "devices" | "forget-device" | "paste",
         ) => sub.as_str(),
         ("account", "passwd") => "password",
+        (
+            "account",
+            "code" | "security" | "totp" | "backup-codes" | "passkeys" | "passkey" | "approve",
+        ) => return account_security(&sub, args),
         ("account", "forget") => "forget-device",
         ("server", "invite" | "invites") => return server_invite(args),
         ("server", "" | "show" | "info") => "admin",
@@ -1168,6 +1287,51 @@ mod tests {
             Input::ForgetDevice(2)
         ));
         assert!(matches!(parse("account forget-device x"), Input::Say(_)));
+        let security = |line: &str| match parse(line) {
+            Input::Engine(Command::Send(ClientMessage::Security { request })) => Some(request),
+            Input::Confirm(Command::Send(ClientMessage::Security { request }), _) => Some(request),
+            _ => None,
+        };
+        assert_eq!(security("account security"), Some(SecurityRequest::Status));
+        assert_eq!(
+            security("account totp on"),
+            Some(SecurityRequest::TotpStart)
+        );
+        assert_eq!(
+            security("account totp confirm 123 456"),
+            Some(SecurityRequest::TotpConfirm {
+                code: "123456".into()
+            })
+        );
+        assert_eq!(
+            security("account totp off abcd-efgh"),
+            Some(SecurityRequest::TotpOff {
+                code: "abcd-efgh".into()
+            })
+        );
+        assert!(matches!(parse("account totp off"), Input::Say(_)));
+        assert_eq!(
+            security("account backup-codes 123456"),
+            Some(SecurityRequest::NewBackupCodes {
+                code: "123456".into()
+            })
+        );
+        assert_eq!(
+            security("account passkey remove 3"),
+            Some(SecurityRequest::RemovePasskey { id: 3 })
+        );
+        assert!(matches!(parse("account passkey remove x"), Input::Say(_)));
+        assert_eq!(
+            security("account approve bcdf-ghjk"),
+            Some(SecurityRequest::ApproveBrowser {
+                code: "bcdf-ghjk".into()
+            })
+        );
+        assert!(matches!(
+            parse("account code 123 456"),
+            Input::Engine(Command::SecondFactor(c)) if c.0 == "123456"
+        ));
+        assert!(matches!(parse("account code"), Input::Say(_)));
         let invite = |line: &str| match parse(line) {
             Input::Engine(Command::Send(ClientMessage::Invite { request })) => Some(request),
             _ => None,

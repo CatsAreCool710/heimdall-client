@@ -27,8 +27,8 @@ use heimdall_proto::{
     AccountInfo, AudioDown, AudioUp, Availability, ChannelInfo, ClientMessage, ContactInfo,
     DEFAULT_PORT, DeviceCert, DeviceInfo, ECHO, IdentityInfo, InboxItem, InviteInfo,
     MAX_STATUS_MESSAGE, PROTOCOL_VERSION, PendingSignup, Retention, RoomCommit, RoomEvent,
-    RoomRequest, ServerMessage, SignupMode, Status, Target, address_key, is_echo, name_key,
-    same_address,
+    RoomRequest, SecurityEvent, ServerMessage, SignupMode, Status, Target, address_key, is_echo,
+    same_address, user_key,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -114,14 +114,30 @@ pub fn parse_login_link(link: &str) -> Option<LoginLink> {
         server: get("server").unwrap_or_default(),
         token: get("token")?,
     };
-    if link.token.is_empty()
-        || !(link.server.is_empty()
-            || link.server.starts_with("wss://")
-            || link.server.starts_with("ws://"))
-    {
+    if link.token.is_empty() || !(link.server.is_empty() || link_server_ok(&link.server)) {
         return None;
     }
     Some(link)
+}
+
+/// Whether a login link may send the app to `server`: over TLS (wss://),
+/// or unencrypted (ws://) only to this computer. A link is a click away
+/// from anyone, so it must not send the app's login in the clear across
+/// a network.
+fn link_server_ok(server: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(server) else {
+        return false;
+    };
+    match url.scheme() {
+        "wss" => url.host_str().is_some(),
+        // The parser writes addresses one way: 127.1 comes out as
+        // 127.0.0.1, and IPv6 ones in brackets.
+        "ws" => matches!(
+            url.host_str().map(str::to_ascii_lowercase).as_deref(),
+            Some("localhost" | "127.0.0.1" | "[::1]")
+        ),
+        _ => false,
+    }
 }
 
 /// The web page for an account, on the host the app connects to:
@@ -292,6 +308,30 @@ pub(crate) async fn find_server(
     Ok(doc.websocket)
 }
 
+/// Text that must not show in logs, such as a password or a login code:
+/// its debug output is only its length.
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Hidden(pub String);
+
+impl std::fmt::Debug for Hidden {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Hidden({} characters)", self.0.chars().count())
+    }
+}
+
+impl From<String> for Hidden {
+    fn from(text: String) -> Self {
+        Hidden(text)
+    }
+}
+
+impl From<&str> for Hidden {
+    fn from(text: &str) -> Self {
+        Hidden(text.to_string())
+    }
+}
+
 /// From the UI to the engine.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Command {
@@ -403,6 +443,17 @@ pub enum Command {
     /// logs out for good: this device's keys are deleted when the session
     /// ends.
     Send(ClientMessage),
+    /// The code [`Event::SecondFactorNeeded`] asked for: one from the
+    /// authenticator app, or a backup code. [`Command::Quit`] gives the
+    /// login up instead.
+    SecondFactor(Hidden),
+    /// Change the account's password, proving the current one. Both stay
+    /// on this device (the change is an OPAQUE login and registration);
+    /// [`Event::PasswordChanged`] follows, or a message saying why not.
+    ChangePassword {
+        current: Hidden,
+        new: Hidden,
+    },
     /// Gives this session's login back to the server, keeping this
     /// device's keys: for a session that was not to be remembered, on
     /// leaving. The keys are shared with remembered sessions of the account
@@ -506,8 +557,13 @@ pub enum Event {
     RecoveryKey { words: Vec<String> },
     /// A new device of the account waits to be linked: ask for its code.
     LinkRequested,
-    /// The words to compare with a contact, by voice or in person.
-    SafetyWords { contact: String, words: Vec<String> },
+    /// The words to compare with a contact, by voice or in person: two
+    /// rows of words, one for each of the two accounts, in the same order
+    /// on both sides.
+    SafetyWords {
+        contact: String,
+        words: Vec<SafetyRow>,
+    },
     /// A contact's keys changed. If they were verified, their audio is held
     /// until [`Command::AcceptKeys`].
     KeysChanged { contact: String, verified: bool },
@@ -549,6 +605,17 @@ pub enum Event {
     /// This account's password was changed from here. Other devices are
     /// logged out; a new device token comes as [`Event::DeviceToken`].
     PasswordChanged,
+    /// The password was right, and the account has a second factor on:
+    /// ask for a code and answer with [`Command::SecondFactor`]. `totp`
+    /// says an authenticator app is on (else only backup codes work, as
+    /// for an account with passkeys alone, which can also log in through
+    /// the browser). `problem` says what was wrong with the code before.
+    SecondFactorNeeded { totp: bool, problem: Option<String> },
+    /// An answer about the account's second factors, to a
+    /// [`ClientMessage::Security`] request sent with [`Command::Send`]. A
+    /// new authenticator app's secret and backup codes come here only, so
+    /// they are shown, not spoken into the activity log.
+    Security(SecurityEvent),
     /// The account's devices that stay logged in, newest first.
     Devices(Vec<DeviceInfo>),
     /// A server invitation was made: `code` and `link` are shown this once.
@@ -849,6 +916,29 @@ struct Incoming {
     failed: u32,
 }
 
+/// One account's row of safety words ([`Event::SafetyWords`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SafetyRow {
+    /// Whose keys the words stand for: an address.
+    pub address: String,
+    /// Whether that is this account.
+    pub own: bool,
+    pub words: Vec<String>,
+}
+
+impl SafetyRow {
+    /// The row as one line to show or speak: whose keys it stands for,
+    /// then its words.
+    pub fn line(&self) -> String {
+        let whose = if self.own {
+            format!("{} (you)", self.address)
+        } else {
+            self.address.clone()
+        };
+        format!("{whose}: {}", self.words.join(" "))
+    }
+}
+
 /// What members post to a room, sealed with its group's keys.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -864,19 +954,15 @@ enum Note {
     /// Sent with a request to talk, so listeners know who it is. `turn`
     /// is the turn's random id: its audio opens only with it.
     Talk { turn: String },
-    /// A text message, sealed with the room's text keys. `id` is a UUID
+    /// A text message, sent as an MLS application message. `id` is a UUID
     /// (version 7), so a copy that comes twice shows once.
     Text { id: String, body: String },
     /// Get the others' attention.
     Nudge,
-    /// Delete a message or turn (`id`, its own id) for everyone: sent by
-    /// its sender, or by a channel admin with `admin`, a signature with the
-    /// channel's admin key. The server's word alone deletes nothing here.
-    Remove {
-        id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        admin: Option<String>,
-    },
+    /// Delete a message or turn (`id`, its own id) for everyone: sent, as
+    /// a text message is, by its sender or by one of the channel's admins.
+    /// The server's word alone deletes nothing here.
+    Remove { id: String },
 }
 
 /// A note as sealed: its body, stamped with the time, and the sending
@@ -923,14 +1009,17 @@ struct Vault {
     /// can be told from the newest.
     #[serde(default)]
     counter: u64,
-    /// Admin keys of channels we are an admin of, by channel (lower case),
-    /// base64.
+    /// The admins trusted for each channel, by channel (as
+    /// [`heimdall_proto::channel_key`] folds its name): the newest roster
+    /// of its chain this account accepted, the first seen or one that
+    /// follows from it.
     #[serde(default)]
-    admin_keys: std::collections::BTreeMap<String, String>,
-    /// The admin key trusted for each channel, public, base64: the first
-    /// seen, or one it handed over to since.
+    channel_rosters: std::collections::BTreeMap<String, moderation::TrustedRoster>,
+    /// The newest version seen of the signed device lists of this account
+    /// and of its contacts, by address: an older list is never taken, on
+    /// any device or after a restart.
     #[serde(default)]
-    channel_keys: std::collections::BTreeMap<String, String>,
+    device_lists: std::collections::BTreeMap<String, u64>,
     /// Contacts taken off the list, by us or by them: the keys trusted for
     /// them, so adding them again, or an invitation from them, with other
     /// keys counts as their keys changing rather than someone new.
@@ -1058,6 +1147,9 @@ struct Room {
     /// Times someone took this device out of the group; after a few, stop
     /// joining again until the next session.
     removals: u32,
+    /// The room was told we are here, with our status, since it was last
+    /// found to hold only members who check out.
+    announced: bool,
     /// [`Event::Secured`] was sent and our presence posted.
     secured: bool,
     /// The user heard about a failure already.
@@ -1068,7 +1160,7 @@ struct Room {
     clean: bool,
     /// The longest turn here, in seconds; 0 for none known.
     talk_limit: u32,
-    /// For a channel: its admin key and rules.
+    /// For a channel: its admins and rules.
     channel: Option<moderation::ChannelInfo>,
     /// How long the server keeps its history, and its newest number there.
     retention: Retention,
@@ -1096,7 +1188,28 @@ impl Room {
 struct Listing {
     name: String,
     identity: Option<IdentityInfo>,
+    /// The devices that are the account's: certified by its identity key
+    /// and on its newest signed device list.
     devices: Vec<DeviceCert>,
+}
+
+/// How long a device goes before it renews its own keys in a group, so
+/// that keys stolen from it once stop opening what is said later.
+const RENEW_EVERY: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// A device also renews its keys in a room after sending this many
+/// messages and turns there.
+const RENEW_AFTER_SENDING: u32 = 100;
+
+/// How often the rooms are checked for keys due to be renewed.
+const RENEW_CHECK: Duration = Duration::from_secs(600);
+
+/// Whether a device's keys in a room are due to be renewed: `age` since it
+/// last renewed them (or joined), `sent` messages and turns since, and
+/// `spread`, a part of the period that differs per device so that a
+/// room's devices do not all renew at the same moment.
+fn renew_due(age: Duration, sent: u32, spread: Duration) -> bool {
+    sent >= RENEW_AFTER_SENDING || age >= RENEW_EVERY + spread
 }
 
 /// Turned-away changes to try again before giving up.
@@ -1135,7 +1248,13 @@ struct Policy {
 }
 
 impl Policy {
-    fn keep(&self, m: &Member) -> bool {
+    /// Whether `m` belongs in the group by what every member can check
+    /// for itself: the directory, the account's signed device list, the
+    /// channel's signed rules, and whose room it is. Members who do not
+    /// are taken out. Nothing only this account knows counts here, so
+    /// that honest members come to the same answer and do not take each
+    /// other's members out.
+    fn belongs(&self, m: &Member) -> bool {
         if m.address == self.me {
             return m.identity_key == self.my_key && self.my_devices.contains(&m.device);
         }
@@ -1148,11 +1267,6 @@ impl Policy {
         if self.refreshing.contains(&m.address) {
             return true;
         }
-        if let Some(pins) = self.pins.get(&m.address)
-            && !pins.contains(&m.identity_key)
-        {
-            return false;
-        }
         match self.directory.get(&m.address) {
             Some((key, devices)) => {
                 key.as_ref() == Some(&m.identity_key) && devices.contains(&m.device)
@@ -1161,6 +1275,21 @@ impl Policy {
             // the room is not clean meanwhile.
             None => true,
         }
+    }
+
+    /// Whether `m` is heard and sent to: it belongs, and for a contact
+    /// its identity key is one this account trusts for them. A contact
+    /// whose keys changed stays in the group, unheard, and nothing is sent
+    /// while they are in it, until the user accepts the new keys.
+    fn trusted(&self, m: &Member) -> bool {
+        if !self.belongs(m) {
+            return false;
+        }
+        m.address == self.me
+            || self
+                .pins
+                .get(&m.address)
+                .is_none_or(|pins| pins.contains(&m.identity_key))
     }
 
     /// Whether the directory has said who `m` is.
@@ -1230,10 +1359,35 @@ struct Session<'a, M: Mic, S: Speaker> {
     adding: HashSet<String>,
     /// Channel lookups: query to whether it was to create the channel.
     channel_asks: HashMap<String, bool>,
-    /// Admin keys of channels asked to be made, until the server answers.
-    creating: HashMap<String, heimdall_e2ee::ChannelAdmin>,
-    /// Invite-only channels asked for, by room: name, key and admin key.
-    creating_private: HashMap<String, (String, RoomKey, heimdall_e2ee::ChannelAdmin)>,
+    /// The first rosters of channels asked to be made, until the server
+    /// answers.
+    creating: HashMap<String, moderation::TrustedRoster>,
+    /// Invite-only channels asked for, by room: name, key and first roster.
+    creating_private: HashMap<String, (String, RoomKey, moderation::TrustedRoster)>,
+    /// This account's signed device list, as the server has it, checked.
+    device_list: Option<heimdall_proto::DeviceList>,
+    /// The version of the device list this device sent last.
+    list_sent: Option<u64>,
+    /// The newest version seen this session of other accounts' device
+    /// lists, by address; contacts' are in the vault as well.
+    list_versions: HashMap<String, u64>,
+    /// Accounts whose device list the server rolled back, said once.
+    list_warned: HashSet<String>,
+    /// Members taken out of a group by another account, waiting for the
+    /// directory's newest word on them before they are looked into.
+    removals: Vec<heimdall_e2ee::Removal>,
+    /// Removals nothing justified that the user was told about: by room
+    /// and who made them, once each.
+    removals_told: HashSet<(String, String)>,
+    /// When this device last renewed its keys in a room (seconds since
+    /// 1970), and what it sent there since.
+    renewed: HashMap<String, u64>,
+    renewed_unsaved: HashSet<String>,
+    sent_since: HashMap<String, u32>,
+    /// When to look again for rooms whose keys are due to be renewed.
+    renew_at: tokio::time::Instant,
+    /// See [`renew_due`]: this session's share of the spread.
+    renew_spread: Duration,
     /// Channels this device, as an admin, is moving to a new room, by room.
     moves: HashMap<String, channels::PendingMove>,
     /// Channel rule changes this device made that the server has not
@@ -1253,6 +1407,8 @@ struct Session<'a, M: Mic, S: Speaker> {
     recovering: Option<String>,
     /// See [`Policy::refreshing`].
     refreshing: HashSet<String>,
+    /// Accounts to look up again, and when: see [`Session::recheck_due`].
+    recheck: HashMap<String, tokio::time::Instant>,
     /// Logged out for good: delete the keys when the session ends.
     wipe: bool,
     /// Audio for turns not announced yet, with when it came.
@@ -1289,6 +1445,17 @@ struct Session<'a, M: Mic, S: Speaker> {
     own_frames: Vec<(u64, Vec<u8>)>,
     own_at: u64,
     own_started: Instant,
+    /// A password change waiting for the server's answer.
+    changing: Option<PasswordChange>,
+}
+
+/// A password change from this device, between its two steps: the OPAQUE
+/// login with the current password and the registration of the new one.
+struct PasswordChange {
+    login: heimdall_opaque::ClientLogin,
+    registration: heimdall_opaque::ClientRegistration,
+    current: String,
+    new: String,
 }
 
 /// Logs in and runs until the connection closes or the UI quits.
@@ -1308,7 +1475,7 @@ pub async fn run<M: Mic, S: Speaker>(
         }
     };
     tracing::info!("closed: {reason}");
-    let lost = reason != LOGGED_OUT;
+    let lost = reason != LOGGED_OUT && reason != LOGIN_CANCELLED;
     if lost {
         speaker.tone(Tone::ConnectionLost);
     }
@@ -1325,6 +1492,8 @@ const FLOOR_WAIT: Duration = Duration::from_secs(5);
 const TIME_WARNING: Duration = Duration::from_secs(5);
 /// What a session ended by quitting says.
 const LOGGED_OUT: &str = "Logged out.";
+/// What a login given up while it asked for a code says.
+const LOGIN_CANCELLED: &str = "Login cancelled.";
 /// How long audio may wait for its turn's start message.
 const EARLY_KEEP: Duration = Duration::from_secs(1);
 /// At most a second of it.
@@ -1340,6 +1509,216 @@ async fn sleep_until(at: Option<tokio::time::Instant>) {
     }
 }
 
+/// What every first message of a login carries besides the secret.
+struct Hello {
+    username: String,
+    device: Option<String>,
+    key_device: Option<String>,
+}
+
+/// The next frame from the server: `pending`, if a frame is waiting
+/// there, or the next one in.
+async fn next_frame(
+    pending: &mut Option<Frame>,
+    link: &mut transport::Link,
+) -> Option<Result<Frame, String>> {
+    if let Some(frame) = pending.take() {
+        return Some(Ok(frame));
+    }
+    link.recv().await
+}
+
+/// A frame as if the server had sent `message` as an error: how a login
+/// that fails on this side (a wrong password shows here, not on the
+/// server) ends the same way as one the server refuses.
+fn error_frame(message: &str) -> Frame {
+    Frame::Text(
+        ServerMessage::Error {
+            message: message.to_string(),
+        }
+        .to_json(),
+    )
+}
+
+/// "passwords need 8 characters" as a sentence.
+fn capitalize_sentence(text: &str) -> String {
+    let text = text.trim().trim_end_matches('.');
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect::<String>() + ".",
+        None => String::new(),
+    }
+}
+
+/// Turns an OPAQUE failure into words for the person.
+fn opaque_problem(e: heimdall_opaque::Error) -> String {
+    match e {
+        heimdall_opaque::Error::WrongPassword => "wrong username or password".into(),
+        heimdall_opaque::Error::Malformed => {
+            "the server's answer to the login was not valid; try again".into()
+        }
+        heimdall_opaque::Error::Internal(e) => format!("the login could not be worked out: {e}"),
+    }
+}
+
+/// The steps of a login before the session proper. A token is sent as it
+/// is. A password never leaves this device: the login is an OPAQUE
+/// exchange (the app runs Argon2 on the password, off the async threads),
+/// and an account with a second factor on is asked for a code
+/// ([`Event::SecondFactorNeeded`], answered with
+/// [`Command::SecondFactor`]). A sign-up registers the password the same
+/// way. The server's answer after these steps (a welcome, or why not),
+/// to handle as the session's first message; or, as `Err`, why the
+/// session ends at once.
+async fn login_steps(
+    link: &mut transport::Link,
+    hello: Hello,
+    secret: Secret,
+    commands: &mut UnboundedReceiver<Command>,
+    events: &mut (dyn FnMut(Event) + Send),
+) -> anyhow::Result<Result<Option<Frame>, String>> {
+    let Hello {
+        username,
+        device,
+        key_device,
+    } = hello;
+    // The next frame, or why the connection ended.
+    async fn next(link: &mut transport::Link) -> Result<Frame, String> {
+        match link.recv().await {
+            Some(Ok(frame)) => Ok(frame),
+            Some(Err(e)) => Err(format!("Connection lost: {e}")),
+            None => Err("The server closed the connection.".into()),
+        }
+    }
+    let send = |msg: ClientMessage| Frame::Text(msg.to_json());
+    match secret {
+        Secret::Token(token) => {
+            let first = ClientMessage::TokenLogin {
+                token,
+                protocol: PROTOCOL_VERSION,
+                device,
+                key_device,
+            };
+            link.send(send(first)).await?;
+            Ok(Ok(None))
+        }
+        Secret::Password(password) => {
+            let (client, request) = match heimdall_opaque::login_start(&password) {
+                Ok(started) => started,
+                Err(e) => return Ok(Ok(Some(error_frame(&opaque_problem(e))))),
+            };
+            let first = ClientMessage::LoginStart {
+                username,
+                request,
+                protocol: PROTOCOL_VERSION,
+                device,
+                key_device,
+            };
+            link.send(send(first)).await?;
+            let frame = match next(link).await {
+                Ok(frame) => frame,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            let response = match &frame {
+                Frame::Text(t) => match ServerMessage::from_json(t) {
+                    Ok(ServerMessage::LoginChallenge { response }) => response,
+                    _ => return Ok(Ok(Some(frame))),
+                },
+                Frame::Binary(_) => return Ok(Ok(Some(frame))),
+            };
+            let finished =
+                tokio::task::spawn_blocking(move || client.finish(&password, &response)).await?;
+            let finalization = match finished {
+                Ok(finalization) => finalization,
+                Err(e) => return Ok(Ok(Some(error_frame(&opaque_problem(e))))),
+            };
+            link.send(send(ClientMessage::LoginFinish { finalization }))
+                .await?;
+            // A welcome, or a code to give first.
+            loop {
+                let frame = match next(link).await {
+                    Ok(frame) => frame,
+                    Err(reason) => return Ok(Err(reason)),
+                };
+                let (totp, problem) = match &frame {
+                    Frame::Text(t) => match ServerMessage::from_json(t) {
+                        Ok(ServerMessage::SecondFactorNeeded { totp, problem }) => (totp, problem),
+                        _ => return Ok(Ok(Some(frame))),
+                    },
+                    Frame::Binary(_) => return Ok(Ok(Some(frame))),
+                };
+                events(Event::SecondFactorNeeded {
+                    totp,
+                    problem: problem.map(|p| one_line(&p, MAX_SERVER_TEXT)),
+                });
+                // Wait for the code, or for the server to give up.
+                let code = loop {
+                    tokio::select! {
+                        command = commands.recv() => match command {
+                            None | Some(Command::Quit) => return Ok(Err(LOGIN_CANCELLED.into())),
+                            Some(Command::SecondFactor(Hidden(code))) => break code,
+                            Some(other) => {
+                                tracing::info!(?other, "a command while logging in; ignored");
+                            }
+                        },
+                        frame = next(link) => match frame {
+                            Ok(frame) => return Ok(Ok(Some(frame))),
+                            Err(reason) => return Ok(Err(reason)),
+                        },
+                    }
+                };
+                link.send(send(ClientMessage::LoginCode {
+                    code: code.trim().to_string(),
+                }))
+                .await?;
+            }
+        }
+        Secret::Signup {
+            password,
+            invite,
+            note,
+        } => {
+            if let Err(problem) = heimdall_opaque::check_new_password(&password) {
+                return Ok(Ok(Some(error_frame(&problem))));
+            }
+            let (client, request) = match heimdall_opaque::register_start(&password) {
+                Ok(started) => started,
+                Err(e) => return Ok(Ok(Some(error_frame(&opaque_problem(e))))),
+            };
+            let first = ClientMessage::SignupStart {
+                username,
+                request,
+                protocol: PROTOCOL_VERSION,
+                invite: invite.filter(|i| !i.trim().is_empty()),
+                note,
+                device,
+                key_device,
+            };
+            link.send(send(first)).await?;
+            let frame = match next(link).await {
+                Ok(frame) => frame,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            let response = match &frame {
+                Frame::Text(t) => match ServerMessage::from_json(t) {
+                    Ok(ServerMessage::SignupChallenge { response }) => response,
+                    _ => return Ok(Ok(Some(frame))),
+                },
+                Frame::Binary(_) => return Ok(Ok(Some(frame))),
+            };
+            let finished =
+                tokio::task::spawn_blocking(move || client.finish(&password, &response)).await?;
+            let record = match finished {
+                Ok(record) => record,
+                Err(e) => return Ok(Ok(Some(error_frame(&opaque_problem(e))))),
+            };
+            link.send(send(ClientMessage::SignupFinish { record }))
+                .await?;
+            Ok(Ok(None))
+        }
+    }
+}
+
 async fn session<M: Mic, S: Speaker>(
     login: Login,
     mic: &M,
@@ -1351,7 +1730,23 @@ async fn session<M: Mic, S: Speaker>(
     let (url, quic, web) = connect_route(&login, events).await?;
     tracing::info!(key_store = ?login.key_store, username = %login.username, "opening keys");
     let key_store = login.key_store.clone();
-    let mut keys = match Device::open(key_store.as_deref()).await {
+    // The key store and the history are encrypted files (SQLCipher), with a
+    // key kept apart from them. A build that links plain SQLite would keep
+    // them in the clear, so it refuses instead.
+    let store_key = match &key_store {
+        Some(path) => {
+            if !heimdall_e2ee::cipher_available().await {
+                anyhow::bail!(
+                    "This copy of Heimdall was built without file encryption (SQLCipher), so it will not keep keys on this computer."
+                );
+            }
+            Some(crate::links::store_key(path).map_err(|e| {
+                anyhow::anyhow!("Could not open this device's encryption keys: {e}")
+            })?)
+        }
+        None => None,
+    };
+    let mut keys = match Device::open_with_key(key_store.as_deref(), store_key.as_deref()).await {
         Ok(keys) => keys,
         Err(e) if e.downcast_ref::<heimdall_e2ee::KeyStoreInUse>().is_some() => {
             anyhow::bail!(
@@ -1370,6 +1765,7 @@ async fn session<M: Mic, S: Speaker>(
     let (history, removal_key) = open_history(
         &mut keys,
         key_store.as_ref().map(|k| crate::history::path_for(k)),
+        store_key.as_deref(),
     )
     .await?;
     tracing::info!("connecting to {url}");
@@ -1380,35 +1776,16 @@ async fn session<M: Mic, S: Speaker>(
     let device = login.remember_as.clone();
     let key_device = Some(keys.id().to_string());
     let login_as = login.username.trim().to_string();
-    let first = match login.secret {
-        Secret::Password(password) => ClientMessage::Login {
-            username: login.username,
-            password,
-            protocol: PROTOCOL_VERSION,
-            device,
-            key_device,
-        },
-        Secret::Token(token) => ClientMessage::TokenLogin {
-            token,
-            protocol: PROTOCOL_VERSION,
-            device,
-            key_device,
-        },
-        Secret::Signup {
-            password,
-            invite,
-            note,
-        } => ClientMessage::Signup {
-            username: login.username,
-            password,
-            protocol: PROTOCOL_VERSION,
-            invite: invite.filter(|i| !i.trim().is_empty()),
-            note,
-            device,
-            key_device,
-        },
+    let hello = Hello {
+        username: login.username,
+        device,
+        key_device,
     };
-    link.send(Frame::Text(first.to_json())).await?;
+    // The server's answer after the login's own steps, handled first.
+    let mut pending = match login_steps(&mut link, hello, login.secret, commands, events).await? {
+        Ok(answer) => answer,
+        Err(reason) => return Ok(reason),
+    };
 
     let mut s = Session {
         url: url.clone(),
@@ -1451,6 +1828,23 @@ async fn session<M: Mic, S: Speaker>(
         channel_asks: HashMap::new(),
         creating: HashMap::new(),
         creating_private: HashMap::new(),
+        device_list: None,
+        list_sent: None,
+        list_versions: HashMap::new(),
+        list_warned: HashSet::new(),
+        removals: Vec::new(),
+        removals_told: HashSet::new(),
+        renewed: HashMap::new(),
+        renewed_unsaved: HashSet::new(),
+        sent_since: HashMap::new(),
+        renew_at: tokio::time::Instant::now() + Duration::from_secs(60),
+        renew_spread: Duration::from_secs(
+            u64::from(u32::from_be_bytes(
+                RoomKey::random().to_bytes()[..4]
+                    .try_into()
+                    .expect("four bytes"),
+            )) % (24 * 3600),
+        ),
         moves: HashMap::new(),
         pending_rules: HashMap::new(),
         solo: None,
@@ -1460,6 +1854,7 @@ async fn session<M: Mic, S: Speaker>(
         sent_vault: None,
         recovering: None,
         refreshing: HashSet::new(),
+        recheck: HashMap::new(),
         wipe: false,
         early: Vec::new(),
         turn: new_turn(),
@@ -1479,6 +1874,7 @@ async fn session<M: Mic, S: Speaker>(
         own_frames: Vec::new(),
         own_at: 0,
         own_started: Instant::now(),
+        changing: None,
     };
 
     // However the session ends (the server closing it after a log out, a
@@ -1488,6 +1884,8 @@ async fn session<M: Mic, S: Speaker>(
         let floor_deadline = s.floor_deadline();
         let warn_at = s.warn_at;
         let replay_at = s.replay_due();
+        let renew_at = s.renew_at;
+        let recheck_at = s.recheck.values().min().copied();
         let out = tokio::select! {
             _ = sleep_until(replay_at) => s.replay_tick(),
 
@@ -1502,7 +1900,11 @@ async fn session<M: Mic, S: Speaker>(
                 Vec::new()
             }
 
-            msg = link.recv() => {
+            _ = sleep_until(Some(renew_at)) => s.renew_keys().await?,
+
+            _ = sleep_until(recheck_at) => s.recheck_due(),
+
+            msg = next_frame(&mut pending, &mut link) => {
                 let msg = match msg {
                     Some(Ok(m)) => m,
                     Some(Err(e)) => return Ok(format!("Connection lost: {e}")),
@@ -1575,6 +1977,7 @@ async fn session<M: Mic, S: Speaker>(
             .context("Deleting this device's encryption keys")?;
         if let Some(key_store) = &key_store {
             crate::history::destroy(key_store).context("Deleting this device's history")?;
+            crate::links::forget_store_key(key_store);
         }
     }
     ended
@@ -1585,6 +1988,7 @@ async fn session<M: Mic, S: Speaker>(
 async fn open_history(
     keys: &mut Device,
     path: Option<PathBuf>,
+    file_key: Option<&[u8; 32]>,
 ) -> anyhow::Result<(History, zeroize::Zeroizing<[u8; 32]>)> {
     use chacha20poly1305::KeyInit;
     let key = match keys
@@ -1604,7 +2008,7 @@ async fn open_history(
             zeroize::Zeroizing::new(key)
         }
     };
-    let history = History::open(path, *key).await?;
+    let history = History::open(path, *key, file_key).await?;
     // Deletion tokens come from their own key, made from the history key.
     let removal = {
         use hmac::Mac;
@@ -1653,7 +2057,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     /// How to call someone: their contact name, the directory's spelling,
     /// or the start of their address.
     fn display(&self, address: &str) -> String {
-        let address = address.to_lowercase();
+        let address = self.contact_address(address);
         if let Some(c) = self
             .vault
             .contacts
@@ -1865,6 +2269,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         if first {
             out.extend(self.process_inbox());
             out.extend(self.lookup_contacts());
+            // The vault says how new the account's device list must be.
+            out.extend(self.publish_device_list(false));
         }
         Ok(out)
     }
@@ -1937,6 +2343,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     fetching: false,
                     failures: 0,
                     removals: 0,
+                    announced: false,
                     secured: false,
                     warned: false,
                     clean: false,
@@ -2034,7 +2441,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 .as_ref()
                 .map(|i| i.identity_key.clone())
                 .unwrap_or_default(),
-            my_devices: self.devices.iter().map(|d| d.device.clone()).collect(),
+            my_devices: self.my_devices(),
             contact,
             pins,
             refreshing: self.refreshing.clone(),
@@ -2053,14 +2460,28 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
     }
 
-    /// Takes members out of a room's group who should not be there.
+    /// Takes members out of a room's group who should not be there. Once
+    /// everyone in it checks out, what waited for that goes: telling the
+    /// room we are here, the welcome message sealed again, and a move.
     fn tidy(&mut self, id: &str) -> Vec<Out> {
-        let (out, clean) = self.tidy_room(id);
-        if let Some(r) = self.rooms.get_mut(id)
-            && r.clean != clean
-        {
+        let (mut out, clean) = self.tidy_room(id);
+        let Some(r) = self.rooms.get_mut(id) else {
+            return out;
+        };
+        let became = clean && !r.clean;
+        if r.clean != clean {
             tracing::debug!(room = %r.conversation_name(), clean, "room membership checked");
             r.clean = clean;
+        }
+        let greet = r.secured && !r.announced;
+        if self.room_clean(id) {
+            if greet {
+                out.extend(self.announce(id, None, true));
+            }
+            if became {
+                out.extend(self.check_welcome(id));
+                out.extend(self.try_move(id));
+            }
         }
         out
     }
@@ -2075,11 +2496,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             return (Vec::new(), false);
         };
         let policy = self.policy(id);
-        match self.keys.tidy(&key, &|m| policy.keep(m)) {
+        match self.keys.tidy(&key, &|m| policy.belongs(m)) {
             Ok(Some(c)) => (vec![Self::commit_message(id, c)], false),
             Ok(None) => {
                 let members = self.keys.members(id);
-                let clean = !members.is_empty() && members.iter().all(|m| policy.known(m));
+                let clean = !members.is_empty()
+                    && members.iter().all(|m| policy.known(m) && policy.trusted(m));
                 (Vec::new(), clean)
             }
             Err(e) => {
@@ -2089,7 +2511,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
     }
 
-    /// Whether audio may go to the room now: everyone in it checks out,
+    /// Whether anything sealed for the room may go to it now (audio,
+    /// text, notes, a channel's new key): everyone in it checks out,
     /// against the newest rules for a channel.
     fn room_clean(&self, id: &str) -> bool {
         self.rooms
@@ -2116,17 +2539,14 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         let conversation = r.conversation.clone();
         let mut out = Vec::new();
         if newly {
+            // Joined, or joined again: the room is told once it is clean.
+            if let Some(r) = self.rooms.get_mut(id) {
+                r.announced = false;
+            }
             self.emit(Event::Secured(conversation));
-            out.extend(self.announce(id, None, true));
             self.lists_changed();
             out.extend(self.catch_up(id));
         }
-        // The group may have moved on: the welcome message is sealed again,
-        // a move waiting for a member to be out goes, and one made can be
-        // read.
-        out.extend(self.check_welcome(id));
-        out.extend(self.try_move(id));
-        out.extend(self.check_moved(id));
         let members = self.keys.members(id);
         let unknown: HashSet<String> = members
             .iter()
@@ -2151,15 +2571,34 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             .map(|m| m.address.clone())
             .collect();
         for address in changed {
-            let recent = self
-                .looked_up
-                .get(&address)
-                .is_some_and(|at| at.elapsed() < RECHECK_AFTER);
-            if !recent && self.refreshing.insert(address.clone()) {
-                out.extend(self.lookup(&address, true));
+            let asked = self.looked_up.get(&address).map(|at| at.elapsed());
+            match asked {
+                // Asked a moment ago, perhaps just before their account
+                // changed: nobody is taken out on old news. They are kept,
+                // unheard, and looked up again shortly.
+                Some(age) if age < RECHECK_AFTER => {
+                    self.refreshing.insert(address.clone());
+                    self.recheck
+                        .insert(address, tokio::time::Instant::now() + (RECHECK_AFTER - age));
+                }
+                _ => {
+                    if self.refreshing.insert(address.clone()) {
+                        out.extend(self.lookup(&address, true));
+                    }
+                }
             }
         }
+        // Who is in the group is checked before anything is sealed for
+        // it: only then are we announced, is the welcome message sealed
+        // again, and does a move waiting for a member to be out go.
         out.extend(self.tidy(id));
+        if self.room_clean(id) {
+            out.extend(self.check_welcome(id));
+            out.extend(self.try_move(id));
+        }
+        // A move made by another admin can be read.
+        out.extend(self.check_moved(id));
+        out.extend(self.audit_removals());
         out
     }
 
@@ -2233,7 +2672,13 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             return Vec::new();
         }
         match self.keys.accepted(&id, epoch) {
-            Ok(()) => self.in_sync(&id),
+            Ok(()) => {
+                // Every commit of ours renews this device's keys.
+                self.renewed.insert(id.clone(), unix_now());
+                self.renewed_unsaved.insert(id.clone());
+                self.sent_since.remove(&id);
+                self.in_sync(&id)
+            }
             Err(_) => {
                 self.keys.forget(&id);
                 self.fetch(&id).into_iter().collect()
@@ -2289,7 +2734,184 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         };
         // Someone may have joined or left the group.
         self.lists_changed();
+        let mut out = out;
+        out.extend(self.audit_removals());
         out
+    }
+
+    /// Looks into members taken out of a group by another account's
+    /// device. This device has followed the commit already, as every
+    /// member does: a group whose members each decided for themselves
+    /// which commits to take would split for good. What it checks is
+    /// whether the removal was called for, from what every member can
+    /// see: the one taken out no longer belongs (see [`Policy::belongs`]),
+    /// or one of the channel's admins did it. If not, the user hears who
+    /// did it; the one taken out joins again by itself.
+    fn audit_removals(&mut self) -> Vec<Out> {
+        let mut out = Vec::new();
+        self.removals.extend(self.keys.take_removals());
+        let waiting = std::mem::take(&mut self.removals);
+        for removal in waiting {
+            if !self.rooms.contains_key(&removal.room) {
+                continue;
+            }
+            let target = removal.target.address.clone();
+            // The directory's newest word on them first: they may have
+            // dropped that device, or changed keys, a moment ago.
+            let fresh = target == self.address
+                || (self
+                    .looked_up
+                    .get(&target)
+                    .is_some_and(|at| at.elapsed() < RECHECK_AFTER)
+                    && self.directory.contains_key(&target)
+                    && !self.refreshing.contains(&target));
+            if !fresh {
+                if self.refreshing.insert(target.clone()) {
+                    out.extend(self.lookup(&target, true));
+                }
+                self.removals.push(removal);
+                continue;
+            }
+            let called_for = !self.policy(&removal.room).belongs(&removal.target)
+                || self
+                    .admin_keys(&removal.room)
+                    .contains(&removal.by.identity_key);
+            if called_for {
+                continue;
+            }
+            tracing::warn!(
+                room = %self.room_name(&removal.room),
+                by = %removal.by.address,
+                target = %target,
+                "a member was taken out of a group for no reason this device can see"
+            );
+            if self
+                .removals_told
+                .insert((removal.room.clone(), removal.by.address.clone()))
+            {
+                let name = self.room_name(&removal.room);
+                let by = self.display(&removal.by.address);
+                let who = if target == self.address {
+                    "one of your devices".to_string()
+                } else {
+                    self.display(&target)
+                };
+                self.say(format!(
+                    "{by} took {who} out of the encryption of {name}, though nothing says they should be out. They join again by themselves. If it keeps happening, an admin can ban {by}."
+                ));
+            }
+        }
+        // Not kept for ever if the directory never answers.
+        let over = self.removals.len().saturating_sub(64);
+        self.removals.drain(..over);
+        out
+    }
+
+    /// Looks up again the accounts whose members were kept, unheard,
+    /// because the directory had been asked about them only a moment
+    /// before they showed keys or a device it did not list.
+    fn recheck_due(&mut self) -> Vec<Out> {
+        let now = tokio::time::Instant::now();
+        let due: Vec<String> = self
+            .recheck
+            .iter()
+            .filter(|(_, at)| **at <= now)
+            .map(|(address, _)| address.clone())
+            .collect();
+        let mut out = Vec::new();
+        for address in due {
+            self.recheck.remove(&address);
+            self.refreshing.insert(address.clone());
+            out.extend(self.lookup(&address, true));
+        }
+        out
+    }
+
+    /// Renews this device's own keys in the rooms where they are due: an
+    /// MLS commit that changes nothing but this device's keys, so that
+    /// someone who copied its keys once cannot read what comes after.
+    async fn renew_keys(&mut self) -> anyhow::Result<Vec<Out>> {
+        self.renew_at = tokio::time::Instant::now() + RENEW_CHECK;
+        let mut out = Vec::new();
+        // Not in the middle of a turn: its frames are sealed for the epoch.
+        if !matches!(self.talk, Talk::Idle) {
+            return Ok(out);
+        }
+        // Commits of ours the server took since the last check renewed the
+        // keys: kept, so a restart does not forget when.
+        for id in std::mem::take(&mut self.renewed_unsaved) {
+            if let Some(at) = self.renewed.get(&id) {
+                self.keys
+                    .remember(&format!("renewed {id}"), &at.to_string())
+                    .await?;
+            }
+        }
+        let ids: Vec<String> = self
+            .rooms
+            .iter()
+            .filter(|(_, r)| r.secured && r.opened)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let now = unix_now();
+        for id in ids {
+            if !self.keys.is_ready(&id) || self.keys.is_waiting(&id) {
+                continue;
+            }
+            let last = match self.renewed.get(&id) {
+                Some(at) => *at,
+                None => {
+                    let name = format!("renewed {id}");
+                    let kept = self
+                        .keys
+                        .recall(&name)
+                        .await?
+                        .and_then(|at| at.parse::<u64>().ok());
+                    let at = match kept {
+                        Some(at) => at,
+                        None => {
+                            // Joining made new keys: counted from now.
+                            self.keys.remember(&name, &now.to_string()).await?;
+                            now
+                        }
+                    };
+                    self.renewed.insert(id.clone(), at);
+                    at
+                }
+            };
+            let sent = self.sent_since.get(&id).copied().unwrap_or(0);
+            let age = Duration::from_secs(now.saturating_sub(last));
+            if !renew_due(age, sent, self.renew_spread) {
+                continue;
+            }
+            let Some(key) = self.rooms.get(&id).map(|r| r.key.clone()) else {
+                continue;
+            };
+            match self.keys.update(&key) {
+                Ok(Some(c)) => {
+                    // Counted as renewed once the server takes the commit
+                    // (see `room_accepted`); if another change came first,
+                    // it is tried again at the next check.
+                    tracing::info!(room = %self.room_name(&id), "renewing this device's keys");
+                    out.push(Self::commit_message(&id, c));
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!("renewing keys: {e:#}"),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Counts something sent to a room, towards renewing this device's
+    /// keys there.
+    fn count_sent(&mut self, id: &str) {
+        let n = self.sent_since.entry(id.to_string()).or_default();
+        *n = n.saturating_add(1);
+        if *n >= RENEW_AFTER_SENDING {
+            // Soon, but not in the middle of what is being sent.
+            self.renew_at = self
+                .renew_at
+                .min(tokio::time::Instant::now() + Duration::from_secs(5));
+        }
     }
 
     // --- presence and notes -------------------------------------------------
@@ -2325,17 +2947,36 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         // Someone still in the group who should not be (banned, not the
         // contact, keys the directory does not know) is not heard or
         // listed, even while their removal is being refused.
-        if !self.policy(id).keep(&member) {
+        if !self.policy(id).trusted(&member) {
             tracing::warn!("a note from a member who should not be in the room");
+            // If they turn out to belong, what they said was missed: once
+            // everyone checks out, the room is asked who is there again.
+            if let Some(r) = self.rooms.get_mut(id) {
+                r.announced = false;
+            }
             return None;
         }
         Some((stamped.note, member))
     }
 
-    /// Tells a room, or one connection in it, that we are here.
+    /// Tells a room, or one connection in it, that we are here. Not
+    /// while someone in its group does not check out: the note says our
+    /// status, and is sealed for everyone in the group. It goes once they
+    /// are out (see [`Session::tidy`]).
     fn announce(&mut self, id: &str, to: Option<u32>, hello: bool) -> Option<Out> {
         if !self.keys.is_ready(id) {
             return None;
+        }
+        if !self.room_clean(id) {
+            if let Some(r) = self.rooms.get_mut(id) {
+                r.announced = false;
+            }
+            return None;
+        }
+        if to.is_none()
+            && let Some(r) = self.rooms.get_mut(id)
+        {
+            r.announced = true;
         }
         let note = Note::Presence {
             status: self.vault.status.clone(),
@@ -2403,7 +3044,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
 
     /// Asks the directory about an account, unless it was asked lately.
     fn lookup(&mut self, address: &str, force: bool) -> Option<Out> {
-        let address = address.to_lowercase();
+        let address = self.contact_address(address);
         if !force
             && self
                 .looked_up
@@ -2447,25 +3088,31 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         name: String,
         identity: Option<IdentityInfo>,
         devices: Vec<DeviceCert>,
+        device_list: Option<heimdall_proto::SignedDeviceList>,
     ) -> Vec<Out> {
         let address = self.contact_address(&name);
         self.refreshing.remove(&address);
+        self.looked_up.insert(address.clone(), Instant::now());
         let listing = Listing {
             name: name.clone(),
             identity: identity.filter(IdentityInfo::verify),
             devices,
         };
-        // Only certificates the account's key signed count.
+        let mut out = Vec::new();
+        // Only certificates the account's key signed count, and only for
+        // devices on the newest device list that key signed: the server
+        // cannot keep a device the account took off.
         let key = listing.identity.as_ref().map(|i| i.identity_key.clone());
+        let list = self.their_device_list(&address, key.as_deref(), device_list, &mut out);
         let devices = listing
             .devices
             .into_iter()
             .filter(|d| key.as_ref().is_some_and(|k| d.verify(k)) && d.address == address)
+            .filter(|d| list.as_ref().is_some_and(|l| l.has(&d.device, &d.key)))
             .collect();
         self.directory
             .insert(address.clone(), Listing { devices, ..listing });
 
-        let mut out = Vec::new();
         if self.adding.remove(&address) {
             out.extend(self.finish_add(&address));
         }
@@ -2476,12 +3123,185 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
         let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.invites)
             .into_iter()
-            .partition(|(_, i)| i.from.eq_ignore_ascii_case(&address));
+            .partition(|(_, i)| same_address(&i.from, &address));
         self.invites = rest;
         for (id, invite) in mine {
             out.extend(self.invitation(id, invite));
         }
         out.extend(self.tidy_all());
+        out.extend(self.audit_removals());
+        out
+    }
+
+    /// The devices of this account that are its own: on its signed device
+    /// list and certified. Before the list is known, the certified ones.
+    fn my_devices(&self) -> HashSet<String> {
+        self.devices
+            .iter()
+            .filter(|d| {
+                self.device_list
+                    .as_ref()
+                    .is_none_or(|l| l.has(&d.device, &d.key))
+            })
+            .map(|d| d.device.clone())
+            .collect()
+    }
+
+    /// Checks another account's signed device list as the directory gave
+    /// it: signed by their identity key, for their address, and not older
+    /// than one seen before (this session, or for a contact on any of this
+    /// account's devices). Gives the list to go by, or none: then none of
+    /// their devices counts.
+    fn their_device_list(
+        &mut self,
+        address: &str,
+        key: Option<&[u8]>,
+        list: Option<heimdall_proto::SignedDeviceList>,
+        out: &mut Vec<Out>,
+    ) -> Option<heimdall_proto::DeviceList> {
+        let list = list
+            .zip(key)
+            .and_then(|(list, key)| list.open(key))
+            .filter(|l| same_address(&l.address, address))?;
+        let seen = self
+            .list_versions
+            .get(address)
+            .copied()
+            .into_iter()
+            .chain(self.vault.device_lists.get(address).copied())
+            .max()
+            .unwrap_or(0);
+        if list.version < seen {
+            tracing::warn!(%address, version = list.version, seen, "a device list rolled back");
+            if self.list_warned.insert(address.to_string()) {
+                let who = self.display(address);
+                self.say(format!(
+                    "The server gave an older list of {who}'s devices than you have seen, perhaps to bring back a device they removed. Nothing goes to {who}'s devices until the newest list comes back."
+                ));
+            }
+            return None;
+        }
+        self.list_versions.insert(address.to_string(), list.version);
+        // A contact's is remembered for every device of this account.
+        let contact = self
+            .vault
+            .contacts
+            .iter()
+            .any(|c| self.contact_address(&c.name) == address);
+        if contact && self.vault.device_lists.get(address).copied().unwrap_or(0) < list.version {
+            let (address, version) = (address.to_string(), list.version);
+            out.extend(self.edit(move |v| {
+                let at = v.device_lists.entry(address.clone()).or_default();
+                *at = (*at).max(version);
+            }));
+        }
+        Some(list)
+    }
+
+    /// The server said what this account's devices are. Its signed device
+    /// list is taken if the account's key signed it and it is not older
+    /// than one seen; then this device makes sure the list is right.
+    fn own_devices(
+        &mut self,
+        devices: Vec<DeviceCert>,
+        list: Option<heimdall_proto::SignedDeviceList>,
+    ) -> Vec<Out> {
+        self.devices = devices;
+        let key = self.identity.as_ref().map(|i| i.identity_key.clone());
+        let list = list
+            .zip(key)
+            .and_then(|(list, key)| list.open(&key))
+            .filter(|l| same_address(&l.address, &self.address));
+        let seen = self
+            .device_list
+            .as_ref()
+            .map_or(0, |l| l.version)
+            .max(self.own_list_version());
+        match list {
+            Some(list) if list.version >= seen => self.device_list = Some(list),
+            Some(list) => {
+                tracing::warn!(
+                    version = list.version,
+                    seen,
+                    "the server gave an older list of this account's devices"
+                );
+            }
+            None => {}
+        }
+        self.publish_device_list(false)
+    }
+
+    /// The newest version of this account's device list the vault knows.
+    fn own_list_version(&self) -> u64 {
+        self.vault
+            .device_lists
+            .get(&self.address)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Signs and sends this account's device list if it is not as it
+    /// should be: the devices on the newest list that the server still
+    /// has certificates for, and this one. A device another one logged
+    /// out for good is not on the server's list any more, so it comes off
+    /// here; with `leaving`, this device comes off too. Other devices are
+    /// never added: each adds itself, so the server cannot bring one back.
+    fn publish_device_list(&mut self, leaving: bool) -> Vec<Out> {
+        let (Some(secret), Some(cert)) = (self.keys.secret().cloned(), self.keys.cert()) else {
+            return Vec::new();
+        };
+        // The vault says how new a list must be; our certificate must be
+        // with the server before the list names this device.
+        if !self.vault_loaded || !self.devices.contains(&cert) {
+            return Vec::new();
+        }
+        let seen = self.own_list_version();
+        // A list older than one this account has seen is the server
+        // handing an old one back: nothing is taken from it.
+        let current = self.device_list.clone().filter(|l| l.version >= seen);
+        let mut wanted: Vec<heimdall_proto::keys::DeviceEntry> = current
+            .iter()
+            .flat_map(|l| l.devices.iter().cloned())
+            .filter(|d| {
+                self.devices
+                    .iter()
+                    .any(|c| c.device == d.device && c.key == d.key)
+            })
+            .filter(|d| !(leaving && d.device == cert.device))
+            .collect();
+        if !leaving && !wanted.iter().any(|d| d.device == cert.device) {
+            wanted.push(heimdall_proto::keys::DeviceEntry {
+                device: cert.device.clone(),
+                key: cert.key.clone(),
+            });
+        }
+        let mut out = Vec::new();
+        if let Some(current) = &current
+            && current.devices == wanted
+        {
+            // As it should be. Remembered, so it cannot be rolled back.
+            if current.version > seen {
+                let (address, version) = (self.address.clone(), current.version);
+                out.extend(self.edit(move |v| {
+                    let at = v.device_lists.entry(address.clone()).or_default();
+                    *at = (*at).max(version);
+                }));
+            }
+            return out;
+        }
+        let version = current.as_ref().map_or(seen, |l| l.version.max(seen)) + 1;
+        if self.list_sent == Some(version) && !leaving {
+            return out;
+        }
+        self.list_sent = Some(version);
+        tracing::info!(
+            version,
+            devices = wanted.len(),
+            "signing this account's device list"
+        );
+        out.push(account(ClientMessage::SetDeviceList {
+            list: secret.sign_device_list(&self.address, version, wanted),
+        }));
         out
     }
 
@@ -2637,7 +3457,6 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             &identity,
             &room_key.to_bytes(),
             None,
-            None,
         ) {
             Ok(sealed) => sealed,
             Err(e) => {
@@ -2683,10 +3502,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         for item in std::mem::take(&mut self.inbox) {
             match secret.open_invite(&self.address, &item.data) {
                 Ok(invite)
-                    if invite
-                        .from
-                        .to_lowercase()
-                        .ends_with(&format!("@{}", self.domain)) =>
+                    if heimdall_proto::split_address(&invite.from)
+                        .1
+                        .is_some_and(|d| d.eq_ignore_ascii_case(&self.domain)) =>
                 {
                     out.extend(self.lookup(&invite.from, true));
                     self.invites.push((item.id, invite));
@@ -2706,7 +3524,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             tracing::warn!("an invitation too old to be real");
             return out;
         }
-        let address = invite.from.to_lowercase();
+        let address = self.contact_address(&invite.from);
         let Some(listing) = self.directory.get(&address) else {
             return out;
         };
@@ -2718,12 +3536,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             ));
             return out;
         }
-        if invite.admin.is_none() && invite.channel.is_some() {
+        if invite.channel.is_some() {
             out.extend(self.channel_invitation(&name, &invite));
-            return out;
-        }
-        if invite.admin.is_some() {
-            out.extend(self.admin_granted(&name, &invite));
             return out;
         }
         let Some(bytes) = invite.room_key() else {
@@ -2954,7 +3768,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     return;
                 }
                 // Late or repeated: datagrams can come out of order.
-                Err(heimdall_e2ee::OpenError::Replayed) => return,
+                Err(heimdall_e2ee::OpenError::Replayed | heimdall_e2ee::OpenError::Own) => return,
                 Err(heimdall_e2ee::OpenError::Failed(e)) => Err(e),
             },
         };
@@ -3061,6 +3875,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 let Some(note) = self.seal(&id, &note) else {
                     return refuse(self, format!("Encryption for {name} is not ready."));
                 };
+                self.count_sent(&id);
                 (
                     Source::Room(id.clone()),
                     room(RoomRequest::TalkStart {
@@ -3410,6 +4225,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         domain: String,
         identity: Option<IdentityInfo>,
         devices: Vec<DeviceCert>,
+        device_list: Option<heimdall_proto::SignedDeviceList>,
     ) -> anyhow::Result<Vec<Out>> {
         self.address = address_key(&name, &domain);
         self.keys
@@ -3433,12 +4249,16 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 out.push(account(ClientMessage::SetIdentity {
                     identity: info,
                     replace: false,
+                    device: None,
+                    device_list: None,
                 }));
                 // Ready once the server answers with the devices.
                 self.provisional = true;
             }
             (Some(published), Some(secret)) if secret.identity_info() == *published => {
                 self.identity = identity;
+                let devices = std::mem::take(&mut self.devices);
+                out.extend(self.own_devices(devices, device_list));
                 out.extend(self.device_ready());
             }
             (Some(_), had) => {
@@ -3540,6 +4360,39 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
     }
 
+    /// For new account keys: this device's certificate and the account's
+    /// device list (this device alone: the others are logged out), signed
+    /// with `secret`, to send with the keys for the server to keep
+    /// together. A contact who looked the account up between the keys and
+    /// the list would otherwise find none of its devices listed, and take
+    /// them out of every group.
+    fn new_keys_devices(
+        &mut self,
+        secret: &AccountSecret,
+    ) -> (Option<DeviceCert>, Option<heimdall_proto::SignedDeviceList>) {
+        let Some(cert) = self.keys.cert() else {
+            return (None, None);
+        };
+        // Newer than any list contacts have seen, so none of them takes
+        // it for an old one handed back.
+        let version = self
+            .device_list
+            .as_ref()
+            .map_or(0, |l| l.version)
+            .max(self.own_list_version())
+            + 1;
+        self.list_sent = Some(version);
+        let list = secret.sign_device_list(
+            &self.address,
+            version,
+            vec![heimdall_proto::keys::DeviceEntry {
+                device: cert.device.clone(),
+                key: cert.key.clone(),
+            }],
+        );
+        (Some(cert), Some(list))
+    }
+
     async fn start_over(&mut self) -> anyhow::Result<Vec<Out>> {
         if self.link.is_none() {
             self.say("This device is linked already. Starting over is for a device that cannot be linked.");
@@ -3553,9 +4406,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         self.devices.clear();
         self.say("Started over with new keys. Your other devices need linking again, and your lists start empty.");
         self.emit(Event::Linked);
+        let (cert, device_list) = self.new_keys_devices(&secret);
         let mut out = vec![account(ClientMessage::SetIdentity {
             identity: info,
             replace: true,
+            device: cert,
+            device_list,
         })];
         out.extend(self.device_ready());
         // The old recovery key opens the old keys only.
@@ -3577,13 +4433,13 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         self.identity = Some(info.clone());
         self.devices.clear();
         tracing::info!("changed the account's keys");
+        let (cert, device_list) = self.new_keys_devices(&secret);
         let mut out = vec![account(ClientMessage::SetIdentity {
             identity: info,
             replace: true,
+            device: cert,
+            device_list,
         })];
-        if let Some(cert) = self.keys.cert() {
-            out.push(account(ClientMessage::SetDevice { cert }));
-        }
         // The lists, sealed again with the new keys.
         self.edits.push(Box::new(|_| {}));
         out.extend(self.save_vault());
@@ -3624,7 +4480,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             _ if self.login_as.is_empty() => true,
             (_, Some(_)) => same_address(&self.login_as, address),
             // A bare name: the server it was typed for has the domain.
-            (local, None) => name_key(local) == name_key(name),
+            (local, None) => user_key(local) == user_key(name),
         };
         (!ok).then(|| {
             format!(
@@ -3670,9 +4526,18 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 Vec::new()
             }
             Command::CreateChannel(name) => {
+                // Its first roster names this account as its admin.
+                let id = RoomKey::for_channel(&name, &self.domain).id();
+                let Some((roster, trusted)) = self.first_roster(&id) else {
+                    self.say("This device is not linked to your account yet.");
+                    return Ok(Vec::new());
+                };
                 self.channel_asks.insert(name.clone(), true);
-                let admin_key = Some(self.new_channel_admin(&name));
-                vec![room(RoomRequest::ChannelCreate { name, admin_key })]
+                self.creating.insert(name.clone(), trusted);
+                vec![room(RoomRequest::ChannelCreate {
+                    name,
+                    roster: Some(roster),
+                })]
             }
             Command::AddContact(name) => self.add_contact(&name),
             Command::Remove(Target::Channel(name)) => {
@@ -3806,7 +4671,14 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 );
                 self.emit(Event::SafetyWords {
                     contact: c.name.clone(),
-                    words: words.into_iter().map(str::to_string).collect(),
+                    words: words
+                        .into_iter()
+                        .map(|row| SafetyRow {
+                            own: row.address == self.address,
+                            address: row.address,
+                            words: row.words.into_iter().map(str::to_string).collect(),
+                        })
+                        .collect(),
                 });
                 Vec::new()
             }
@@ -3880,14 +4752,91 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 }
             }
             Command::Send(msg) => {
+                let mut out = Vec::new();
                 if msg == (ClientMessage::ForgetDevice { device: None }) {
                     self.wipe = true;
+                    // Logged out for good: this device comes off the
+                    // account's signed device list first.
+                    out.extend(self.publish_device_list(true));
                 }
-                vec![account(msg)]
+                out.push(account(msg));
+                out
             }
             Command::GiveBackLogin => vec![account(ClientMessage::ForgetDevice { device: None })],
+            Command::SecondFactor(_) => {
+                self.say("Nothing is waiting for a code: you are logged in already.");
+                Vec::new()
+            }
+            Command::ChangePassword { current, new } => self.change_password(current.0, new.0),
             Command::Quit => Vec::new(),
         })
+    }
+
+    /// The first step of changing the password: an OPAQUE login with the
+    /// current one and a registration of the new one, together. The
+    /// server's answer comes as [`ServerMessage::PasswordChallenge`].
+    fn change_password(&mut self, current: String, new: String) -> Vec<Out> {
+        if let Err(problem) = heimdall_opaque::check_new_password(&new) {
+            self.say(capitalize_sentence(&problem));
+            return Vec::new();
+        }
+        let started = heimdall_opaque::login_start(&current).and_then(|(login, login_request)| {
+            let (registration, registration_request) = heimdall_opaque::register_start(&new)?;
+            Ok((login, login_request, registration, registration_request))
+        });
+        let (login, login_request, registration, registration_request) = match started {
+            Ok(started) => started,
+            Err(e) => {
+                self.say(capitalize_sentence(&opaque_problem(e)));
+                return Vec::new();
+            }
+        };
+        self.changing = Some(PasswordChange {
+            login,
+            registration,
+            current,
+            new,
+        });
+        vec![account(ClientMessage::ChangePasswordStart {
+            login: login_request,
+            registration: registration_request,
+        })]
+    }
+
+    /// The last step of changing the password, from the server's answers:
+    /// proves the current password and sends the new one's record.
+    async fn finish_password_change(
+        &mut self,
+        login_response: Vec<u8>,
+        registration_response: Vec<u8>,
+    ) -> anyhow::Result<Vec<Out>> {
+        let Some(change) = self.changing.take() else {
+            tracing::warn!("a password change answer nobody asked for");
+            return Ok(Vec::new());
+        };
+        // Argon2 runs twice: off the async threads.
+        let finished = tokio::task::spawn_blocking(move || {
+            let finalization = change.login.finish(&change.current, &login_response)?;
+            let record = change
+                .registration
+                .finish(&change.new, &registration_response)?;
+            Ok::<_, heimdall_opaque::Error>((finalization, record))
+        })
+        .await?;
+        match finished {
+            Ok((finalization, record)) => Ok(vec![account(ClientMessage::ChangePasswordFinish {
+                login: finalization,
+                record,
+            })]),
+            Err(heimdall_opaque::Error::WrongPassword) => {
+                self.say("Your current password is not right. The password was not changed.");
+                Ok(Vec::new())
+            }
+            Err(e) => {
+                self.say(capitalize_sentence(&opaque_problem(e)));
+                Ok(Vec::new())
+            }
+        }
     }
 
     /// Handles a message from the server; returns what to send.
@@ -3903,6 +4852,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 device_token,
                 identity,
                 devices,
+                device_list,
                 motd,
                 history,
                 keep,
@@ -3933,7 +4883,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 self.server_history(history);
                 self.motd(motd, true);
                 self.emit(Event::Keep(keep));
-                out.extend(self.welcome(name, domain, identity, devices).await?);
+                out.extend(
+                    self.welcome(name, domain, identity, devices, device_list)
+                        .await?,
+                );
                 self.missed_changed();
             }
             ServerMessage::Announcement { at, text, .. } => self.announcement(at, text),
@@ -3959,8 +4912,11 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     }
                 }
             }
-            ServerMessage::Devices { devices } => {
-                self.devices = devices;
+            ServerMessage::Devices {
+                devices,
+                device_list,
+            } => {
+                out.extend(self.own_devices(devices, device_list));
                 if std::mem::take(&mut self.provisional) {
                     out.extend(self.device_ready());
                     // A new account: a recovery key from the start.
@@ -4095,6 +5051,22 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     "Your account {address} is made, and waits for an admin of the server to approve it. Log in once they have."
                 ));
             }
+            ServerMessage::PasswordChallenge {
+                login,
+                registration,
+            } => out.extend(self.finish_password_change(login, registration).await?),
+            ServerMessage::Security { event } => {
+                if let SecurityEvent::BrowserApproved = &event {
+                    self.say("The browser is logged in as you.");
+                }
+                self.emit(Event::Security(event));
+            }
+            // Steps of a login, which come before the session: not now.
+            ServerMessage::LoginChallenge { .. }
+            | ServerMessage::SignupChallenge { .. }
+            | ServerMessage::SecondFactorNeeded { .. } => {
+                tracing::warn!("a login step from the server after logging in; ignored");
+            }
             ServerMessage::PasswordChanged { device_token } => {
                 if let Some(token) = device_token {
                     self.emit(Event::DeviceToken(token));
@@ -4156,7 +5128,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 name,
                 identity,
                 devices,
-            } => out.extend(self.directory_entry(name, identity, devices)),
+                device_list,
+            } => out.extend(self.directory_entry(name, identity, devices, device_list)),
             RoomEvent::Channel {
                 query,
                 name,
@@ -4631,6 +5604,75 @@ mod tests {
     use super::server_url;
 
     #[test]
+    fn keys_are_renewed_by_age_or_by_use() {
+        use super::{RENEW_AFTER_SENDING, RENEW_EVERY, renew_due};
+        use std::time::Duration;
+        let spread = Duration::from_secs(3600);
+        assert!(!renew_due(Duration::ZERO, 0, spread));
+        assert!(!renew_due(RENEW_EVERY, 0, spread), "not before its spread");
+        assert!(renew_due(RENEW_EVERY + spread, 0, spread));
+        assert!(!renew_due(Duration::ZERO, RENEW_AFTER_SENDING - 1, spread));
+        assert!(renew_due(Duration::ZERO, RENEW_AFTER_SENDING, spread));
+    }
+
+    #[test]
+    fn only_what_everyone_can_check_takes_a_member_out() {
+        use super::{Member, Policy};
+        use std::collections::{HashMap, HashSet};
+        let member = |address: &str, device: &str, key: u8| Member {
+            address: address.into(),
+            device: device.into(),
+            identity_key: vec![key; 32],
+            device_key: vec![9; 32],
+            leaf: 0,
+        };
+        let mut policy = Policy {
+            me: "kim@example.org".into(),
+            my_key: vec![1; 32],
+            my_devices: HashSet::from(["laptop-0001".to_string()]),
+            contact: None,
+            pins: HashMap::new(),
+            directory: HashMap::from([(
+                "sam@example.org".to_string(),
+                (
+                    Some(vec![2; 32]),
+                    HashSet::from(["phone-00001".to_string()]),
+                ),
+            )]),
+            refreshing: HashSet::new(),
+            rules: None,
+        };
+        let sam = member("sam@example.org", "phone-00001", 2);
+        assert!(policy.belongs(&sam) && policy.trusted(&sam));
+        // A device that is not on Sam's signed device list, or shows
+        // another identity key than Sam publishes, does not belong.
+        assert!(!policy.belongs(&member("sam@example.org", "tablet-0001", 2)));
+        assert!(!policy.belongs(&member("sam@example.org", "phone-00001", 3)));
+        // Nor does a device of ours that is off our own list.
+        assert!(policy.belongs(&member("kim@example.org", "laptop-0001", 1)));
+        assert!(!policy.belongs(&member("kim@example.org", "old-laptop1", 1)));
+        // The key this account trusts for Sam is another one: only this
+        // account knows that, so Sam stays in the group, but is not heard
+        // and nothing is sent while Sam is in it.
+        policy
+            .pins
+            .insert("sam@example.org".into(), vec![vec![7; 32]]);
+        assert!(policy.belongs(&sam));
+        assert!(!policy.trusted(&sam));
+        // A ban is in the signed rules, which everyone sees.
+        policy.pins.clear();
+        policy.rules = Some(heimdall_proto::moderation::Policy {
+            banned: vec!["Sam@example.org".into()],
+            ..Default::default()
+        });
+        assert!(!policy.belongs(&sam) && !policy.trusted(&sam));
+        // In a room for two contacts, nobody else belongs.
+        policy.rules = None;
+        policy.contact = Some("ana@example.org".into());
+        assert!(!policy.belongs(&sam));
+    }
+
+    #[test]
     fn links() {
         use super::{LoginLink, account_page, parse_login_link};
         assert_eq!(
@@ -4652,6 +5694,32 @@ mod tests {
             None
         );
         assert_eq!(parse_login_link("heimdall://login?address=a"), None);
+        // Unencrypted only to this computer.
+        let with_server = |server: &str| {
+            parse_login_link(&format!(
+                "heimdall://login?address=a&server={}&token=b",
+                percent_encoding::utf8_percent_encode(server, percent_encoding::NON_ALPHANUMERIC)
+            ))
+        };
+        for local in [
+            "ws://localhost:7373/ws",
+            "ws://LOCALHOST/ws",
+            "ws://127.0.0.1:7373/ws",
+            "ws://[::1]:7373/ws",
+        ] {
+            assert!(with_server(local).is_some(), "{local}");
+        }
+        for remote in [
+            "ws://ptt.example.org/ws",
+            "ws://192.168.1.20:7373/ws",
+            "ws://localhost.example.org/ws",
+            "ws://127.0.0.1.example.org/ws",
+            "ws://[::2]/ws",
+            "http://127.0.0.1/ws",
+            "ptt.example.org",
+        ] {
+            assert!(with_server(remote).is_none(), "{remote}");
+        }
         assert_eq!(
             account_page("wss://ptt.example.org/ws").as_deref(),
             Some("https://ptt.example.org/account")

@@ -247,24 +247,41 @@ pub struct History {
 }
 
 impl History {
-    /// Opens (or makes) the history at `path`, in memory for `None`, sealed
-    /// with `key`.
-    pub async fn open(path: Option<PathBuf>, key: [u8; 32]) -> anyhow::Result<History> {
+    /// Opens (or makes) the history at `path`, in memory for `None`. What
+    /// people said is sealed with `key`, item by item. With `file_key`
+    /// the whole file is encrypted as well (SQLCipher), so that who talked
+    /// where and when is not readable from it either; the build must have
+    /// SQLCipher for that ([`heimdall_e2ee::cipher_available`]).
+    pub async fn open(
+        path: Option<PathBuf>,
+        key: [u8; 32],
+        file_key: Option<&[u8; 32]>,
+    ) -> anyhow::Result<History> {
         {
             let key = Zeroizing::new(key);
-            let options = match path {
+            let mut options = match path {
                 Some(path) => SqliteConnectOptions::new()
                     .filename(path)
-                    .create_if_missing(true)
-                    .journal_mode(SqliteJournalMode::Wal),
+                    .create_if_missing(true),
                 None => SqliteConnectOptions::new().in_memory(true),
+            };
+            if let Some(file_key) = file_key {
+                // Before anything else is read or written.
+                options = options.pragma("key", heimdall_e2ee::cipher_pragma(file_key).to_string());
             }
-            // What is deleted is overwritten, not left in free pages.
-            .pragma("secure_delete", "ON");
+            let options = options
+                .journal_mode(SqliteJournalMode::Wal)
+                // What is deleted is overwritten, not left in free pages.
+                .pragma("secure_delete", "ON");
             let mut conn = options
                 .connect()
                 .await
                 .context("Could not open this device's history")?;
+            // A file that does not open with this key was made by an
+            // older Heimdall, or its key was lost.
+            block(sqlx::query("SELECT count(*) FROM sqlite_master").execute(&mut conn)).context(
+                "This device's history does not open with its key: it was made by an older Heimdall, or its key was lost. Delete the history file to start a new one",
+            )?;
             // Blocking in place: its future trips the compiler's check that
             // ours is `Send`.
             block(MIGRATOR.run(&mut conn))?;
@@ -604,6 +621,39 @@ impl History {
         Ok(())
     }
 
+    /// Remembers a message this device sent by the hash of its sealed
+    /// bytes: when it comes back from the server with its number, this
+    /// device cannot open it (MLS never opens its own messages), and
+    /// knows it by this instead.
+    pub fn keep_sent(&mut self, room: &str, hash: &[u8], uid: &str) -> anyhow::Result<()> {
+        block(
+            sqlx::query("INSERT OR REPLACE INTO sent (room, hash, uid, at) VALUES (?, ?, ?, ?)")
+                .bind(room)
+                .bind(hash)
+                .bind(uid)
+                .bind(unix_now())
+                .execute(&mut self.conn),
+        )?;
+        // Those the server never numbered are not kept for ever.
+        block(
+            sqlx::query("DELETE FROM sent WHERE at < ?")
+                .bind(unix_now() - REMEMBER_REMOVED)
+                .execute(&mut self.conn),
+        )?;
+        Ok(())
+    }
+
+    /// The id of the message this device sent whose sealed bytes hash to
+    /// `hash`, once: it is forgotten here.
+    pub fn take_sent(&mut self, room: &str, hash: &[u8]) -> anyhow::Result<Option<String>> {
+        Ok(block(
+            sqlx::query_scalar("DELETE FROM sent WHERE room = ? AND hash = ? RETURNING uid")
+                .bind(room)
+                .bind(hash)
+                .fetch_optional(&mut self.conn),
+        )?)
+    }
+
     /// Remembers that the item `uid` was deleted, kept here or not.
     pub fn forget(&mut self, room: &str, uid: &str) -> anyhow::Result<()> {
         block(
@@ -780,7 +830,7 @@ impl History {
     /// A room is gone from this device: its items, cursors, what was
     /// deleted in it and its welcome message.
     pub fn drop_room(&mut self, room: &str) -> anyhow::Result<()> {
-        for table in ["items", "cursors", "removed", "welcomes"] {
+        for table in ["items", "cursors", "removed", "welcomes", "sent"] {
             block(
                 sqlx::query(&format!("DELETE FROM {table} WHERE room = ?"))
                     .bind(room)
@@ -844,7 +894,27 @@ mod tests {
     use super::*;
 
     async fn open() -> History {
-        History::open(None, [7; 32]).await.unwrap()
+        History::open(None, [7; 32], None).await.unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sent_message_is_known_again_once_by_its_sealed_bytes() {
+        let mut h = open().await;
+        h.keep_sent("room-a", &[1; 32], "uid-1").unwrap();
+        h.keep_sent("room-a", &[2; 32], "uid-2").unwrap();
+        // Another room, or other bytes: not ours.
+        assert_eq!(h.take_sent("room-b", &[1; 32]).unwrap(), None);
+        assert_eq!(h.take_sent("room-a", &[3; 32]).unwrap(), None);
+        assert_eq!(
+            h.take_sent("room-a", &[1; 32]).unwrap().as_deref(),
+            Some("uid-1")
+        );
+        // Once: the server handing the same message back again is not ours.
+        assert_eq!(h.take_sent("room-a", &[1; 32]).unwrap(), None);
+        assert_eq!(
+            h.take_sent("room-a", &[2; 32]).unwrap().as_deref(),
+            Some("uid-2")
+        );
     }
 
     fn text<'a>(room: &'a str, uid: &'a str, at: i64, t: &'a str) -> NewItem<'a> {
@@ -963,15 +1033,53 @@ mod tests {
         assert!(h.items("r", 10).unwrap().is_empty());
     }
 
+    /// Every build has SQLCipher: a build that links plain SQLite fails here.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_whole_file_is_encrypted_with_its_key() {
+        assert!(
+            heimdall_e2ee::cipher_available().await,
+            "this build links plain SQLite, not SQLCipher"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h.db");
+        {
+            let mut h = History::open(Some(path.clone()), [1; 32], Some(&[5; 32]))
+                .await
+                .unwrap();
+            h.add(text("room-one", "a", 1, "secret")).unwrap();
+        }
+        // Not a plain SQLite file, and the room's id is not readable in it.
+        let raw = std::fs::read(&path).unwrap();
+        assert!(!raw.starts_with(b"SQLite format 3"));
+        assert!(!raw.windows(8).any(|w| w == b"room-one"));
+        // Another file key, or none, does not open it; the right one does.
+        assert!(
+            History::open(Some(path.clone()), [1; 32], Some(&[6; 32]))
+                .await
+                .is_err()
+        );
+        assert!(
+            History::open(Some(path.clone()), [1; 32], None)
+                .await
+                .is_err()
+        );
+        let mut h = History::open(Some(path), [1; 32], Some(&[5; 32]))
+            .await
+            .unwrap();
+        assert_eq!(h.items("room-one", 10).unwrap().len(), 1);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn another_key_reads_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("h.db");
         {
-            let mut h = History::open(Some(path.clone()), [1; 32]).await.unwrap();
+            let mut h = History::open(Some(path.clone()), [1; 32], None)
+                .await
+                .unwrap();
             h.add(text("r", "a", 1, "secret")).unwrap();
         }
-        let mut other = History::open(Some(path), [2; 32]).await.unwrap();
+        let mut other = History::open(Some(path), [2; 32], None).await.unwrap();
         assert!(other.items("r", 10).unwrap().is_empty());
     }
 

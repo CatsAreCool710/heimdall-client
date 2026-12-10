@@ -37,7 +37,7 @@ jobs:
           workspaces: |
             .
             heimdall-server
-      - run: cargo build --locked --manifest-path heimdall-server/Cargo.toml -p heimdall-server
+      - run: cargo build --locked --manifest-path heimdall-server/Cargo.toml -p heimdall-server-bin
       - run: scripts/check.sh
         env:
           HEIMDALL_SERVER: ${{ github.workspace }}/heimdall-server/target/debug/heimdall-server
@@ -60,7 +60,9 @@ jobs:
           workspaces: |
             .
             heimdall-server
-      - run: cargo build --locked --manifest-path heimdall-server/Cargo.toml -p heimdall-server
+      # SQLCipher builds OpenSSL: Strawberry Perl is on the runner; NASM is not.
+      - uses: ilammy/setup-nasm@v1
+      - run: cargo build --locked --manifest-path heimdall-server/Cargo.toml -p heimdall-server-bin
       - run: scripts/check.ps1
         shell: pwsh
         env:
@@ -74,6 +76,8 @@ jobs:
         with:
           submodules: recursive
       - uses: Swatinem/rust-cache@v2
+      # SQLCipher builds OpenSSL: Strawberry Perl is on the runner; NASM is not.
+      - uses: ilammy/setup-nasm@v1
       - name: NSIS
         shell: pwsh
         run: |

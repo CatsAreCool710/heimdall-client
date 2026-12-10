@@ -4,6 +4,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -287,6 +288,38 @@ impl Client {
             .await;
     }
 
+    /// Waits until the lists say `online` members are in `channel`.
+    async fn wait_online(&mut self, channel: &str, online: u32) {
+        self.wait(|e| {
+            matches!(e, Event::Lists { channels, .. }
+                if channels.iter().any(|c| c.name == channel && c.online >= online))
+        })
+        .await;
+    }
+
+    /// Waits until every one of `wants` has matched an event, in
+    /// whatever order they come.
+    async fn wait_all(&mut self, wants: &[&dyn Fn(&Event) -> bool]) -> Vec<Event> {
+        let mut found: Vec<Option<Event>> = wants.iter().map(|_| None).collect();
+        while found.iter().any(Option::is_none) {
+            let event = self
+                .wait(|e| {
+                    wants
+                        .iter()
+                        .zip(&found)
+                        .any(|(want, got)| got.is_none() && want(e))
+                })
+                .await;
+            for (want, got) in wants.iter().zip(found.iter_mut()) {
+                if got.is_none() && want(&event) {
+                    *got = Some(event.clone());
+                    break;
+                }
+            }
+        }
+        found.into_iter().flatten().collect()
+    }
+
     fn played(&self) -> Vec<String> {
         self.played.0.lock().unwrap().clone()
     }
@@ -455,20 +488,7 @@ async fn approve_in_browser(server: &str, url: &str, name: &str) -> String {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
-    let res = http
-        .post(format!("http://{server}/login"))
-        .form(&[("username", name), ("password", PASSWORD)])
-        .send()
-        .await
-        .unwrap();
-    // The session cookie is Secure, so it is carried by hand over plain HTTP.
-    let cookie = res.headers()["set-cookie"]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
+    let cookie = web_session(server, name).await;
     let page = http
         .get(url)
         .header("cookie", &cookie)
@@ -478,23 +498,70 @@ async fn approve_in_browser(server: &str, url: &str, name: &str) -> String {
         .text()
         .await
         .unwrap();
-    let at = page
-        .find("name=\"csrf\" value=\"")
-        .expect("an approval form")
-        + 19;
-    let csrf = &page[at..at + page[at..].find('"').unwrap()];
-    let page = http
+    let csrf = form_value(&page, "csrf");
+    let res = http
         .post(url)
         .header("cookie", &cookie)
-        .form(&[("csrf", csrf), ("decision", "allow")])
+        .form(&[("csrf", csrf.as_str()), ("decision", "allow")])
+        .send()
+        .await
+        .unwrap();
+    // Back to the app's listener on this computer.
+    res.headers()["location"].to_str().unwrap().to_string()
+}
+
+/// A value in a form on a page: `<input ... name="NAME" value="...">`.
+fn form_value(page: &str, name: &str) -> String {
+    let needle = format!("name=\"{name}\" value=\"");
+    let at = page.find(&needle).expect("the form field") + needle.len();
+    page[at..at + page[at..].find('"').unwrap()].to_string()
+}
+
+/// A browser's session cookie for `name`'s account on the web pages, from
+/// the login form. The session cookie is Secure, so it is carried by hand
+/// over plain HTTP.
+async fn web_session(server: &str, name: &str) -> String {
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    // As the login page's script does: the OPAQUE login, then the form
+    // with its last message and no password.
+    let (login, request) = heimdall_opaque::login_start(PASSWORD).unwrap();
+    let body = format!(
+        r#"{{"username":"{name}","request":"{}"}}"#,
+        heimdall_proto::to_b64(&request)
+    );
+    let answer = http
+        .post(format!("http://{server}/login/start"))
+        .header("content-type", "application/json")
+        .body(body)
         .send()
         .await
         .unwrap()
         .text()
         .await
         .unwrap();
-    let at = page.find("<code>").expect("a code to copy") + 6;
-    page[at..at + page[at..].find("</code>").unwrap()].to_string()
+    let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+    let response = heimdall_proto::from_b64(answer["response"].as_str().unwrap()).unwrap();
+    let finalization = heimdall_proto::to_b64(&login.finish(PASSWORD, &response).unwrap());
+    let res = http
+        .post(format!("http://{server}/login"))
+        .form(&[
+            ("username", name),
+            ("login_id", answer["id"].as_str().unwrap()),
+            ("finalization", finalization.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    res.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string()
 }
 
 /// Pressing talk again while a turn is on leaves the turn on, and says so,
@@ -582,11 +649,15 @@ async fn logging_in_through_the_web_page() {
     .unwrap()
     .unwrap();
     assert!(login.url.contains("/oauth/authorize?"), "{}", login.url);
-    let code = approve_in_browser(&server, &login.url, "Kim").await;
-    let token = tokio::task::spawn_blocking(move || login.finish(&code))
-        .await
-        .unwrap()
-        .unwrap();
+    let back = approve_in_browser(&server, &login.url, "Kim").await;
+    assert!(back.starts_with("http://127.0.0.1:"), "{back}");
+    let waiting = tokio::task::spawn_blocking(move || {
+        login.finish(&AtomicBool::new(false), Duration::from_secs(10))
+    });
+    // The browser follows the redirect to the app.
+    let page = reqwest::get(&back).await.unwrap().text().await.unwrap();
+    assert!(page.contains("close this tab"), "{page}");
+    let token = waiting.await.unwrap().unwrap();
 
     let mut c = Client::start_with(Login {
         server: server.to_string(),
@@ -634,8 +705,12 @@ async fn share_channel(kim: &mut Client, sam: &mut Client, channel: &str) -> Tar
     let target = Target::Channel(channel.into());
     kim.wait(|e| *e == Event::Secured(target.clone())).await;
     sam.wait(|e| *e == Event::Secured(target.clone())).await;
-    // Kim's copy takes in Sam's join on the way.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Each tells the channel it is there only once everyone in its group
+    // checks out, which is also when it may talk and write: so once each
+    // sees the other there, both are ready.
+    for client in [&mut *kim, &mut *sam] {
+        client.wait_online(channel, 2).await;
+    }
     target
 }
 
@@ -645,11 +720,13 @@ async fn befriend(kim: &mut Client, sam: &mut Client) {
     kim.send(Command::AddContact("Sam@example.org".into()));
     sam.wait_say("Kim added you as a contact").await;
     sam.send(Command::AddContact("Kim".into()));
-    kim.wait(|e| matches!(e, Event::Lists { contacts, .. } if contacts.iter().any(|c| c.name == "Sam" && c.mutual)))
+    // Mutual, and each sees the other there: a device says it is there
+    // only once everyone in the room's group checks out, which is also
+    // when it may talk and write.
+    kim.wait(|e| matches!(e, Event::Lists { contacts, .. } if contacts.iter().any(|c| c.name == "Sam" && c.mutual && c.online)))
         .await;
-    sam.wait(|e| matches!(e, Event::Lists { contacts, .. } if contacts.iter().any(|c| c.name == "Kim" && c.mutual)))
+    sam.wait(|e| matches!(e, Event::Lists { contacts, .. } if contacts.iter().any(|c| c.name == "Kim" && c.mutual && c.online)))
         .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -955,16 +1032,17 @@ async fn channel_admin_rights_are_handed_on_and_taken() {
         kim.wait_say("Made Sam").await;
     }
     // The lists say Sam is an admin now, for the app's admin commands.
-    wait_say_and_admin(&mut sam, "made you an admin of General", "General", true).await;
+    wait_say_and_admin(&mut sam, "You are now an admin of General", "General", true).await;
     sam.send(moderate(Moderate::TalkLimit(7)));
     kim.wait_say("can now be up to 7 seconds").await;
 
-    // Taken back: the admin key changes, and Sam's stops working.
+    // Taken back: Sam comes off the channel's list of admins, and what
+    // Sam signs counts for nothing.
     kim.send(moderate(Moderate::RemoveAdmin("Sam".into())));
     wait_say_and_admin(&mut sam, "no longer an admin of General", "General", false).await;
     sam.send(moderate(Moderate::TalkLimit(9)));
     sam.wait_say("Only admins of General").await;
-    // Kim's new key works.
+    // Kim is still one.
     kim.send(moderate(Moderate::TalkLimit(11)));
     sam.wait_say("can now be up to 11 seconds").await;
 }
@@ -988,8 +1066,7 @@ async fn admins_changing_the_rules_at_once_both_count() {
         kim.send(moderate(Moderate::MakeAdmin("Sam".into())));
         kim.wait_say("Made Sam").await;
     }
-    sam.wait_say("made you an admin of General").await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    sam.wait_say("You are now an admin of General").await;
 
     // Both change the rules at the same moment, from the same version: one
     // of them is refused as outdated, and makes its change again on top.
@@ -1107,14 +1184,27 @@ async fn eavesdropper(
     }
     // Logged in as anyone; the server sends the challenge after login.
     let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-    let login = ClientMessage::Login {
+    // An OPAQUE password login, as the engine makes it.
+    let (opaque, request) = heimdall_opaque::login_start(PASSWORD).unwrap();
+    let login = ClientMessage::LoginStart {
         username: "Root".into(),
-        password: PASSWORD.into(),
+        request,
         protocol: heimdall_proto::PROTOCOL_VERSION,
         device: None,
         key_device: None,
     };
     ws.send(text(login.to_json())).await.unwrap();
+    let response = loop {
+        if let Ok(ServerMessage::LoginChallenge { response }) =
+            ServerMessage::from_json(&next(&mut ws).await)
+        {
+            break response;
+        }
+    };
+    let finalization = opaque.finish(PASSWORD, &response).unwrap();
+    ws.send(text(ClientMessage::LoginFinish { finalization }.to_json()))
+        .await
+        .unwrap();
     let challenge = loop {
         if let Ok(ServerMessage::Room {
             event: RoomEvent::Ready { challenge },
@@ -1336,8 +1426,21 @@ async fn a_verified_contact_whose_keys_change_is_held_until_accepted() {
     else {
         unreachable!()
     };
-    assert_eq!(words, sams, "both see the same words");
-    assert_eq!(words.len(), 12);
+    // Two rows of twelve words, one for each account, in the same order on
+    // both sides; each side's own row is marked.
+    let plain = |rows: &[heimdall_core::engine::SafetyRow]| -> Vec<(String, Vec<String>)> {
+        rows.iter()
+            .map(|r| (r.address.clone(), r.words.clone()))
+            .collect()
+    };
+    assert_eq!(plain(&words), plain(&sams), "both see the same words");
+    assert_eq!(words.len(), 2);
+    assert!(words.iter().all(|r| r.words.len() == 12));
+    assert_eq!(
+        words.iter().map(|r| r.address.as_str()).collect::<Vec<_>>(),
+        ["kim@example.org", "sam@example.org"]
+    );
+    assert!(words[0].own && !words[1].own && sams[1].own && !sams[0].own);
     kim.send(Command::SetVerified("Sam".into(), true));
     kim.wait(|e| matches!(e, Event::Lists { contacts, .. } if contacts.iter().any(|c| c.name == "Sam" && c.verified)))
         .await;
@@ -1634,13 +1737,18 @@ async fn giving_back_a_temporary_login_keeps_the_keys() {
         remember_as: Some("Test terminal".into()),
         key_store: Some(store.clone()),
     });
-    let Event::DeviceToken(token) = kim.wait(|e| matches!(e, Event::DeviceToken(_))).await else {
+    // The token and the lists come in either order.
+    let got = kim
+        .wait_all(&[&|e| matches!(e, Event::DeviceToken(_)), &|e| {
+            matches!(e, Event::Lists { .. })
+        }])
+        .await;
+    let Some(Event::DeviceToken(token)) = got.into_iter().next() else {
         unreachable!()
     };
-    kim.wait(|e| matches!(e, Event::Lists { .. })).await;
     kim.send(Command::GiveBackLogin);
-    kim.wait_say("This device is logged out").await;
-    // The server ends the session.
+    // The server says so and ends the session: what is said on the way
+    // differs, the end does not.
     kim.wait(|e| matches!(e, Event::Closed(_))).await;
     assert!(store.exists(), "the keys stay");
 
@@ -1858,10 +1966,22 @@ async fn devices_listed_and_the_password_changed_from_the_app() {
     let here = devices.iter().find(|d| d.this_device).unwrap();
     assert_eq!(here.name, "Laptop");
 
-    laptop.send(Command::Send(ClientMessage::ChangePassword {
-        old: PASSWORD.into(),
+    // A wrong current password is found out on this device.
+    laptop.send(Command::ChangePassword {
+        current: "not the password".into(),
         new: "another good password".into(),
-    }));
+    });
+    laptop.wait_say("current password is not right").await;
+    // Too short a new one is never sent.
+    laptop.send(Command::ChangePassword {
+        current: PASSWORD.into(),
+        new: "short".into(),
+    });
+    laptop.wait_say("at least 8 characters").await;
+    laptop.send(Command::ChangePassword {
+        current: PASSWORD.into(),
+        new: "another good password".into(),
+    });
     let Event::DeviceToken(new) = laptop.wait(|e| matches!(e, Event::DeviceToken(_))).await else {
         unreachable!()
     };
@@ -1890,4 +2010,165 @@ async fn browser_login_says_plainly_when_the_server_has_no_web_pages() {
         error.contains(heimdall_core::oauth::NO_WEB_LOGIN),
         "{error}"
     );
+}
+
+// --- second factors ---------------------------------------------------------
+
+/// The authenticator app a person sets up with the secret shown.
+fn authenticator(secret: &str) -> totp_rs::Totp {
+    let secret = totp_rs::Secret::try_from_base32(secret.replace(' ', "")).unwrap();
+    totp_rs::Builder::new().with_secret(secret).build().unwrap()
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn security(request: heimdall_proto::SecurityRequest) -> Command {
+    Command::Send(ClientMessage::Security { request })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_factor_is_asked_for_at_login() {
+    use heimdall_proto::{SecurityEvent, SecurityRequest};
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+
+    // Turned on from the app: the secret comes as text.
+    kim.send(security(SecurityRequest::TotpStart));
+    let Event::Security(SecurityEvent::TotpSetup { secret, uri }) = kim
+        .wait(|e| matches!(e, Event::Security(SecurityEvent::TotpSetup { .. })))
+        .await
+    else {
+        unreachable!()
+    };
+    assert!(uri.starts_with("otpauth://totp/"), "{uri}");
+    let app = authenticator(&secret);
+    let t = now();
+    kim.send(security(SecurityRequest::TotpConfirm {
+        code: app.generate(t).to_string(),
+    }));
+    let Event::Security(SecurityEvent::BackupCodes { codes }) = kim
+        .wait(|e| matches!(e, Event::Security(SecurityEvent::BackupCodes { .. })))
+        .await
+    else {
+        unreachable!()
+    };
+    kim.wait(|e| matches!(e, Event::Security(SecurityEvent::Status { status }) if status.totp))
+        .await;
+
+    // The password alone is not enough now: a code is asked for, and a
+    // wrong one asked for again, with why.
+    let mut again = Client::start(&server, "Kim", PASSWORD);
+    let asked = again
+        .wait(|e| matches!(e, Event::SecondFactorNeeded { .. }))
+        .await;
+    assert_eq!(
+        asked,
+        Event::SecondFactorNeeded {
+            totp: true,
+            problem: None
+        }
+    );
+    again.send(Command::SecondFactor(
+        app.generate(t + 600).to_string().into(),
+    ));
+    again
+        .wait(|e| {
+            matches!(
+                e,
+                Event::SecondFactorNeeded {
+                    problem: Some(_),
+                    ..
+                }
+            )
+        })
+        .await;
+    // The next step's code works (a clock a little ahead).
+    again.send(Command::SecondFactor(
+        app.generate(t + 30).to_string().into(),
+    ));
+    again.wait(|e| matches!(e, Event::Connected { .. })).await;
+
+    // A backup code works once.
+    let mut third = Client::start(&server, "Kim", PASSWORD);
+    third
+        .wait(|e| matches!(e, Event::SecondFactorNeeded { .. }))
+        .await;
+    third.send(Command::SecondFactor(codes[0].clone().into()));
+    third.wait(|e| matches!(e, Event::Connected { .. })).await;
+    let mut fourth = Client::start(&server, "Kim", PASSWORD);
+    fourth
+        .wait(|e| matches!(e, Event::SecondFactorNeeded { .. }))
+        .await;
+    fourth.send(Command::SecondFactor(codes[0].clone().into()));
+    fourth
+        .wait(|e| {
+            matches!(
+                e,
+                Event::SecondFactorNeeded {
+                    problem: Some(_),
+                    ..
+                }
+            )
+        })
+        .await;
+    // Giving up ends the login quietly.
+    fourth.send(Command::Quit);
+    let closed = fourth.wait(|e| matches!(e, Event::Closed(_))).await;
+    assert_eq!(closed, Event::Closed("Login cancelled.".into()));
+
+    // A wrong password is found out here, before any code.
+    let mut wrong = Client::start(&server, "Kim", "not the password");
+    wrong
+        .wait(|e| *e == Event::LoginRefused(engine::Refusal::Invalid))
+        .await;
+
+    // Turned off with a backup code: the password alone again.
+    kim.send(security(SecurityRequest::TotpOff {
+        code: codes[1].clone(),
+    }));
+    kim.wait(|e| matches!(e, Event::Security(SecurityEvent::Status { status }) if !status.totp))
+        .await;
+    let mut fifth = Client::start(&server, "Kim", PASSWORD);
+    fifth.wait(|e| matches!(e, Event::Connected { .. })).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signing_up_sets_the_password_with_opaque() {
+    let server = start_server_configured("example.org", false, false, "").await;
+    // Sign-ups are closed by default; Root opens them.
+    let mut root = Client::logged_in(&server, "Root").await;
+    root.send(Command::Send(ClientMessage::Admin(
+        heimdall_proto::AdminRequest::SetSignups {
+            mode: heimdall_proto::SignupMode::Open,
+        },
+    )));
+    root.wait(|e| matches!(e, Event::Admin { signups, .. } if *signups == heimdall_proto::SignupMode::Open))
+        .await;
+    let signup = |password: &str| Login {
+        server: server.to_string(),
+        username: "Lee".into(),
+        secret: Secret::Signup {
+            password: password.into(),
+            invite: None,
+            note: String::new(),
+        },
+        remember_as: None,
+        key_store: None,
+    };
+    // Too short: never sent.
+    let mut short = Client::start_with(signup("short"));
+    let closed = short.wait(|e| matches!(e, Event::Closed(_))).await;
+    assert!(
+        matches!(&closed, Event::Closed(why) if why.contains("at least 8")),
+        "{closed:?}"
+    );
+    let mut lee = Client::start_with(signup("lee's long password"));
+    lee.wait(|e| matches!(e, Event::Connected { .. })).await;
+    let mut back = Client::start(&server, "Lee", "lee's long password");
+    back.wait(|e| matches!(e, Event::Connected { .. })).await;
 }

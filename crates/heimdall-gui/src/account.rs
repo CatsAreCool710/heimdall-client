@@ -1,6 +1,7 @@
-//! Account dialogs: creating an account, logging in through the browser,
-//! changing the password, the devices that stay logged in, and server
-//! invitations. Also what to do with a `heimdall://` link, pasted or
+//! Account dialogs: creating an account, logging in through the browser
+//! (in the browser here, or approved on another device with a code),
+//! changing the password, second factors (authenticator app, backup codes,
+//! passkeys), the devices that stay logged in, and server invitations. Also what to do with a `heimdall://` link, pasted or
 //! opened by the system.
 //!
 //! The dialogs are made like the rest of the app: each label just before
@@ -9,14 +10,17 @@
 //! as it answers a key press. The checks behind them are small functions
 //! with tests at the end.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use heimdall_core::engine::{self, Command, Login, LoginLink, Secret};
 use heimdall_core::links::{self, HeimdallLink};
-use heimdall_core::oauth::{self, BrowserLogin};
+use heimdall_core::oauth::{self, BrowserLogin, DeviceLogin};
 use heimdall_proto::{
-    ChannelLink, ClientMessage, DeviceInfo, InviteInfo, InviteLink, InviteRequest,
+    ChannelLink, ClientMessage, DeviceInfo, InviteInfo, InviteLink, InviteRequest, SecurityEvent,
+    SecurityRequest, SecurityStatus,
 };
 use wxdragon::prelude::*;
 
@@ -106,6 +110,11 @@ fn whole_address(address: &str) -> bool {
 pub(crate) fn new_password_problem(new: &str, again: &str) -> Option<(bool, &'static str)> {
     if new.is_empty() {
         Some((false, "Type a password."))
+    } else if heimdall_core::check_new_password(new).is_err() {
+        Some((
+            false,
+            "A password needs 8 to 256 characters. A long phrase is best.",
+        ))
     } else if new != again {
         Some((
             true,
@@ -664,20 +673,37 @@ impl App {
 // ---------------------------------------------------------------------
 // Logging in through the browser.
 
-/// The login page's Log in with your browser: finds the server, opens its
-/// login page in the browser, and asks for the code it shows.
+/// What a browser login waits on: one at a time, on the UI thread.
+struct Waiting {
+    /// Which try it is, so a late answer to one given up is dropped.
+    try_no: u64,
+    dialog: Dialog,
+    cancel: Arc<AtomicBool>,
+}
+
+thread_local! {
+    static BROWSER_TRY: Cell<u64> = const { Cell::new(0) };
+    static WAITING: RefCell<Option<Waiting>> = const { RefCell::new(None) };
+    static BROWSER_RESULT: RefCell<Option<(u64, anyhow::Result<String>)>> =
+        const { RefCell::new(None) };
+}
+
+/// The login page's Log in with your browser: asks which way (the browser
+/// on this computer, or a code to approve on another device), finds the
+/// server, and waits for the login to be approved.
 pub(crate) fn browser_login(app: &Shared) {
-    let (server, address) = {
+    let (server, address, frame) = {
         let a = app.borrow();
         (
             a.w.server.get_value().trim().to_string(),
             a.w.username.get_value().trim().to_string(),
+            a.w.frame,
         )
     };
     {
         let mut a = app.borrow_mut();
         if a.browser_busy {
-            a.answer("Already finding the server's login page.", false);
+            a.answer("Already logging in through the browser.", false);
             return;
         }
         if !whole_address(&address) {
@@ -686,39 +712,231 @@ pub(crate) fn browser_login(app: &Shared) {
             a.speech.focus_moved();
             return;
         }
+    }
+    let Some(other_device) = choose_browser_way(&frame, &address) else {
+        return;
+    };
+    {
+        let mut a = app.borrow_mut();
         a.browser_busy = true;
         a.status_line(&format!("Finding the server for {address}..."));
     }
+    let try_no = BROWSER_TRY.with(|t| {
+        t.set(t.get() + 1);
+        t.get()
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
     std::thread::spawn(move || {
-        let started = BrowserLogin::start(&server, &address, &links::device_label());
-        soon(move |app| browser_started(app, address, started));
+        let name = links::device_label();
+        if other_device {
+            match DeviceLogin::start(&server, &address, &name) {
+                Ok(login) => {
+                    let shown = Shown::Code {
+                        url: login.verification_uri.clone(),
+                        complete: login.verification_uri_complete.clone(),
+                        code: login.user_code.clone(),
+                        minutes: login.expires_in.as_secs().div_ceil(60),
+                    };
+                    let websocket = login.websocket.clone();
+                    let waiting = cancel.clone();
+                    soon(move |app| {
+                        browser_waiting(app, try_no, address, websocket, shown, waiting)
+                    });
+                    let token = login.finish(&cancel);
+                    soon(move |app| browser_answered(app, try_no, token));
+                }
+                Err(e) => soon(move |app| browser_failed(app, &e)),
+            }
+        } else {
+            match BrowserLogin::start(&server, &address, &name) {
+                Ok(login) => {
+                    let opened = webbrowser::open(&login.url).is_ok();
+                    let shown = Shown::Page {
+                        url: login.url.clone(),
+                        opened,
+                    };
+                    let websocket = login.websocket.clone();
+                    let waiting = cancel.clone();
+                    soon(move |app| {
+                        browser_waiting(app, try_no, address, websocket, shown, waiting)
+                    });
+                    let token = login.finish(&cancel, oauth::BROWSER_WAIT);
+                    soon(move |app| browser_answered(app, try_no, token));
+                }
+                Err(e) => soon(move |app| browser_failed(app, &e)),
+            }
+        }
     });
 }
 
-fn browser_started(app: &Shared, address: String, started: anyhow::Result<BrowserLogin>) {
-    let login = match started {
-        Ok(login) => login,
-        Err(e) => {
+/// Asks how to log in through the browser: Some(false) in the browser on
+/// this computer, Some(true) with a code approved on another device.
+fn choose_browser_way(frame: &Frame, address: &str) -> Option<bool> {
+    let dialog = Dialog::builder(frame, "Log in with your browser").build();
+    let sizer = BoxSizer::builder(Orientation::Vertical).build();
+    text(
+        &dialog,
+        &sizer,
+        &format!(
+            "Log in as {address} on the server's web page, with your password or a passkey. The browser on this computer comes back to Heimdall by itself. Or Heimdall shows a short code, to approve on another device, such as your phone."
+        ),
+    );
+    let row = button_row(&dialog, &sizer);
+    let here = button(&dialog, &row, "In the &browser on this computer");
+    here.set_default();
+    let other = button(&dialog, &row, "Show a &code to approve on another device");
+    cancel_button(&dialog, &row, "Cancel");
+    finish(&dialog, sizer);
+    here.on_click(move |_| dialog.end_modal(ID_YES));
+    other.on_click(move |_| dialog.end_modal(ID_NO));
+    here.set_focus();
+    let answer = dialog.show_modal();
+    dialog.destroy();
+    match answer {
+        a if a == ID_YES => Some(false),
+        a if a == ID_NO => Some(true),
+        _ => None,
+    }
+}
+
+/// What the waiting dialog shows.
+enum Shown {
+    /// The login page, opened in the browser here or not.
+    Page { url: String, opened: bool },
+    /// The page to open elsewhere, and the code to type there.
+    Code {
+        url: String,
+        complete: Option<String>,
+        code: String,
+        minutes: u64,
+    },
+}
+
+fn browser_failed(app: &Shared, e: &anyhow::Error) {
+    let mut a = app.borrow_mut();
+    a.browser_busy = false;
+    a.status_line(&browser_problem(&format!("{e:#}")));
+}
+
+/// Shows what to do while the login waits, until it is approved (the
+/// answer closes the dialog) or given up.
+fn browser_waiting(
+    app: &Shared,
+    try_no: u64,
+    address: String,
+    websocket: String,
+    shown: Shown,
+    cancel: Arc<AtomicBool>,
+) {
+    if BROWSER_TRY.with(Cell::get) != try_no {
+        return;
+    }
+    app.borrow_mut().set_login_status("");
+    let frame = app.borrow().w.frame;
+    let dialog = Dialog::builder(&frame, "Log in with your browser").build();
+    let sizer = BoxSizer::builder(Orientation::Vertical).build();
+    match &shown {
+        Shown::Page { url, opened } => {
+            let first = if *opened {
+                "Your browser now shows the server's login page."
+            } else {
+                "The browser did not open. Copy the login page's address below into a browser on this computer."
+            };
+            text(
+                &dialog,
+                &sizer,
+                &format!(
+                    "{first} Log in there as {address} and allow Heimdall. The browser then comes back here, and Heimdall logs in by itself."
+                ),
+            );
+            let (page, copy) = copy_field(&dialog, &sizer, "Login page &address", "&Copy address");
+            page.change_value(url);
+            copy_on_click(app, page, copy, "login page's address");
+        }
+        Shown::Code {
+            url,
+            complete,
+            code,
+            minutes,
+        } => {
+            text(
+                &dialog,
+                &sizer,
+                &format!(
+                    "On any device, such as your phone, open the address below. Log in there as {address}, with your password or a passkey, and type the code. Heimdall logs in by itself once it is approved. The code works for {minutes} minutes."
+                ),
+            );
+            let (page, copy) = copy_field(&dialog, &sizer, "&Address to open", "Copy a&ddress");
+            page.change_value(url);
+            copy_on_click(app, page, copy, "address");
+            let (shown_code, copy) = copy_field(&dialog, &sizer, "C&ode to type", "Copy c&ode");
+            shown_code.change_value(code);
+            copy_on_click(app, shown_code, copy, "code");
+            if let Some(complete) = complete {
+                let row = button_row(&dialog, &sizer);
+                let open = button(&dialog, &row, "Open in the browser &here instead");
+                let complete = complete.clone();
+                let app = app.clone();
+                open.on_click(move |_| {
+                    if webbrowser::open(&complete).is_err() {
+                        tell(&app, "The browser did not open.", false);
+                    }
+                });
+            }
+        }
+    }
+    let row = button_row(&dialog, &sizer);
+    cancel_button(&dialog, &row, "Cancel");
+    finish(&dialog, sizer);
+    WAITING.with(|w| {
+        *w.borrow_mut() = Some(Waiting {
+            try_no,
+            dialog,
+            cancel: cancel.clone(),
+        })
+    });
+    tell(app, "Waiting for the login to be approved.", true);
+    let answered = dialog.show_modal() == ID_OK;
+    WAITING.with(|w| w.borrow_mut().take());
+    dialog.destroy();
+    let result = BROWSER_RESULT.with(|r| r.borrow_mut().take());
+    match result {
+        Some((n, token)) if answered && n == try_no => {
+            browser_finished(app, address, websocket, token)
+        }
+        _ => {
+            cancel.store(true, Ordering::Relaxed);
             let mut a = app.borrow_mut();
             a.browser_busy = false;
-            a.status_line(&browser_problem(&format!("{e:#}")));
-            return;
+            a.status_line("Did not log in through the browser.");
         }
-    };
-    let opened = webbrowser::open(&login.url).is_ok();
-    app.borrow_mut().set_login_status("");
-    let Some(code) = browser_code_dialog(app, &address, &login.url, opened) else {
-        let mut a = app.borrow_mut();
-        a.browser_busy = false;
-        a.status_line("Did not log in through the browser.");
-        return;
-    };
-    app.borrow_mut().status_line("Checking the code...");
-    let websocket = login.websocket.clone();
-    std::thread::spawn(move || {
-        let token = login.finish(&code);
-        soon(move |app| browser_finished(app, address, websocket, token));
+    }
+}
+
+/// The login was approved, turned down or failed: closes the waiting
+/// dialog, which goes on with it.
+fn browser_answered(app: &Shared, try_no: u64, token: anyhow::Result<String>) {
+    let open = WAITING.with(|w| {
+        w.borrow()
+            .as_ref()
+            .filter(|w| w.try_no == try_no && !w.cancel.load(Ordering::Relaxed))
+            .map(|w| w.dialog)
     });
+    match open {
+        Some(dialog) => {
+            BROWSER_RESULT.with(|r| *r.borrow_mut() = Some((try_no, token)));
+            dialog.end_modal(ID_OK);
+        }
+        None => {
+            // Given up already, or not shown yet (it failed at once).
+            if BROWSER_TRY.with(Cell::get) == try_no
+                && let Err(e) = token
+                && !e.to_string().contains("cancelled")
+            {
+                browser_failed(app, &e);
+            }
+        }
+    }
 }
 
 fn browser_finished(
@@ -762,32 +980,18 @@ fn browser_finished(
     }
 }
 
-/// Asks for the code the server's login page shows. The page's address is
-/// there to copy, for a browser that did not open or another device.
-fn browser_code_dialog(app: &Shared, address: &str, url: &str, opened: bool) -> Option<String> {
+// ---------------------------------------------------------------------
+// Second factors.
+
+/// Asks for one code: `intro` says what for. None if cancelled.
+fn ask_code(app: &Shared, title: &str, intro: &str, label: &str, go: &str) -> Option<String> {
     let frame = app.borrow().w.frame;
-    let dialog = Dialog::builder(&frame, "Log in with your browser").build();
+    let dialog = Dialog::builder(&frame, title).build();
     let sizer = BoxSizer::builder(Orientation::Vertical).build();
-    let first = if opened {
-        "Your browser now shows the server's login page."
-    } else {
-        "The browser did not open. Copy the login page's address below into one."
-    };
-    let intro = format!(
-        "{first} Log in there as {address} and allow Heimdall. The page then shows a code: type it here.\n\nTo log in on another device instead, such as your phone, copy the address and open it there."
-    );
-    text(&dialog, &sizer, &intro);
-    let (page, copy) = copy_field(&dialog, &sizer, "Login page &address", "&Copy address");
-    page.change_value(url);
-    copy_on_click(app, page, copy, "login page's address");
-    let code = field(
-        &dialog,
-        &sizer,
-        "C&ode from the page",
-        TextCtrlStyle::empty(),
-    );
+    text(&dialog, &sizer, intro);
+    let code = field(&dialog, &sizer, label, TextCtrlStyle::empty());
     let row = button_row(&dialog, &sizer);
-    let ok = button(&dialog, &row, "&Log in");
+    let ok = button(&dialog, &row, go);
     ok.set_default();
     cancel_button(&dialog, &row, "Cancel");
     finish(&dialog, sizer);
@@ -796,7 +1000,7 @@ fn browser_code_dialog(app: &Shared, address: &str, url: &str, opened: bool) -> 
         ok.on_click(move |_| {
             if code.get_value().trim().is_empty() {
                 code.set_focus();
-                tell(&app, "Type the code the login page shows.", true);
+                tell(&app, "Type the code first.", true);
             } else {
                 dialog.end_modal(ID_OK);
             }
@@ -806,6 +1010,325 @@ fn browser_code_dialog(app: &Shared, address: &str, url: &str, opened: bool) -> 
     let typed = (dialog.show_modal() == ID_OK).then(|| code.get_value().trim().to_string());
     dialog.destroy();
     typed
+}
+
+/// The password was right and the account asks for a second factor: the
+/// code, or giving up the login.
+pub(crate) fn second_factor_dialog(app: &Shared, totp: bool, problem: Option<String>) {
+    if app.borrow().engine.is_none() {
+        return;
+    }
+    let mut intro = problem.map(|p| format!("{p}\n\n")).unwrap_or_default();
+    intro.push_str(if totp {
+        "Your account asks for a second factor. Type the 6-digit code your authenticator app shows now, or one of your backup codes."
+    } else {
+        "Your account asks for a second factor. Type one of your backup codes. To use a passkey instead, cancel and choose Log in with your browser."
+    });
+    let code = ask_code(app, "Second factor", &intro, "&Code", "&Log in");
+    let a = app.borrow();
+    match code {
+        Some(code) => a.send(Command::SecondFactor(code.into())),
+        None => a.send(Command::Quit),
+    }
+}
+
+/// The Login security dialog, while it is open.
+struct SecurityView {
+    summary: TextCtrl,
+    passkeys: ListBox,
+    remove: Button,
+    status: SecurityStatus,
+    filled: bool,
+}
+
+thread_local! {
+    static SECURITY: RefCell<Option<SecurityView>> = const { RefCell::new(None) };
+}
+
+/// How the account's second factors read, a line each.
+pub(crate) fn describe_security(status: &SecurityStatus) -> String {
+    let mut lines = vec![if status.totp {
+        "Authenticator app: on.".to_string()
+    } else {
+        "Authenticator app: off.".to_string()
+    }];
+    lines.push(match status.passkeys.len() {
+        0 => "Passkeys: none. Add one on your account web page.".to_string(),
+        1 => "Passkeys: 1.".to_string(),
+        n => format!("Passkeys: {n}."),
+    });
+    if status.second_factor() {
+        lines.push(format!("Backup codes left: {}.", status.backup_codes_left));
+    } else {
+        lines.push("Your password alone logs you in.".into());
+    }
+    lines.join("\n")
+}
+
+/// File, Login security: the authenticator app, backup codes and passkeys,
+/// and approving a browser's login with the code its page shows.
+pub(crate) fn security_dialog(app: &Shared) {
+    let (frame, logged_in, server) = {
+        let a = app.borrow();
+        (a.w.frame, a.logged_in(), a.server_url.clone())
+    };
+    if !logged_in {
+        app.borrow_mut().say("Log in first.");
+        return;
+    }
+    let dialog = Dialog::builder(&frame, "Login security").build();
+    let sizer = BoxSizer::builder(Orientation::Vertical).build();
+    text(
+        &dialog,
+        &sizer,
+        "A second factor makes logging in ask for more than your password: a code from an authenticator app, or a passkey. Backup codes get you in if you lose them.",
+    );
+    let border = dialog.from_dip_int(crate::GAP);
+    let summary = field(
+        &dialog,
+        &sizer,
+        "&What is on",
+        TextCtrlStyle::MultiLine | TextCtrlStyle::ReadOnly,
+    );
+    summary.change_value("Asking the server...");
+    let label = StaticText::builder(&dialog).with_label("&Passkeys").build();
+    sizer.add(
+        &label,
+        0,
+        SizerFlag::Left | SizerFlag::Right | SizerFlag::Top,
+        border,
+    );
+    let passkeys = ListBox::builder(&dialog)
+        .with_size(dialog.from_dip(Size::new(TEXT_WIDTH, 100)))
+        .build();
+    sizer.add(&passkeys, 1, SizerFlag::Expand | SizerFlag::All, border);
+    let row = button_row(&dialog, &sizer);
+    let remove = button(&dialog, &row, "&Remove passkey...");
+    remove.enable(false);
+    let add = button(&dialog, &row, "&Add a passkey in the browser");
+    let row = button_row(&dialog, &sizer);
+    let totp_on = button(&dialog, &row, "Set up an au&thenticator app...");
+    let totp_off = button(&dialog, &row, "Turn the authenticator app &off...");
+    let row = button_row(&dialog, &sizer);
+    let codes = button(&dialog, &row, "New &backup codes...");
+    let approve = button(&dialog, &row, "Appro&ve a browser's login...");
+    let row = button_row(&dialog, &sizer);
+    cancel_button(&dialog, &row, "Close");
+    finish(&dialog, sizer);
+
+    SECURITY.with(|s| {
+        *s.borrow_mut() = Some(SecurityView {
+            summary,
+            passkeys,
+            remove,
+            status: SecurityStatus::default(),
+            filled: false,
+        })
+    });
+    let security = |app: &Shared, request: SecurityRequest| {
+        app.borrow().send_msg(ClientMessage::Security { request });
+    };
+    passkeys.on_selection_changed(move |_| {
+        remove.enable(passkeys.get_selection().is_some());
+    });
+    {
+        let app = app.clone();
+        remove.on_click(move |_| {
+            let chosen = SECURITY.with(|s| {
+                let s = s.borrow();
+                let view = s.as_ref()?;
+                let i = view.passkeys.get_selection()? as usize;
+                view.status.passkeys.get(i).cloned()
+            });
+            let Some(passkey) = chosen else {
+                tell(&app, "Select a passkey first.", false);
+                return;
+            };
+            let question = format!(
+                "Remove the passkey {}? It will no longer log you in.",
+                passkey.name
+            );
+            if confirm(&dialog, &question, "Remove passkey") {
+                security(&app, SecurityRequest::RemovePasskey { id: passkey.id });
+            }
+        });
+    }
+    {
+        let app = app.clone();
+        add.on_click(move |_| match engine::account_page(&server) {
+            Some(page) if webbrowser::open(&page).is_ok() => tell(
+                &app,
+                "Your account page is open in the browser: add the passkey there, then choose Refresh here by opening this dialog again.",
+                false,
+            ),
+            _ => tell(&app, "The browser did not open.", false),
+        });
+    }
+    {
+        let app = app.clone();
+        totp_on.on_click(move |_| security(&app, SecurityRequest::TotpStart));
+    }
+    {
+        let app = app.clone();
+        totp_off.on_click(move |_| {
+            if let Some(code) = ask_code(
+                &app,
+                "Turn the authenticator app off",
+                "Type a code from your authenticator app, or a backup code, to turn the app off.",
+                "&Code",
+                "Turn &off",
+            ) {
+                security(&app, SecurityRequest::TotpOff { code });
+            }
+        });
+    }
+    {
+        let app = app.clone();
+        codes.on_click(move |_| {
+            if let Some(code) = ask_code(
+                &app,
+                "New backup codes",
+                "New backup codes replace the old ones. Type a code from your authenticator app, or a backup code, to make them.",
+                "&Code",
+                "&Make new codes",
+            ) {
+                security(&app, SecurityRequest::NewBackupCodes { code });
+            }
+        });
+    }
+    {
+        let app = app.clone();
+        approve.on_click(move |_| {
+            if let Some(code) = ask_code(
+                &app,
+                "Approve a browser's login",
+                "A browser logging in with \"Log in with the app\" shows a code. Type it here to log that browser in as you. Only do this for a browser you are using yourself.",
+                "&Code the browser shows",
+                "&Approve",
+            ) {
+                security(&app, SecurityRequest::ApproveBrowser { code });
+            }
+        });
+    }
+    security(app, SecurityRequest::Status);
+    summary.set_focus();
+    dialog.show_modal();
+    SECURITY.with(|s| s.borrow_mut().take());
+    dialog.destroy();
+}
+
+/// An answer about the account's second factors.
+pub(crate) fn security_came(app: &Shared, event: SecurityEvent) {
+    match event {
+        SecurityEvent::Status { status } => {
+            let said = SECURITY.with(|s| {
+                let mut s = s.borrow_mut();
+                let view = s.as_mut()?;
+                let text = describe_security(&status);
+                view.summary.change_value(&text);
+                view.passkeys.clear();
+                for p in &status.passkeys {
+                    let used = p
+                        .last_used_at
+                        .map(|t| format!(", last used {}", engine::describe_time(t)))
+                        .unwrap_or_default();
+                    view.passkeys.append(&format!(
+                        "{}, added {}{used}",
+                        p.name,
+                        engine::describe_time(p.created_at)
+                    ));
+                }
+                view.remove.enable(false);
+                view.status = status;
+                let first = !std::mem::replace(&mut view.filled, true);
+                Some((first, text))
+            });
+            match said {
+                Some((true, text)) => tell(app, text.replace('\n', " "), false),
+                Some((false, _)) => tell(app, "Updated.", false),
+                None => {}
+            }
+        }
+        SecurityEvent::TotpSetup { secret, uri } => totp_setup_dialog(app, &secret, &uri),
+        SecurityEvent::BackupCodes { codes } => backup_codes_dialog(app, &codes),
+        SecurityEvent::BrowserApproved => tell(app, "The browser is logged in as you.", false),
+    }
+}
+
+/// Setting up an authenticator app: the secret to type or copy into it,
+/// then a code it shows, to turn it on.
+fn totp_setup_dialog(app: &Shared, secret: &str, uri: &str) {
+    let frame = app.borrow().w.frame;
+    let dialog = Dialog::builder(&frame, "Set up an authenticator app").build();
+    let sizer = BoxSizer::builder(Orientation::Vertical).build();
+    text(
+        &dialog,
+        &sizer,
+        "In your authenticator app, add an account by typing in this secret (time-based, 6 digits, every 30 seconds), or by opening the link with it. Then type the code it shows. Nothing changes until you do.",
+    );
+    let (secret_box, copy) = copy_field(&dialog, &sizer, "&Secret", "&Copy secret");
+    secret_box.change_value(secret);
+    copy_on_click(app, secret_box, copy, "secret");
+    let (link_box, copy) = copy_field(&dialog, &sizer, "&Link for the app", "Copy l&ink");
+    link_box.change_value(uri);
+    copy_on_click(app, link_box, copy, "link");
+    let code = field(
+        &dialog,
+        &sizer,
+        "C&ode the app shows",
+        TextCtrlStyle::empty(),
+    );
+    let row = button_row(&dialog, &sizer);
+    let ok = button(&dialog, &row, "&Turn on");
+    ok.set_default();
+    cancel_button(&dialog, &row, "Cancel");
+    finish(&dialog, sizer);
+    {
+        let app = app.clone();
+        ok.on_click(move |_| {
+            if code.get_value().trim().is_empty() {
+                code.set_focus();
+                tell(&app, "Type the code your authenticator app shows.", true);
+            } else {
+                dialog.end_modal(ID_OK);
+            }
+        });
+    }
+    secret_box.set_focus();
+    let typed = (dialog.show_modal() == ID_OK).then(|| code.get_value().trim().to_string());
+    dialog.destroy();
+    if let Some(code) = typed {
+        app.borrow().send_msg(ClientMessage::Security {
+            request: SecurityRequest::TotpConfirm { code },
+        });
+    }
+}
+
+/// New backup codes, shown once.
+fn backup_codes_dialog(app: &Shared, codes: &[String]) {
+    let frame = app.borrow().w.frame;
+    let dialog = Dialog::builder(&frame, "Backup codes").build();
+    let sizer = BoxSizer::builder(Orientation::Vertical).build();
+    text(
+        &dialog,
+        &sizer,
+        "Your backup codes, shown this once. Each logs you in one time if you lose your authenticator app or passkeys. Keep them somewhere safe and private, such as a password manager; older codes no longer work.",
+    );
+    let shown = field(
+        &dialog,
+        &sizer,
+        "Backup &codes",
+        TextCtrlStyle::MultiLine | TextCtrlStyle::ReadOnly,
+    );
+    shown.change_value(&codes.join("\n"));
+    let row = button_row(&dialog, &sizer);
+    let copy = button(&dialog, &row, "&Copy codes");
+    cancel_button(&dialog, &row, "Close");
+    finish(&dialog, sizer);
+    copy_on_click(app, shown, copy, "backup codes");
+    shown.set_focus();
+    dialog.show_modal();
+    dialog.destroy();
 }
 
 // ---------------------------------------------------------------------
@@ -886,7 +1409,10 @@ pub(crate) fn change_password_dialog(app: &Shared) {
     if ok {
         let mut a = app.borrow_mut();
         a.say("Changing your password...");
-        a.send_msg(ClientMessage::ChangePassword { old, new });
+        a.send(Command::ChangePassword {
+            current: old.into(),
+            new: new.into(),
+        });
     }
 }
 
@@ -1260,7 +1786,9 @@ mod tests {
         );
         for address in ["", "kim", "@example.org", "kim@", "kim@a@b"] {
             assert_eq!(
-                check_signup(&form(address, "pw", "pw", "")).unwrap_err().0,
+                check_signup(&form(address, "password", "password", ""))
+                    .unwrap_err()
+                    .0,
                 SignupField::Address,
                 "{address}"
             );
@@ -1272,22 +1800,33 @@ mod tests {
             SignupField::Password
         );
         assert_eq!(
-            check_signup(&form("kim@example.org", "one", "two", ""))
+            check_signup(&form("kim@example.org", "short", "short", ""))
+                .unwrap_err()
+                .0,
+            SignupField::Password
+        );
+        assert_eq!(
+            check_signup(&form("kim@example.org", "password one", "password two", ""))
                 .unwrap_err()
                 .0,
             SignupField::Again
         );
         assert_eq!(
-            check_signup(&form("kim@example.org", "pw", "pw", "not a code"))
-                .unwrap_err()
-                .0,
+            check_signup(&form(
+                "kim@example.org",
+                "password",
+                "password",
+                "not a code"
+            ))
+            .unwrap_err()
+            .0,
             SignupField::Invite
         );
         // A code, or the link it came in.
         let link = format!("heimdall://invite?domain=heimdall.test&code={CODE}");
         for invite in [CODE.to_string(), link] {
             assert_eq!(
-                check_signup(&form("kim@heimdall.test", "pw", "pw", &invite))
+                check_signup(&form("kim@heimdall.test", "password", "password", &invite))
                     .unwrap()
                     .invite
                     .as_deref(),
@@ -1298,7 +1837,7 @@ mod tests {
 
     #[test]
     fn an_invitation_gives_the_domain() {
-        let mut f = form("kim", "pw", "pw", CODE);
+        let mut f = form("kim", "password", "password", CODE);
         f.domain = Some("heimdall.test".into());
         assert_eq!(check_signup(&f).unwrap().address, "kim@heimdall.test");
         // A whole address typed is kept.
@@ -1314,10 +1853,24 @@ mod tests {
     }
 
     #[test]
+    fn new_passwords_are_long_enough() {
+        // The message names the rule's numbers.
+        assert_eq!(
+            (
+                heimdall_core::MIN_PASSWORD_CHARS,
+                heimdall_core::MAX_PASSWORD_CHARS
+            ),
+            (8, 256)
+        );
+        assert!(new_password_problem("short", "short").is_some());
+        assert!(new_password_problem("long enough", "long enough").is_none());
+    }
+
+    #[test]
     fn new_passwords_are_typed_twice() {
-        assert_eq!(new_password_problem("pw", "pw"), None);
+        assert_eq!(new_password_problem("password", "password"), None);
         assert!(!new_password_problem("", "").unwrap().0);
-        assert!(new_password_problem("pw", "pW").unwrap().0);
+        assert!(new_password_problem("password", "passworD").unwrap().0);
     }
 
     #[test]
