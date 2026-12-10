@@ -16,6 +16,9 @@ The first version of the apps:
   Channel menu for channel admins. Everything goes over one logged-in
   connection, so bans hold: a banned account is told and the channel comes
   off its list.
+- Connections over QUIC first, so lost audio is skipped instead of
+  stalling and phones keep the connection across networks, falling back
+  to the WebSocket when UDP is blocked.
 - heimdall-cli, a terminal client for Linux in the spirit of barnard:
   plain lines for console screen readers, F1 to talk, F10 to quit.
   `--browser` logs in by allowing it on the server's web page instead of

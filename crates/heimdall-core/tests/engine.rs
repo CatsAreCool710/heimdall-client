@@ -71,6 +71,11 @@ async fn start_server() -> Server {
 /// With `advertise`, its discovery document gives its own address as the
 /// WebSocket URL, as a server on another host than its domain would.
 async fn start_server_for(domain: &str, advertise: bool) -> Server {
+    start_server_with(domain, advertise, true).await
+}
+
+/// As [`start_server_for`], with QUIC (on a free local port) or without.
+async fn start_server_with(domain: &str, advertise: bool, quic: bool) -> Server {
     // Logs show with --nocapture, for a failing test.
     let log = std::env::var("HEIMDALL_TEST_LOG").ok();
     let _ = tracing_subscriber::fmt()
@@ -95,8 +100,14 @@ async fn start_server_for(domain: &str, advertise: bool) -> Server {
         format!(
             "[server]\ndomain = \"{domain}\"\nbind = \"{addr}\"\n{websocket}\n\
              [database]\npath = \"heimdall.db\"\n\n[push]\nenabled = false\n\n\
+             [quic]\n{quic}\n\n\
              [logging]\nlevel = \"{}\"\n",
-            if log.is_some() { "info" } else { "warn" }
+            if log.is_some() { "info" } else { "warn" },
+            quic = if quic {
+                "bind = \"127.0.0.1:0\""
+            } else {
+                "enabled = false"
+            }
         ),
     )
     .unwrap();
@@ -461,6 +472,27 @@ async fn approve_in_browser(server: &str, url: &str, name: &str) -> String {
         .unwrap();
     let at = page.find("<code>").expect("a code to copy") + 6;
     page[at..at + page[at..].find("</code>").unwrap()].to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quic_first_and_the_websocket_without_it() {
+    for quic in [true, false] {
+        let server = start_server_with("example.org", false, quic).await;
+        let mut c = Client::start(&server, "Kim", PASSWORD);
+        let connected = c.wait(|e| matches!(e, Event::Connected { .. })).await;
+        assert!(
+            matches!(connected, Event::Connected { quic: q, .. } if q == quic),
+            "with QUIC {quic}: {connected:?}"
+        );
+        // Echo plays back either way: audio as datagrams, or WebSocket frames.
+        c.send(Command::TalkStart(echo()));
+        c.wait(|e| matches!(e, Event::Talking(true))).await;
+        c.send(Command::TalkStop);
+        c.wait(|e| matches!(e, Event::Talking(false))).await;
+        c.wait_say("Echo done").await;
+        let voice = c.played().iter().filter(|p| !p.starts_with("tone")).count();
+        assert!(voice >= 3, "with QUIC {quic}: {:?}", c.played());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

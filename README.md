@@ -104,6 +104,10 @@ as a test server: it takes a host, `host:port`, or a full `ws://` or `wss://`
 URL. The address is still typed in full:
 this computer keeps its keys for the account under it.
 
+The app connects over QUIC (UDP) when the server offers it, and over the
+WebSocket when UDP is blocked; the log says which. Over QUIC a lost bit of
+audio is skipped rather than stalling the rest.
+
 With "Stay logged in on this computer" ticked, the server gives the app a
 device token, kept in the system's credential store (Windows Credential
 Manager, or the Secret Service on Linux), and the app logs in by itself

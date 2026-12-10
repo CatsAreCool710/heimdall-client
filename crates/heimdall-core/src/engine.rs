@@ -18,7 +18,6 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use futures_util::{SinkExt, StreamExt};
 use heimdall_e2ee::account::clean_code;
 use heimdall_e2ee::{
     AccountSecret, Applied, Device, Invite, Link, LocalKey, Member, RoomKey, link_code,
@@ -32,9 +31,9 @@ use heimdall_proto::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio_tungstenite::tungstenite::Message;
 
 use crate::audio::Tone;
+use crate::transport::{self, Frame, QuicDoc};
 
 mod moderation;
 pub use moderation::Moderate;
@@ -152,6 +151,9 @@ pub struct Discovery {
     /// Where to connect, such as wss://heimdall.example.org/ws.
     pub websocket: String,
     pub protocol: u32,
+    /// Where it takes QUIC, the first choice; none for the WebSocket alone.
+    #[serde(default)]
+    pub quic: Option<QuicDoc>,
 }
 
 /// Finds the server for a domain, so users only need their address: users
@@ -182,12 +184,41 @@ pub async fn discover_at(url: &str) -> anyhow::Result<Discovery> {
     Ok(doc)
 }
 
-/// Where to connect for this login.
-async fn connect_url(
+/// Where to connect for this login: the WebSocket, and QUIC if the server
+/// offers it.
+async fn connect_route(
     login: &Login,
     events: &mut (dyn FnMut(Event) + Send),
-) -> anyhow::Result<String> {
-    find_server(&login.server, &login.username, events).await
+) -> anyhow::Result<(String, Option<QuicDoc>)> {
+    if !login.server.trim().is_empty() {
+        // A server typed in: ask it about QUIC, briefly. Without an answer,
+        // the WebSocket alone.
+        let ws = server_url(&login.server);
+        let quic = match web_base(&ws) {
+            Some(base) => tokio::time::timeout(
+                Duration::from_secs(3),
+                discover_at(&format!("{base}/.well-known/heimdall")),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|doc| doc.quic),
+            None => None,
+        };
+        return Ok((ws, quic));
+    }
+    let (_, domain) = heimdall_proto::split_address(login.username.trim());
+    let Some(domain) = domain.filter(|d| !d.is_empty()) else {
+        anyhow::bail!("Type your full address, like kim@example.org, or fill in the server.");
+    };
+    let doc = discover(domain)
+        .await
+        .with_context(|| format!("Could not find the Heimdall server for {domain}"))?;
+    events(Event::Say(format!(
+        "Found the server for {domain} at {}.",
+        doc.websocket
+    )));
+    Ok((doc.websocket, doc.quic))
 }
 
 /// The WebSocket for `server` as typed, or else for the address's domain.
@@ -277,6 +308,8 @@ pub enum Event {
         address: String,
         server: String,
         admin: bool,
+        /// Over QUIC; false for the WebSocket fallback.
+        quic: bool,
     },
     /// The server gave this device a token to log in with next time. Keep
     /// it somewhere safe, such as the system keyring.
@@ -395,20 +428,18 @@ enum Talk {
 /// Where a message goes, or what the connection loop should do.
 enum Out {
     /// On the connection now.
-    Account(Message),
+    Account(Frame),
     /// A room request: held until the server sends the challenge that
     /// opens rooms, right after login.
-    Room(Message),
+    Room(Frame),
 }
 
 fn account(msg: ClientMessage) -> Out {
-    Out::Account(Message::Text(msg.to_json().into()))
+    Out::Account(Frame::Text(msg.to_json()))
 }
 
 fn room(request: RoomRequest) -> Out {
-    Out::Room(Message::Text(
-        ClientMessage::Room { request }.to_json().into(),
-    ))
+    Out::Room(Frame::Text(ClientMessage::Room { request }.to_json()))
 }
 
 /// Whose keys seal our turn's audio.
@@ -657,6 +688,8 @@ impl Policy {
 
 struct Session<'a, M: Mic, S: Speaker> {
     url: String,
+    /// Whether the connection is QUIC.
+    quic: bool,
     mic: &'a M,
     speaker: &'a mut S,
     events: &'a mut (dyn FnMut(Event) + Send),
@@ -724,6 +757,8 @@ struct Session<'a, M: Mic, S: Speaker> {
     refreshing: HashSet<String>,
     /// Logged out for good: delete the keys when the session ends.
     wipe: bool,
+    /// Audio for turns not announced yet, with when it came.
+    early: Vec<(Instant, Vec<u8>)>,
     /// Set to end the session, with the reason.
     end: Option<String>,
 }
@@ -750,6 +785,10 @@ pub async fn run<M: Mic, S: Speaker>(
 
 /// How long to wait for the server to give us the floor.
 const FLOOR_WAIT: Duration = Duration::from_secs(5);
+/// How long audio may wait for its turn's start message.
+const EARLY_KEEP: Duration = Duration::from_secs(1);
+/// At most a second of it.
+const MAX_EARLY: usize = 50;
 
 /// Sleeps until `at`, or forever without one.
 async fn sleep_until(at: Option<tokio::time::Instant>) {
@@ -767,7 +806,7 @@ async fn session<M: Mic, S: Speaker>(
     commands: &mut UnboundedReceiver<Command>,
     events: &mut (dyn FnMut(Event) + Send),
 ) -> anyhow::Result<String> {
-    let url = connect_url(&login, events).await?;
+    let (url, quic) = connect_route(&login, events).await?;
     tracing::info!(key_store = ?login.key_store, username = %login.username, "opening keys");
     let keys = Device::open(login.key_store.as_deref())
         .await
@@ -780,12 +819,9 @@ async fn session<M: Mic, S: Speaker>(
     );
     let echo = LocalKey::new()?;
     tracing::info!("connecting to {url}");
-    let (ws, _) = tokio_tungstenite::connect_async(&url)
-        .await
-        .with_context(|| format!("Could not connect to {url}"))?;
-    let (mut acc_tx, mut acc_rx) = ws.split();
+    let mut link = transport::connect(&url, quic.as_ref()).await?;
     // Room requests made before the challenge came.
-    let mut room_queue: Vec<Message> = Vec::new();
+    let mut room_queue: Vec<Frame> = Vec::new();
 
     let device = login.remember_as.clone();
     let key_device = Some(keys.id().to_string());
@@ -804,10 +840,11 @@ async fn session<M: Mic, S: Speaker>(
             key_device,
         },
     };
-    acc_tx.send(Message::Text(first.to_json().into())).await?;
+    link.send(Frame::Text(first.to_json())).await?;
 
     let mut s = Session {
         url: url.clone(),
+        quic: link.is_quic(),
         mic,
         speaker,
         events,
@@ -850,6 +887,7 @@ async fn session<M: Mic, S: Speaker>(
         recovering: None,
         refreshing: HashSet::new(),
         wipe: false,
+        early: Vec::new(),
         end: None,
     };
 
@@ -861,15 +899,15 @@ async fn session<M: Mic, S: Speaker>(
                 Vec::new()
             }
 
-            msg = acc_rx.next() => {
+            msg = link.recv() => {
                 let msg = match msg {
                     Some(Ok(m)) => m,
                     Some(Err(e)) => return Ok(format!("Connection lost: {e}")),
                     None => return Ok("The server closed the connection.".into()),
                 };
                 match msg {
-                    Message::Text(t) => {
-                        let Ok(event) = ServerMessage::from_json(t.as_str()) else {
+                    Frame::Text(t) => {
+                        let Ok(event) = ServerMessage::from_json(&t) else {
                             s.say("Got a message from the server that this version does not understand.");
                             continue;
                         };
@@ -882,12 +920,10 @@ async fn session<M: Mic, S: Speaker>(
                         }
                         s.server_message(event).await?
                     }
-                    Message::Binary(bytes) => {
+                    Frame::Binary(bytes) => {
                         s.audio_in(&bytes);
                         Vec::new()
                     }
-                    Message::Close(_) => return Ok("The server closed the connection.".into()),
-                    _ => Vec::new(),
                 }
             }
 
@@ -905,13 +941,13 @@ async fn session<M: Mic, S: Speaker>(
         };
         if s.challenge.is_some() {
             for m in room_queue.drain(..) {
-                acc_tx.send(m).await?;
+                link.send(m).await?;
             }
         }
         for o in out {
             match o {
-                Out::Account(m) => acc_tx.send(m).await?,
-                Out::Room(m) if s.challenge.is_some() => acc_tx.send(m).await?,
+                Out::Account(m) => link.send(m).await?,
+                Out::Room(m) if s.challenge.is_some() => link.send(m).await?,
                 Out::Room(m) => room_queue.push(m),
             }
         }
@@ -920,7 +956,7 @@ async fn session<M: Mic, S: Speaker>(
         }
     }
 
-    let _ = acc_tx.send(Message::Close(None)).await;
+    link.close().await;
     if s.wipe {
         // Logged out for good: this install's keys go too.
         s.keys
@@ -2035,7 +2071,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
         .encode();
         self.seq += 1;
-        Some(Out::Account(Message::Binary(frame.into())))
+        Some(Out::Account(Frame::Binary(frame)))
     }
 
     /// The message that ends our turn.
@@ -2093,6 +2129,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             return;
         };
         let Some(incoming) = self.streams.get_mut(&frame.stream) else {
+            // Over QUIC a turn's first frames can beat the message that
+            // starts it: keep them a moment.
+            self.early.retain(|(at, _)| at.elapsed() < EARLY_KEEP);
+            if self.early.len() < MAX_EARLY {
+                self.early.push((Instant::now(), bytes.to_vec()));
+            }
             return;
         };
         if incoming.held {
@@ -2342,6 +2384,15 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         tracing::debug!(stream, held, "incoming turn");
         self.speaker.voice_started(stream);
         self.speaker.tone(Tone::IncomingStart);
+        let early = std::mem::take(&mut self.early);
+        for (at, bytes) in early {
+            let ours = AudioDown::decode(&bytes).is_ok_and(|f| f.stream == stream);
+            if ours && at.elapsed() < EARLY_KEEP {
+                self.audio_in(&bytes);
+            } else if !ours {
+                self.early.push((at, bytes));
+            }
+        }
     }
 
     fn incoming_end(&mut self, stream: u32, reason: Option<String>) {
@@ -2815,6 +2866,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     address,
                     server: self.url.clone(),
                     admin,
+                    quic: self.quic,
                 });
                 out.extend(self.welcome(name, domain, identity, devices).await?);
             }
