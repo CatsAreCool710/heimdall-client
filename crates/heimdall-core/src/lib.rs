@@ -6,6 +6,7 @@
 
 pub mod audio;
 pub mod engine;
+pub mod history;
 pub mod links;
 pub mod logs;
 pub mod oauth;

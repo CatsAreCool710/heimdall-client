@@ -26,15 +26,17 @@ use heimdall_e2ee::{
 use heimdall_proto::{
     AccountInfo, AudioDown, AudioUp, Availability, ChannelInfo, ClientMessage, ContactInfo,
     DEFAULT_PORT, DeviceCert, ECHO, IdentityInfo, InboxItem, MAX_STATUS_MESSAGE, PROTOCOL_VERSION,
-    PendingSignup, RoomCommit, RoomEvent, RoomRequest, ServerMessage, SignupMode, Status, Target,
-    address_key, is_echo, name_key, same_address,
+    PendingSignup, Retention, RoomCommit, RoomEvent, RoomRequest, ServerMessage, SignupMode,
+    Status, Target, address_key, is_echo, name_key, same_address,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::audio::Tone;
+use crate::history::{History, HistoryItem, Limits};
 use crate::transport::{self, Frame, QuicDoc};
 
+mod messages;
 mod moderation;
 pub use moderation::Moderate;
 
@@ -118,22 +120,15 @@ pub fn account_page(websocket: &str) -> Option<String> {
 /// The server's web pages and API, on the host the app connects to:
 /// wss://heimdall.example.org/ws gives https://heimdall.example.org.
 pub fn web_base(websocket: &str) -> Option<String> {
-    let url = reqwest::Url::parse(websocket).ok()?;
+    let mut url = reqwest::Url::parse(websocket).ok()?;
     let scheme = match url.scheme() {
         "wss" => "https",
         "ws" => "http",
         _ => return None,
     };
-    let host = url.host_str()?;
-    let host = if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host.to_string()
-    };
-    Some(match url.port() {
-        Some(port) => format!("{scheme}://{host}:{port}"),
-        None => format!("{scheme}://{host}"),
-    })
+    url.set_scheme(scheme).ok()?;
+    url.host_str()?;
+    Some(url.origin().ascii_serialization())
 }
 
 /// How a status reads: "away, walking the dog".
@@ -300,6 +295,45 @@ pub enum Command {
     },
     /// Hear only this conversation; `None` hears them all again.
     Solo(Option<Target>),
+    /// Get a contact's attention, or a channel's for its admins.
+    Nudge(Target),
+    /// Send a text message.
+    SendMessage {
+        to: Target,
+        text: String,
+    },
+    /// Show a conversation's history on this device ([`Event::History`]).
+    History(Target),
+    /// Play the next missed turn of a conversation, and the ones after it.
+    PlayMissed(Target),
+    /// Play one voice item of the history.
+    PlayItem {
+        conversation: Target,
+        id: i64,
+    },
+    /// Play the last turn played again.
+    PlayAgain,
+    StopPlaying,
+    /// Mark a voice item heard, or not.
+    MarkHeard {
+        conversation: Target,
+        id: i64,
+        heard: bool,
+    },
+    /// Delete an item from this device; with `everywhere`, from the server
+    /// too (one's own, or anyone's for a channel's admins).
+    DeleteItem {
+        conversation: Target,
+        id: i64,
+        everywhere: bool,
+    },
+    /// Delete a conversation's history from this device, or every one's.
+    ClearHistory(Option<Target>),
+    /// How long the server keeps a conversation's history: a contact's for
+    /// both sides (the lower setting wins), a channel's for its admins.
+    SetRetention(Target, Retention),
+    /// How much this device keeps.
+    HistoryLimits(Limits),
     SetStatus(Status),
     /// Show the safety words to compare with a contact
     /// ([`Event::SafetyWords`]).
@@ -395,6 +429,35 @@ pub enum Event {
     /// The server turned the login down (wrong password, a saved login
     /// that was revoked, ...). `Closed` follows with the reason.
     LoginRefused,
+    /// Someone nudged us, or a channel we are in.
+    Nudged { conversation: Target, from: String },
+    /// A history item came or changed: a message (`live` when it just
+    /// came, to be read out), a turn heard, missed or played.
+    Item {
+        conversation: Target,
+        item: HistoryItem,
+        live: bool,
+    },
+    /// A conversation's history on this device, oldest first.
+    History {
+        conversation: Target,
+        items: Vec<HistoryItem>,
+    },
+    /// A history item is gone, by its id here.
+    ItemRemoved { conversation: Target, id: i64 },
+    /// Turns waiting to be played, per conversation.
+    Missed(Vec<(Target, u32)>),
+    /// From the server's admins, to everyone.
+    Announcement { text: String, at: i64 },
+    /// The server's message of the day, if any.
+    Motd(Option<String>),
+    /// How long the server keeps history for us, as we asked.
+    Keep(Retention),
+    /// How long the server keeps a conversation's history.
+    Retention {
+        conversation: Target,
+        retention: Retention,
+    },
     /// The session is over; the text says why.
     Closed(String),
 }
@@ -444,14 +507,15 @@ pub fn is_local_host(host: &str) -> bool {
 }
 
 /// The host of `host:port`, `[v6]:port` or a bare host.
-fn host_part(authority: &str) -> &str {
-    if let Some(rest) = authority.strip_prefix('[') {
-        return rest.split(']').next().unwrap_or(rest);
-    }
-    match authority.split_once(':') {
-        // One colon: a port. More: an IPv6 address without brackets.
-        Some((host, port)) if !port.contains(':') => host,
-        _ => authority,
+fn host_part(authority: &str) -> String {
+    match authority.parse::<http::uri::Authority>() {
+        Ok(a) => a
+            .host()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string(),
+        // An IPv6 address without brackets.
+        Err(_) => authority.to_string(),
     }
 }
 
@@ -499,7 +563,7 @@ pub fn server_url(server: &str) -> String {
         None => (rest, "/ws".to_string()),
     };
     let scheme = match scheme.as_str() {
-        "" if is_local_host(host_part(host)) => "ws".to_string(),
+        "" if is_local_host(&host_part(host)) => "ws".to_string(),
         "" => "wss".to_string(),
         _ => scheme,
     };
@@ -583,6 +647,11 @@ struct Incoming {
     held: bool,
     /// Not heard (solo on another conversation): its audio is dropped.
     ignored: bool,
+    /// Its audio as played, by sealed counter, to keep in the history.
+    recorded: Vec<(u64, Vec<u8>)>,
+    /// When it started, by our clock.
+    at: u64,
+    started: Instant,
     /// Already told the user a frame would not open.
     warned: bool,
     /// Frames played and frames that would not open, for the log.
@@ -605,6 +674,11 @@ enum Note {
     /// Sent with a request to talk, so listeners know who it is. `turn`
     /// is the turn's random id: its audio opens only with it.
     Talk { turn: String },
+    /// A text message, sealed with the room's text keys. `id` is a UUID
+    /// (version 7), so a copy that comes twice shows once.
+    Text { id: String, body: String },
+    /// Get the others' attention.
+    Nudge,
 }
 
 /// A note as sealed: its body, stamped with the time, and the sending
@@ -780,6 +854,12 @@ struct Room {
     talk_limit: u32,
     /// For a channel: its admin key and rules.
     channel: Option<moderation::ChannelInfo>,
+    /// How long the server keeps its history, and its newest number there.
+    retention: Retention,
+    last: u64,
+    /// Asked the server for what was said since this device last caught
+    /// up.
+    caught_up: bool,
 }
 
 impl Room {
@@ -954,6 +1034,23 @@ struct Session<'a, M: Mic, S: Speaker> {
     seen_turns: HashMap<Turn, Instant>,
     /// Set to end the session, with the reason.
     end: Option<String>,
+    /// This device's own history.
+    history: History,
+    /// How many items of a conversation's history to show.
+    history_shown: u32,
+    /// How long the server keeps history at most.
+    server_retention: Retention,
+    /// Who nudged us lately.
+    nudges: HashMap<String, Instant>,
+    /// A stored turn playing, or waiting to.
+    replay: Option<messages::Replay>,
+    /// A stored turn being downloaded: room and number.
+    downloading: Option<(String, u64)>,
+    last_played: Option<(String, i64)>,
+    /// Our turn's audio as sent, and when it started.
+    own_frames: Vec<(u64, Vec<u8>)>,
+    own_at: u64,
+    own_started: Instant,
 }
 
 /// Logs in and runs until the connection closes or the UI quits.
@@ -1015,7 +1112,8 @@ async fn session<M: Mic, S: Speaker>(
 ) -> anyhow::Result<String> {
     let (url, quic) = connect_route(&login, events).await?;
     tracing::info!(key_store = ?login.key_store, username = %login.username, "opening keys");
-    let keys = match Device::open(login.key_store.as_deref()).await {
+    let key_store = login.key_store.clone();
+    let mut keys = match Device::open(key_store.as_deref()).await {
         Ok(keys) => keys,
         Err(e) if e.downcast_ref::<heimdall_e2ee::KeyStoreInUse>().is_some() => {
             anyhow::bail!(
@@ -1031,6 +1129,11 @@ async fn session<M: Mic, S: Speaker>(
         "keys opened"
     );
     let echo = LocalKey::new()?;
+    let history = open_history(
+        &mut keys,
+        key_store.as_ref().map(|k| crate::history::path_for(k)),
+    )
+    .await?;
     tracing::info!("connecting to {url}");
     let mut link = transport::connect(&url, quic.as_ref()).await?;
     // Room requests made before the challenge came.
@@ -1109,6 +1212,16 @@ async fn session<M: Mic, S: Speaker>(
         echo_pending: false,
         seen_turns: HashMap::new(),
         end: None,
+        history,
+        history_shown: 500,
+        server_retention: Retention::NONE,
+        nudges: HashMap::new(),
+        replay: None,
+        downloading: None,
+        last_played: None,
+        own_frames: Vec::new(),
+        own_at: 0,
+        own_started: Instant::now(),
     };
 
     // However the session ends (the server closing it after a log out, a
@@ -1117,7 +1230,10 @@ async fn session<M: Mic, S: Speaker>(
     loop {
         let floor_deadline = s.floor_deadline();
         let warn_at = s.warn_at;
+        let replay_at = s.replay_due();
         let out = tokio::select! {
+            _ = sleep_until(replay_at) => s.replay_tick(),
+
             _ = sleep_until(floor_deadline) => {
                 s.floor_timeout();
                 Vec::new()
@@ -1190,14 +1306,43 @@ async fn session<M: Mic, S: Speaker>(
 
     // Not waiting long on a server that has stopped answering.
     let _ = tokio::time::timeout(Duration::from_secs(3), link.close()).await;
+    // The history file is closed before it may be deleted.
+    drop(s.history);
     if s.wipe {
-        // Logged out for good: this install's keys go too.
+        // Logged out for good: this install's keys and history go too.
         s.keys
             .destroy()
             .await
             .context("Deleting this device's encryption keys")?;
+        if let Some(key_store) = &key_store {
+            crate::history::destroy(key_store);
+        }
     }
     ended
+}
+
+/// Opens this device's history, next to its keys, sealed with a key of
+/// its own that the key store keeps.
+async fn open_history(keys: &mut Device, path: Option<PathBuf>) -> anyhow::Result<History> {
+    use chacha20poly1305::KeyInit;
+    let key = match keys
+        .recall("history key")
+        .await?
+        .and_then(|k| heimdall_proto::from_b64(&k))
+        .and_then(|k| <[u8; 32]>::try_from(k).ok())
+    {
+        Some(key) => zeroize::Zeroizing::new(key),
+        None => {
+            let key: [u8; 32] = chacha20poly1305::XChaCha20Poly1305::generate_key(
+                &mut chacha20poly1305::aead::OsRng,
+            )
+            .into();
+            keys.remember("history key", &heimdall_proto::to_b64(&key))
+                .await?;
+            zeroize::Zeroizing::new(key)
+        }
+    };
+    History::open(path, *key).await
 }
 
 /// The local part of an address, for when nothing better is known.
@@ -1521,6 +1666,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     clean: false,
                     talk_limit: 0,
                     channel: None,
+                    retention: Retention::NONE,
+                    last: 0,
+                    caught_up: false,
                 },
             );
             out.extend(self.open_room(&id));
@@ -1692,6 +1840,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             self.emit(Event::Secured(conversation));
             out.extend(self.announce(id, None, true));
             self.lists_changed();
+            out.extend(self.catch_up(id));
         }
         let members = self.keys.members(id);
         let unknown: HashSet<String> = members
@@ -2374,7 +2523,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             // Someone who should not be there turned up mid-turn: nothing
             // more goes out until they are taken out.
             Some(Source::Room(id)) if !self.room_clean(id) => return None,
-            Some(Source::Room(id)) => self.keys.encrypt_audio(id, &self.turn, &payload),
+            Some(Source::Room(id)) => {
+                if self.own_frames.len() < messages::MAX_RECORDED {
+                    self.own_frames.push((u64::from(self.seq), payload.clone()));
+                }
+                self.keys.encrypt_audio(id, &self.turn, &payload)
+            }
             None => return None,
         };
         let frame = AudioUp {
@@ -2399,8 +2553,15 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
     }
 
-    /// Our turn is over: nothing of it is left.
+    /// Our turn is over: nothing of it is left but what the history keeps.
     fn turn_over(&mut self) {
+        let frames = std::mem::take(&mut self.own_frames);
+        if let Some(Source::Room(id)) = self.talk_to.clone() {
+            let address = self.address.clone();
+            let turn = self.turn;
+            let millis = u32::try_from(self.own_started.elapsed().as_millis()).unwrap_or(u32::MAX);
+            self.keep_turn(&id, &address, &turn, self.own_at, millis, frames);
+        }
         self.warn_at = None;
         self.talk = Talk::Idle;
         self.held.clear();
@@ -2498,6 +2659,11 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         match opened {
             Ok((voice, seq)) => {
                 incoming.frames += 1;
+                if incoming.source != Source::Echo
+                    && incoming.recorded.len() < messages::MAX_RECORDED
+                {
+                    incoming.recorded.push((u64::from(seq), voice.clone()));
+                }
                 self.speaker.voice_frame(stream, seq, &voice)
             }
             Err(e) if !incoming.warned => {
@@ -2583,6 +2749,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             }
         };
         tracing::debug!(to = target_name(&to), "asking for the floor");
+        self.own_frames.clear();
+        self.own_at = unix_now();
+        self.own_started = Instant::now();
         self.talk_to = Some(source);
         self.turn = turn;
         self.mic.begin_turn();
@@ -2759,6 +2928,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 base: None,
                 held,
                 ignored: false,
+                recorded: Vec::new(),
+                at: unix_now(),
+                started: Instant::now(),
                 warned: false,
                 frames: 0,
                 failed: 0,
@@ -2798,6 +2970,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 base: None,
                 held: false,
                 ignored: true,
+                recorded: Vec::new(),
+                at: unix_now(),
+                started: Instant::now(),
                 warned: false,
                 frames: 0,
                 failed: 0,
@@ -2853,6 +3028,17 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             "incoming turn over"
         );
         self.speaker.voice_ended(speaker_stream);
+        if let (Source::Room(id), Some((address, _))) = (&incoming.source, &incoming.talker) {
+            let millis = u32::try_from(incoming.started.elapsed().as_millis()).unwrap_or(u32::MAX);
+            self.keep_turn(
+                id,
+                address,
+                &incoming.turn,
+                incoming.at,
+                millis,
+                incoming.recorded,
+            );
+        }
         match reason {
             Some(why) => self.say(format!("{} stopped: {why}.", incoming.from)),
             None => self.say(format!("{} done.", incoming.from)),
@@ -3182,6 +3368,41 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 out
             }
             Command::Moderate { channel, what } => self.moderate(&channel, what),
+            Command::Nudge(to) => self.nudge(to),
+            Command::SendMessage { to, text } => self.send_message(to, text),
+            Command::History(of) => {
+                self.show_history(of);
+                Vec::new()
+            }
+            Command::PlayMissed(of) => self.play_missed(of),
+            Command::PlayItem { conversation, id } => self.play_item(conversation, id),
+            Command::PlayAgain => self.play_again(),
+            Command::StopPlaying => {
+                self.stop_replay();
+                Vec::new()
+            }
+            Command::MarkHeard {
+                conversation,
+                id,
+                heard,
+            } => {
+                self.mark_heard(conversation, id, heard);
+                Vec::new()
+            }
+            Command::DeleteItem {
+                conversation,
+                id,
+                everywhere,
+            } => self.delete_item(conversation, id, everywhere),
+            Command::ClearHistory(of) => {
+                self.clear_history(of);
+                Vec::new()
+            }
+            Command::SetRetention(of, retention) => self.set_retention(of, retention),
+            Command::HistoryLimits(limits) => {
+                self.history.set_limits(limits);
+                Vec::new()
+            }
             Command::Solo(target) => {
                 match &target {
                     Some(t) => self.say(format!("Solo: only {} is heard.", target_name(t))),
@@ -3330,6 +3551,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 device_token,
                 identity,
                 devices,
+                motd,
+                history,
+                keep,
                 ..
             } => {
                 if let Some(why) = self.wrong_account(&name, &address, &domain) {
@@ -3353,8 +3577,15 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     admin,
                     quic: self.quic,
                 });
+                self.server_history(history);
+                self.motd(motd, true);
+                self.emit(Event::Keep(keep));
                 out.extend(self.welcome(name, domain, identity, devices).await?);
+                self.missed_changed();
             }
+            ServerMessage::Announcement { at, text, .. } => self.announcement(at, text),
+            ServerMessage::Motd { motd } => self.motd(motd, false),
+            ServerMessage::Keep { keep } => self.emit(Event::Keep(keep)),
             ServerMessage::IdentityChanged { identity } => {
                 let ours = self.keys.secret().map(AccountSecret::identity_info);
                 self.identity = Some(identity.clone());
@@ -3555,15 +3786,48 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 others,
                 talk_limit,
                 channel,
+                retention,
+                last,
                 ..
             } => {
                 if let Some(r) = self.rooms.get_mut(&id) {
                     r.opened = true;
                     r.subs = others.into_iter().map(|s| (s, None)).collect();
+                    r.retention = retention;
+                    r.last = last;
+                    r.caught_up = false;
                 }
                 out.extend(self.channel_state(&id, channel, talk_limit));
                 out.extend(self.fetch(&id));
+                out.extend(self.catch_up(&id));
             }
+            RoomEvent::Nudged { room: id, data, .. } => self.nudged(id, data),
+            RoomEvent::Message {
+                room: id,
+                seq,
+                data,
+                ..
+            } => self.message(id, seq, data),
+            RoomEvent::History {
+                room: id,
+                messages,
+                more,
+            } => out.extend(self.history_page(id, messages, more)),
+            RoomEvent::Missed { room: id, turns } => out.extend(self.missed_turns(id, turns)),
+            RoomEvent::Turn {
+                room: id,
+                seq,
+                epoch,
+                note,
+                frames,
+                ..
+            } => out.extend(self.turn_fetched(id, seq, epoch, note, frames)),
+            RoomEvent::TurnStored { room: id, turn } => self.turn_stored(id, turn),
+            RoomEvent::Removed { room: id, seq } => self.removed(id, seq),
+            RoomEvent::RetentionChanged {
+                room: id,
+                retention,
+            } => self.retention_changed(id, retention),
             RoomEvent::ChannelChanged {
                 room: id,
                 state,
@@ -3719,6 +3983,30 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
         out
     }
+}
+
+/// How long history is kept, for the user.
+pub fn describe_retention(r: &Retention) -> String {
+    let part = |n: u32, unit: &str, count: u32, what: &str| -> String {
+        if n == 0 || count == 0 {
+            return format!("no {what}");
+        }
+        let time = if n == u32::MAX {
+            "as long as the server allows".to_string()
+        } else {
+            format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+        };
+        if count == u32::MAX {
+            format!("{what} for {time}")
+        } else {
+            format!("{what} for {time}, at most {count}")
+        }
+    };
+    format!(
+        "{} and {}",
+        part(r.text_days, "day", r.text_count, "messages"),
+        part(r.voice_hours, "hour", r.voice_count, "voice")
+    )
 }
 
 /// An error's text, ready to end with a full stop of our own.

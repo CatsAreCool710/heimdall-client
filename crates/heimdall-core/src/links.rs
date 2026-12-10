@@ -115,33 +115,12 @@ pub fn write_private(file: &Path, contents: &str) -> std::io::Result<()> {
         .parent()
         .ok_or_else(|| std::io::Error::other("no folder"))?;
     create_private_dir(dir)?;
-    let mut name = file.file_name().unwrap_or_default().to_os_string();
-    name.push(".new");
-    let temp = dir.join(name);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let result = (|| {
-        let mut out = options.open(&temp)?;
-        #[cfg(unix)]
-        {
-            // Left from before, with wider permissions.
-            use std::os::unix::fs::PermissionsExt;
-            out.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        out.write_all(contents.as_bytes())?;
-        out.sync_all()?;
-        drop(out);
-        std::fs::rename(&temp, file)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    result
+    // Made only this user's (0600 on Unix), deleted if anything fails.
+    let mut out = tempfile::NamedTempFile::new_in(dir)?;
+    out.write_all(contents.as_bytes())?;
+    out.as_file().sync_all()?;
+    out.persist(file).map_err(|e| e.error)?;
+    Ok(())
 }
 
 pub fn forget_token(address: &str) {
@@ -171,28 +150,20 @@ pub fn data_dir() -> Option<PathBuf> {
     if let Some(dir) = portable_dir() {
         return Some(dir.to_path_buf());
     }
-    if cfg!(windows) {
-        std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("Heimdall"))
+    let name = if cfg!(windows) {
+        "Heimdall"
     } else {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share"))
-            })
-            .map(|d| d.join("heimdall"))
-    }
+        "heimdall"
+    };
+    dirs::data_dir().map(|d| d.join(name))
 }
 
 /// A name for this device on the account page: the computer's name.
 pub fn device_label() -> String {
-    let host = std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
+    let host = gethostname::gethostname()
+        .into_string()
         .ok()
-        .or_else(|| {
-            std::fs::read_to_string("/etc/hostname")
-                .ok()
-                .map(|h| h.trim().to_string())
-        })
+        .map(|h| h.trim().to_string())
         .filter(|h| !h.is_empty());
     match host {
         Some(host) => format!("Heimdall on {host}"),
@@ -317,7 +288,7 @@ fn instance_name_for(portable: Option<&Path>) -> String {
         path = path.to_lowercase();
     }
     let digest = Sha256::digest(path.as_bytes());
-    let short: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
+    let short = hex::encode(&digest[..4]);
     format!("{BASE}-{short}")
 }
 

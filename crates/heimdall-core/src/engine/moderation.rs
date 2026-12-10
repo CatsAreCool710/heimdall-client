@@ -42,6 +42,8 @@ pub(super) enum RuleChange {
     AddAdmin(String),
     RemoveAdmin(String),
     Domains(Domains),
+    History(heimdall_proto::Retention),
+    Welcome(String),
 }
 
 impl RuleChange {
@@ -64,6 +66,8 @@ impl RuleChange {
                 p.admins.retain(|a| !a.eq_ignore_ascii_case(address))
             }
             RuleChange::Domains(domains) => p.domains = domains.clone(),
+            RuleChange::History(r) => p.history = Some(*r),
+            RuleChange::Welcome(text) => p.welcome = text.clone(),
         }
     }
 }
@@ -100,6 +104,10 @@ pub enum Moderate {
     RemoveAdmin(String),
     /// Which servers' accounts may be in the channel.
     Servers(Domains),
+    /// How long the server keeps the channel's history.
+    History(heimdall_proto::Retention),
+    /// What people joining are told; empty for nothing.
+    Welcome(String),
     /// Say who the admins are and what the rules are.
     Show,
 }
@@ -142,6 +150,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     /// For a channel this device is an admin of: the signature that lets
     /// a turn take the floor from whoever has it.
     pub(super) fn takeover(&self, id: &str) -> Option<Vec<u8>> {
+        self.admin_signature(id, "talk")
+    }
+
+    /// This device's admin signature on `action` in a channel, if it is
+    /// an admin there.
+    pub(super) fn admin_signature(&self, id: &str, action: &str) -> Option<Vec<u8>> {
         let Target::Channel(name) = &self.rooms.get(id)?.conversation else {
             return None;
         };
@@ -150,7 +164,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         // Only if the server knows this key as the channel's.
         let info = self.rooms.get(id)?.channel.as_ref()?;
         (info.admin_key.as_ref() == Some(&admin.public()))
-            .then(|| admin.sign_action(challenge, id, "talk"))
+            .then(|| admin.sign_action(challenge, id, action))
     }
 
     /// A new channel: its admin key, kept until the server says it exists.
@@ -661,6 +675,22 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 out.extend(self.tidy(&id));
                 out
             }
+            Moderate::History(retention) => {
+                self.say(format!(
+                    "{channel} now keeps {}.",
+                    super::describe_retention(&retention)
+                ));
+                self.publish(&id, RuleChange::History(retention))
+            }
+            Moderate::Welcome(text) => {
+                let text = super::one_line(&text, heimdall_proto::MAX_ANNOUNCEMENT_CHARS);
+                self.say(if text.is_empty() {
+                    format!("{channel} has no welcome message now.")
+                } else {
+                    format!("People joining {channel} are now told: {text}")
+                });
+                self.publish(&id, RuleChange::Welcome(text))
+            }
         }
     }
 
@@ -746,6 +776,18 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 Domains::Allow(l) => parts.push(format!("Only accounts of {}.", l.join(", "))),
                 Domains::Block(l) => parts.push(format!("Not accounts of {}.", l.join(", "))),
             }
+            if !r.welcome.is_empty() {
+                parts.push(format!(
+                    "Welcome message: {}",
+                    super::one_line(&r.welcome, heimdall_proto::MAX_ANNOUNCEMENT_CHARS)
+                ));
+            }
+        }
+        if let Some(r) = self.rooms.get(id) {
+            parts.push(format!(
+                "The server keeps {}.",
+                super::describe_retention(&r.retention)
+            ));
         }
         self.say(format!("{channel}: {}", parts.join(" ")));
         Vec::new()

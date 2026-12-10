@@ -72,11 +72,8 @@ impl Saved {
 
     fn store(&self) {
         let Some(path) = Saved::path() else { return };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
         if let Ok(text) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, text);
+            let _ = links::write_private(&path, &text);
         }
     }
 }
@@ -87,6 +84,8 @@ struct State {
     items: Vec<Item>,
     /// The conversation F1 talks to.
     current: Option<Target>,
+    /// Turns waiting to be played, per conversation.
+    missed: Vec<(Target, u32)>,
     talking: bool,
     connected: bool,
     /// Our own address, once logged in.
@@ -353,6 +352,19 @@ fn run(args: Args, saved: &mut Saved) -> anyhow::Result<()> {
                 }
                 Input::Sounds(arg) => println!("{}", printable(&sounds::command(&arg))),
                 Input::Say(text) => println!("{}", printable(&text)),
+                Input::Missed => {
+                    let s = state.lock();
+                    if s.missed.is_empty() {
+                        println!("No missed turns.");
+                    }
+                    for (target, n) in &s.missed {
+                        println!(
+                            "{}: {n} missed turn{}.",
+                            engine::target_name(target),
+                            if *n == 1 { "" } else { "s" }
+                        );
+                    }
+                }
                 Input::Engine(command) => {
                     if state.lock().connected {
                         send(&engine, command);
@@ -609,6 +621,48 @@ fn on_event(
         }
         Event::Say(text) => say(text),
         Event::Secured(_) | Event::Linked => {}
+        Event::Item {
+            conversation,
+            item,
+            live: true,
+        } if !item.own => {
+            if let heimdall_core::history::ItemKind::Text { text } = &item.kind {
+                say(format!(
+                    "{} in {}: {text}",
+                    item.name,
+                    engine::target_name(&conversation)
+                ));
+            }
+        }
+        Event::History {
+            conversation,
+            items,
+        } => {
+            let name = engine::target_name(&conversation);
+            if items.is_empty() {
+                say(format!("Nothing kept of {name} on this computer."));
+            } else {
+                say(format!("History of {name}:"));
+                for item in items {
+                    say(item.line());
+                }
+            }
+        }
+        Event::Missed(counts) => state.lock().missed = counts,
+        Event::Retention {
+            conversation,
+            retention,
+        } => say(format!(
+            "The server now keeps {} of {}.",
+            engine::describe_retention(&retention),
+            engine::target_name(&conversation)
+        )),
+        Event::Nudged { .. }
+        | Event::Item { .. }
+        | Event::ItemRemoved { .. }
+        | Event::Announcement { .. }
+        | Event::Motd(_)
+        | Event::Keep(_) => {}
         Event::Talking(on) => {
             let mut s = state.lock();
             // Our own key press already set it; otherwise the engine ended

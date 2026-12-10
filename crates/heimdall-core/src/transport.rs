@@ -114,14 +114,9 @@ fn frame(kind: u8, body: &[u8]) -> Bytes {
     f.freeze()
 }
 
+/// A SHA-256 fingerprint in hex.
 fn unhex(text: &str) -> Option<Vec<u8>> {
-    if text.len() != 64 {
-        return None;
-    }
-    (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
-        .collect()
+    (text.len() == 64).then(|| hex::decode(text).ok()).flatten()
 }
 
 async fn connect_quic(websocket: &str, doc: &QuicDoc) -> anyhow::Result<Link> {

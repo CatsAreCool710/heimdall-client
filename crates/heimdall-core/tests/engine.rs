@@ -1155,6 +1155,136 @@ async fn keys_carry_over_and_logging_out_deletes_them() {
     kim.send(Command::Quit);
     kim.wait(|e| matches!(e, Event::Closed(_))).await;
     assert!(!store.exists(), "keys deleted");
+    assert!(
+        !heimdall_core::history::path_for(&store).exists(),
+        "history deleted"
+    );
+}
+
+fn text_of(e: &Event) -> Option<String> {
+    match e {
+        Event::Item { item, .. } => match &item.kind {
+            heimdall_core::history::ItemKind::Text { text } => Some(text.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_and_nudges_between_contacts_and_catching_up() {
+    let server = start_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("sam.db");
+    let sam_login = || Login {
+        server: server.to_string(),
+        username: "Sam".into(),
+        secret: Secret::Password(PASSWORD.into()),
+        remember_as: None,
+        key_store: Some(store.clone()),
+    };
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::start_with(sam_login());
+    sam.wait(|e| matches!(e, Event::Lists { .. })).await;
+    befriend(&mut kim, &mut sam).await;
+    let to_sam = Target::Contact("Sam".into());
+    let to_kim = Target::Contact("Kim".into());
+
+    kim.send(Command::SendMessage {
+        to: to_sam.clone(),
+        text: "on my way".into(),
+    });
+    let got = sam
+        .wait(|e| matches!(e, Event::Item { live: true, .. }) && text_of(e).is_some())
+        .await;
+    assert_eq!(text_of(&got).as_deref(), Some("on my way"));
+    let Event::Item {
+        item, conversation, ..
+    } = got
+    else {
+        unreachable!()
+    };
+    assert_eq!(conversation, to_kim);
+    assert_eq!(item.from, "kim@example.org");
+    assert!(!item.own);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(sam.played().iter().any(|p| p == "tone Message"));
+
+    // A nudge, and a second straight after is not heard.
+    sam.send(Command::Nudge(to_kim.clone()));
+    kim.wait_say("Sam nudged you").await;
+    sam.send(Command::Nudge(to_kim.clone()));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let nudges = kim.played().iter().filter(|p| *p == "tone Nudge").count();
+    assert_eq!(nudges, 1);
+
+    // Sam is away while Kim writes; back on the same device, it catches up.
+    sam.send(Command::Quit);
+    sam.wait(|e| matches!(e, Event::Closed(_))).await;
+    kim.send(Command::SendMessage {
+        to: to_sam.clone(),
+        text: "where are you".into(),
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut sam = Client::start_with(sam_login());
+    sam.wait_say("1 new message in Kim").await;
+    sam.send(Command::History(to_kim.clone()));
+    let Event::History { items, .. } = sam.wait(|e| matches!(e, Event::History { .. })).await
+    else {
+        unreachable!()
+    };
+    let texts: Vec<_> = items
+        .iter()
+        .filter_map(|i| match &i.kind {
+            heimdall_core::history::ItemKind::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, ["on my way", "where are you"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missed_turn_waits_and_plays_from_the_server() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    befriend(&mut kim, &mut sam).await;
+    let to_kim = Target::Contact("Kim".into());
+
+    // Sam hears only Echo, so misses Kim's turn.
+    sam.send(Command::Solo(Some(echo())));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    kim.send(Command::TalkStart(Target::Contact("Sam".into())));
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    kim.send(Command::TalkStop);
+    sam.wait(|e| matches!(e, Event::Missed(counts) if counts.iter().any(|(t, n)| *t == to_kim && *n == 1)))
+        .await;
+    assert!(!sam.played().iter().any(|p| p == "frame 1"));
+
+    // Played from the server: downloaded, opened and heard.
+    sam.send(Command::Solo(None));
+    sam.send(Command::PlayMissed(to_kim.clone()));
+    sam.wait_say("Downloading").await;
+    sam.wait(|e| matches!(e, Event::Missed(counts) if counts.is_empty()))
+        .await;
+    let heard = sam.played();
+    for frame in ["frame 1", "frame 2", "frame 3"] {
+        assert!(heard.iter().any(|p| p == frame), "{heard:?}");
+    }
+    // Kept on the device, heard.
+    sam.send(Command::History(to_kim));
+    let Event::History { items, .. } = sam.wait(|e| matches!(e, Event::History { .. })).await
+    else {
+        unreachable!()
+    };
+    assert!(items.iter().any(|i| matches!(
+        i.kind,
+        heimdall_core::history::ItemKind::Voice {
+            heard: true,
+            downloaded: true,
+            ..
+        }
+    )));
 }
 
 #[tokio::test(flavor = "multi_thread")]

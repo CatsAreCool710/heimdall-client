@@ -15,6 +15,7 @@ use std::sync::mpsc;
 use heimdall_core::engine::{
     self, Command, Event, Handle, Login, LoginLink, Moderate, Secret, describe_status,
 };
+use heimdall_core::history::{HistoryItem, ItemKind};
 use heimdall_core::links;
 use heimdall_core::logs;
 use heimdall_core::sounds;
@@ -24,7 +25,7 @@ mod talk_key;
 use heimdall_proto::moderation::Domains;
 use heimdall_proto::{
     AccountInfo, AdminRequest, Availability, ChannelInfo, ClientMessage, ContactInfo,
-    PendingSignup, SignupMode, Status, Target, is_echo,
+    PendingSignup, Retention, SignupMode, Status, Target, is_echo,
 };
 use speech::Speech;
 use wxdragon::ipc::{IPCClient, IPCConnection, IPCFormat, IPCServer};
@@ -68,6 +69,26 @@ const ID_CH_UNADMIN: i32 = 1038;
 const ID_CH_SERVERS: i32 = 1039;
 const ID_TALK_KEY: i32 = 1040;
 const ID_SOUNDS: i32 = 1041;
+const ID_MESSAGE: i32 = 1042;
+const ID_NUDGE: i32 = 1043;
+const ID_PLAY_MISSED: i32 = 1044;
+const ID_PLAY_AGAIN: i32 = 1045;
+const ID_STOP_PLAYING: i32 = 1046;
+const ID_READ_UNREAD: i32 = 1047;
+const ID_KEEP: i32 = 1048;
+const ID_CLEAR_HISTORY: i32 = 1049;
+const ID_CLEAR_ALL_HISTORY: i32 = 1050;
+const ID_READ_MESSAGES: i32 = 1051;
+const ID_CH_KEEP: i32 = 1052;
+const ID_CH_WELCOME: i32 = 1053;
+const ID_ADMIN_ANNOUNCE: i32 = 1054;
+const ID_ADMIN_MOTD: i32 = 1055;
+const ID_H_PLAY: i32 = 1056;
+const ID_H_REPLY: i32 = 1057;
+const ID_H_COPY: i32 = 1058;
+const ID_H_HEARD: i32 = 1059;
+const ID_H_DELETE: i32 = 1060;
+const ID_H_DELETE_ALL: i32 = 1061;
 const ID_LOG_OFF: i32 = 1025;
 const ID_LOG_NORMAL: i32 = 1026;
 const ID_LOG_DETAILED: i32 = 1027;
@@ -84,6 +105,9 @@ Ctrl+E selects Echo, the test contact that plays back what you say.\n\
 Ctrl+N makes a new channel. Ctrl+Shift+A adds an existing channel. Ctrl+K adds a contact.\n\
 Ctrl+D removes the selected conversation. Ctrl+W says who is online in the selected channel.\n\
 Ctrl+Shift+V shows the safety words to compare with the selected contact, to verify them.\n\
+Ctrl+M writes a message to the selected conversation. Ctrl+G nudges the selected contact, or the selected channel for its admins.\n\
+Ctrl+P plays the missed turns of the selected conversation; Ctrl+Shift+P plays the last one again. Ctrl+Shift+R reads the newest unread message.\n\
+The history list below the conversations shows what this computer kept of the selected one. Enter plays a turn or replies to a message, Escape stops playing, and the Applications key or Shift+F10 opens its menu.\n\
 Ctrl+Shift+L links a new device to your account, with the code it shows.\n\
 Ctrl+1, Ctrl+2 and Ctrl+3 set your status to available, away or busy. Ctrl+Shift+M sets a status message.\n\
 Ctrl+Shift+S turns spoken announcements on or off. Ctrl+L logs out. Ctrl+Q quits.\n\
@@ -260,6 +284,8 @@ struct Widgets {
     /// The conversation list's label, which names the talk key.
     list_label: StaticText,
     list: ListBox,
+    /// What this computer kept of the selected conversation.
+    history: ListBox,
     talk_button: Button,
     activity: TextCtrl,
 }
@@ -297,6 +323,20 @@ struct App {
     keys_changed: Vec<String>,
     /// This session was started by a login link.
     link_login: bool,
+    /// The conversation whose history the history list shows, and its
+    /// items.
+    history_of: Option<Target>,
+    history: Vec<HistoryItem>,
+    /// Messages not yet seen, and turns waiting to be played, per
+    /// conversation.
+    unread: std::collections::HashMap<Target, u32>,
+    missed: std::collections::HashMap<Target, u32>,
+    /// The newest message not read out, to read on request.
+    last_unread: Option<String>,
+    /// The conversation heard alone, while solo is on.
+    solo_on: Option<Target>,
+    /// Incoming messages are read out.
+    read_messages: bool,
 }
 
 type Shared = Rc<RefCell<App>>;
@@ -313,6 +353,7 @@ impl App {
         build_menus(
             &self.w.frame,
             self.speech.enabled,
+            self.read_messages,
             self.admin.is_some(),
             self.channel_admin,
             &self.status,
@@ -328,6 +369,9 @@ impl App {
     fn selection_changed(&mut self) {
         if self.selected_channel_admin() != self.channel_admin {
             self.refresh_menus();
+        }
+        if self.logged_in() {
+            self.show_history_of_selection();
         }
     }
 
@@ -608,6 +652,63 @@ impl App {
                 }
             }
             event @ Event::SafetyWords { .. } => return Some(event),
+            Event::Item {
+                conversation,
+                item,
+                live,
+            } => {
+                if live && !item.own {
+                    self.message_came(&conversation, &item);
+                }
+                self.history_item(&conversation, item);
+            }
+            Event::History {
+                conversation,
+                items,
+            } => {
+                if self.history_of.as_ref() == Some(&conversation) {
+                    self.w.history.clear();
+                    for item in &items {
+                        self.w.history.append(&item.line());
+                    }
+                    self.history = items;
+                    // The newest is where the list opens.
+                    if !self.history.is_empty() {
+                        self.w
+                            .history
+                            .set_selection(self.history.len() as u32 - 1, true);
+                    }
+                }
+            }
+            Event::ItemRemoved { conversation, id } => {
+                if self.history_of.as_ref() == Some(&conversation)
+                    && let Some(i) = self.history.iter().position(|i| i.id == id)
+                {
+                    self.history.remove(i);
+                    self.w.history.delete(i as u32);
+                }
+            }
+            Event::Missed(counts) => {
+                self.missed = counts.into_iter().collect();
+                self.relabel();
+            }
+            Event::Nudged { .. } | Event::Announcement { .. } => {
+                // Flashes the taskbar button when the window is not in
+                // front; the engine has said who and what.
+                self.w.frame.request_user_attention(UserAttentionFlag::Info);
+            }
+            Event::Retention {
+                conversation,
+                retention,
+            } => {
+                let text = format!(
+                    "The server now keeps {} of {}.",
+                    engine::describe_retention(&retention),
+                    engine::target_name(&conversation)
+                );
+                self.say(&text);
+            }
+            Event::Motd(_) | Event::Keep(_) => {}
             Event::Closed(reason) => {
                 self.reset_session();
                 self.status_line(&reason);
@@ -631,6 +732,13 @@ impl App {
         self.key_held = false;
         self.link_login = false;
         self.keys_changed.clear();
+        self.history_of = None;
+        self.history.clear();
+        self.w.history.clear();
+        self.unread.clear();
+        self.missed.clear();
+        self.last_unread = None;
+        self.solo_on = None;
         self.show_talking();
         self.items.clear();
         self.w.list.clear();
@@ -641,6 +749,98 @@ impl App {
         self.w.login_button.enable(true);
     }
 
+    /// A row's label, with what waits in the conversation.
+    fn row_label(&self, item: &Item) -> String {
+        let mut label = item.label();
+        let target = item.target();
+        if let Some(n) = self.unread.get(&target).filter(|n| **n > 0) {
+            label.push_str(&format!(", {n} unread"));
+        }
+        if let Some(n) = self.missed.get(&target).filter(|n| **n > 0) {
+            label.push_str(&format!(", {n} missed"));
+        }
+        label
+    }
+
+    /// Updates the rows whose counts changed.
+    fn relabel(&self) {
+        for (i, item) in self.items.iter().enumerate() {
+            let label = self.row_label(item);
+            if self.w.list.get_string(i as u32).as_deref() != Some(label.as_str()) {
+                self.w.list.set_string(i as u32, &label);
+            }
+        }
+    }
+
+    /// The history list shows the selected conversation.
+    fn show_history_of_selection(&mut self) {
+        let target = self.selected().map(Item::target);
+        if target == self.history_of {
+            return;
+        }
+        self.history_of = target.clone();
+        self.history.clear();
+        self.w.history.clear();
+        if let Some(target) = target {
+            if self.unread.remove(&target).is_some() {
+                self.relabel();
+            }
+            self.send(Command::History(target));
+        }
+    }
+
+    /// An item came or changed in a conversation's history.
+    fn history_item(&mut self, conversation: &Target, item: HistoryItem) {
+        if self.history_of.as_ref() != Some(conversation) {
+            return;
+        }
+        let line = item.line();
+        match self.history.iter().position(|i| i.id == item.id) {
+            Some(i) => {
+                self.w.history.set_string(i as u32, &line);
+                self.history[i] = item;
+            }
+            None => {
+                self.w.history.append(&line);
+                self.history.push(item);
+            }
+        }
+    }
+
+    fn selected_history(&self) -> Option<HistoryItem> {
+        let i = self.w.history.get_selection()? as usize;
+        self.history.get(i).cloned()
+    }
+
+    /// A message came: read out, unless solo is on for another
+    /// conversation or reading is off; counted unread unless it is the
+    /// conversation in view.
+    fn message_came(&mut self, conversation: &Target, item: &HistoryItem) {
+        let ItemKind::Text { text } = &item.kind else {
+            return;
+        };
+        let line = format!(
+            "{} in {}: {text}",
+            item.name,
+            engine::target_name(conversation)
+        );
+        let in_view = self.history_of.as_ref() == Some(conversation);
+        if !in_view {
+            *self.unread.entry(conversation.clone()).or_default() += 1;
+            self.relabel();
+        }
+        let quiet = self
+            .solo_on
+            .as_ref()
+            .is_some_and(|solo| solo != conversation);
+        if quiet || !self.read_messages {
+            self.w.activity.append_text(&format!("{line}\n"));
+            self.last_unread = Some(line);
+        } else {
+            self.say(&line);
+        }
+    }
+
     fn set_lists(&mut self, channels: Vec<ChannelInfo>, contacts: Vec<ContactInfo>) {
         let keep = self.selected().map(Item::target);
         self.items = channels
@@ -648,7 +848,7 @@ impl App {
             .map(Item::Channel)
             .chain(contacts.into_iter().map(Item::Contact))
             .collect();
-        let labels: Vec<String> = self.items.iter().map(Item::label).collect();
+        let labels: Vec<String> = self.items.iter().map(|i| self.row_label(i)).collect();
         let list = self.w.list;
         // Change rows in place where possible so the screen reader is not
         // thrown back to the top of the list on every update.
@@ -972,13 +1172,16 @@ fn action(app: &Shared, id: i32) {
                 return;
             }
             a.solo = target.is_some();
+            a.solo_on = target.clone();
             if let Some(bar) = frame.get_menu_bar() {
                 bar.check_item(ID_SOLO, a.solo);
             }
             a.send(Command::Solo(target));
         }
         ID_CH_INFO | ID_CH_LIMIT | ID_CH_KICK | ID_CH_BAN | ID_CH_UNBAN | ID_CH_ADMIN
-        | ID_CH_UNADMIN | ID_CH_SERVERS => channel_command(app, &frame, id),
+        | ID_CH_UNADMIN | ID_CH_SERVERS | ID_CH_KEEP | ID_CH_WELCOME => {
+            channel_command(app, &frame, id)
+        }
         ID_AVAILABLE => app.borrow().set_availability(Availability::Available),
         ID_AWAY => app.borrow().set_availability(Availability::Away),
         ID_BUSY => app.borrow().set_availability(Availability::Busy),
@@ -1101,6 +1304,90 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
             a.speech.say(text);
             a.speech.enabled = on;
         }
+        ID_MESSAGE | ID_H_REPLY => {
+            let selected = app.borrow().selected().map(Item::target);
+            let Some(to) = selected else {
+                app.borrow_mut().say("Select a conversation first.");
+                return;
+            };
+            let replying = if id == ID_H_REPLY {
+                app.borrow().selected_history()
+            } else {
+                None
+            };
+            let question = match replying {
+                Some(item) => format!("Reply to {}:", item.name),
+                None => format!("Message to {}:", engine::target_name(&to)),
+            };
+            if let Some(text) = ask(&frame, &question, "Message") {
+                app.borrow().send(Command::SendMessage { to, text });
+            }
+        }
+        ID_NUDGE | ID_PLAY_MISSED | ID_KEEP | ID_CLEAR_HISTORY => {
+            let selected = app.borrow().selected().map(Item::target);
+            let Some(target) = selected else {
+                app.borrow_mut().say("Select a conversation first.");
+                return;
+            };
+            match id {
+                ID_NUDGE => app.borrow().send(Command::Nudge(target)),
+                ID_PLAY_MISSED => app.borrow().send(Command::PlayMissed(target)),
+                ID_KEEP => {
+                    if let Target::Channel(_) = target {
+                        app.borrow_mut().say(
+                            "A channel's admins decide how long it is kept: see the Channel menu.",
+                        );
+                    } else if let Some(r) = retention_dialog(&frame, engine::target_name(&target)) {
+                        app.borrow().send(Command::SetRetention(target, r));
+                    }
+                }
+                _ => {
+                    let question = format!(
+                        "Delete the history of {} from this computer? What the server still keeps can be fetched again.",
+                        engine::target_name(&target)
+                    );
+                    if confirm(&frame, &question, "Clear history") {
+                        app.borrow().send(Command::ClearHistory(Some(target)));
+                    }
+                }
+            }
+        }
+        ID_PLAY_AGAIN => app.borrow().send(Command::PlayAgain),
+        ID_STOP_PLAYING => app.borrow().send(Command::StopPlaying),
+        ID_READ_UNREAD => {
+            let mut a = app.borrow_mut();
+            match a.last_unread.take() {
+                Some(line) => a.say(&line),
+                None => a.say("No unread messages."),
+            }
+        }
+        ID_CLEAR_ALL_HISTORY => {
+            if confirm(
+                &frame,
+                "Delete the history of every conversation from this computer?",
+                "Clear all history",
+            ) {
+                app.borrow().send(Command::ClearHistory(None));
+            }
+        }
+        ID_READ_MESSAGES => {
+            let mut a = app.borrow_mut();
+            a.read_messages = !a.read_messages;
+            let on = a.read_messages;
+            a.config.write_bool("read_messages", on);
+            a.config.flush(false);
+            if let Some(bar) = frame.get_menu_bar() {
+                bar.check_item(ID_READ_MESSAGES, on);
+            }
+            a.say(if on {
+                "Messages are read out."
+            } else {
+                "Messages are not read out; Ctrl+Shift+R reads the newest."
+            });
+        }
+        ID_H_PLAY | ID_H_COPY | ID_H_HEARD | ID_H_DELETE | ID_H_DELETE_ALL => {
+            history_command(app, &frame, id)
+        }
         ID_TALK_KEY => choose_talk_key(app),
         ID_SOUNDS => choose_sounds(app),
         ID_KEYS => {
@@ -1115,6 +1402,25 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
         }
         ID_ADMIN_SIGNUPS | ID_ADMIN_MODE | ID_ADMIN_ACCOUNTS | ID_ADMIN_PAGE => {
             admin_action(app, id)
+        }
+        ID_ADMIN_ANNOUNCE => {
+            if let Some(text) = ask(
+                &frame,
+                "Announcement to everyone on the server:",
+                "Announcement",
+            ) {
+                app.borrow()
+                    .send_msg(ClientMessage::Admin(AdminRequest::Announce { text }));
+            }
+        }
+        ID_ADMIN_MOTD => {
+            let question =
+                "Message of the day, shown to everyone as they log in. Leave it empty for none:";
+            if let Some(text) = ask_with(&frame, question, "Message of the day", "") {
+                let motd = (!text.is_empty()).then_some(text);
+                app.borrow()
+                    .send_msg(ClientMessage::Admin(AdminRequest::SetMotd { motd }));
+            }
         }
         _ => {}
     }
@@ -1167,11 +1473,170 @@ fn channel_command(app: &Shared, frame: &Frame, id: i32) {
         )
         .map(Moderate::RemoveAdmin),
         ID_CH_SERVERS => servers_dialog(frame, &channel).map(Moderate::Servers),
+        ID_CH_KEEP => retention_dialog(frame, &channel).map(Moderate::History),
+        ID_CH_WELCOME => ask_with(
+            frame,
+            &format!("What people joining {channel} are told. Leave it empty for nothing:"),
+            "Welcome message",
+            "",
+        )
+        .map(Moderate::Welcome),
         _ => None,
     };
     if let Some(what) = what {
         app.borrow().send(Command::Moderate { channel, what });
     }
+}
+
+/// How long the server keeps a conversation's messages and voice.
+fn retention_dialog(frame: &Frame, name: &str) -> Option<Retention> {
+    let presets: [(&str, Retention); 5] = [
+        ("Keep nothing", Retention::NONE),
+        (
+            "A day of messages, an hour of voice",
+            Retention {
+                text_days: 1,
+                voice_hours: 1,
+                ..Retention::ANY
+            },
+        ),
+        (
+            "A week of messages, a day of voice",
+            Retention {
+                text_days: 7,
+                voice_hours: 24,
+                ..Retention::ANY
+            },
+        ),
+        (
+            "A month of messages, a day of voice",
+            Retention {
+                text_days: 30,
+                voice_hours: 24,
+                ..Retention::ANY
+            },
+        ),
+        ("As long as the server allows", Retention::ANY),
+    ];
+    let choices: Vec<String> = presets.iter().map(|(l, _)| l.to_string()).collect();
+    let question = format!(
+        "How long the server keeps {name}'s messages and voice for those who miss them. For a contact, the shorter of your two choices counts."
+    );
+    choose(frame, &question, "Keep history", &choices, 2).map(|i| presets[i].1)
+}
+
+/// A command from the history list's menu, for its selected item.
+fn history_command(app: &Shared, frame: &Frame, id: i32) {
+    let (item, conversation) = {
+        let a = app.borrow();
+        (a.selected_history(), a.history_of.clone())
+    };
+    let (Some(item), Some(conversation)) = (item, conversation) else {
+        app.borrow_mut()
+            .say("Select an item in the history list first.");
+        return;
+    };
+    match id {
+        ID_H_PLAY => match item.kind {
+            ItemKind::Voice { .. } => app.borrow().send(Command::PlayItem {
+                conversation,
+                id: item.id,
+            }),
+            ItemKind::Text { .. } => action(app, ID_H_REPLY),
+        },
+        ID_H_COPY => {
+            let text = match &item.kind {
+                ItemKind::Text { text } => text.clone(),
+                ItemKind::Voice { .. } => item.line(),
+            };
+            Clipboard::get().set_text(&text);
+            app.borrow_mut().say("Copied.");
+        }
+        ID_H_HEARD => {
+            if let ItemKind::Voice { heard, .. } = item.kind {
+                app.borrow().send(Command::MarkHeard {
+                    conversation,
+                    id: item.id,
+                    heard: !heard,
+                });
+            }
+        }
+        ID_H_DELETE => app.borrow().send(Command::DeleteItem {
+            conversation,
+            id: item.id,
+            everywhere: false,
+        }),
+        ID_H_DELETE_ALL
+            if confirm(
+                frame,
+                "Delete this for everyone? The server deletes it, and others' devices stop showing it.",
+                "Delete for everyone",
+            ) =>
+        {
+            app.borrow().send(Command::DeleteItem {
+                conversation,
+                id: item.id,
+                everywhere: true,
+            });
+        }
+        _ => {}
+    }
+}
+
+/// The history list's menu, for the item selected in it.
+fn history_menu(app: &Shared) {
+    let (frame, item, admin) = {
+        let a = app.borrow();
+        (a.w.frame, a.selected_history(), a.channel_admin)
+    };
+    let Some(item) = item else {
+        return;
+    };
+    let mut menu = Menu::builder();
+    match &item.kind {
+        ItemKind::Voice { heard, .. } => {
+            menu = menu
+                .append_item(ID_H_PLAY, "&Play\tEnter", "Play this turn")
+                .append_item(ID_STOP_PLAYING, "&Stop playing\tEscape", "Stop playing")
+                .append_item(ID_H_REPLY, "Reply in &text", "Write a message back")
+                .append_item(
+                    ID_H_HEARD,
+                    if *heard {
+                        "Mark &unheard"
+                    } else {
+                        "Mark &heard"
+                    },
+                    "Whether it counts as missed",
+                );
+        }
+        ItemKind::Text { .. } => {
+            menu = menu
+                .append_item(ID_H_REPLY, "&Reply\tEnter", "Write a message back")
+                .append_item(ID_H_COPY, "&Copy text", "Copy the message");
+        }
+    }
+    menu = menu
+        .append_item(ID_TALK, "Reply by &talking", "Talk to this conversation")
+        .append_separator()
+        .append_item(
+            ID_H_DELETE,
+            "&Delete from this computer",
+            "Only this computer forgets it",
+        );
+    if item.seq > 0 && (item.own || admin) {
+        menu = menu.append_item(
+            ID_H_DELETE_ALL,
+            "Delete for &everyone...",
+            "The server deletes it too",
+        );
+    }
+    menu = menu.append_item(
+        ID_CLEAR_HISTORY,
+        "C&lear this conversation's history...",
+        "Delete everything this computer kept of it",
+    );
+    let mut menu = menu.build();
+    frame.popup_menu(&mut menu, None);
 }
 
 /// Which servers' accounts may join a channel.
@@ -1499,7 +1964,14 @@ fn check_log_level(frame: &Frame) {
 /// The menu bar. Admin items are there only for what this account may do:
 /// the Admin menu for server admins, and the Channel menu's admin commands
 /// when the selected channel is one this device administers.
-fn build_menus(frame: &Frame, speak: bool, admin: bool, channel_admin: bool, status: &Status) {
+fn build_menus(
+    frame: &Frame,
+    speak: bool,
+    read_messages: bool,
+    admin: bool,
+    channel_admin: bool,
+    status: &Status,
+) {
     let file = Menu::builder()
         .append_item(
             ID_ACCOUNT_PAGE,
@@ -1550,6 +2022,33 @@ fn build_menus(frame: &Frame, speak: bool, admin: bool, channel_admin: bool, sta
             "&Solo: hear only the selected conversation\tCtrl+Shift+O",
             "Hear only the selected conversation; again to hear them all",
         )
+        .append_separator()
+        .append_item(
+            ID_MESSAGE,
+            "Write a &message...\tCtrl+M",
+            "Send a text message to the selected conversation",
+        )
+        .append_item(
+            ID_NUDGE,
+            "&Nudge\tCtrl+G",
+            "Get the selected contact's attention, or a channel's for its admins",
+        )
+        .append_item(
+            ID_PLAY_MISSED,
+            "&Play missed turns\tCtrl+P",
+            "Play what you missed in the selected conversation",
+        )
+        .append_item(
+            ID_PLAY_AGAIN,
+            "Play the last turn &again\tCtrl+Shift+P",
+            "Play the last turn played again",
+        )
+        .append_item(ID_STOP_PLAYING, "Stop pla&ying", "Stop playing a turn")
+        .append_item(
+            ID_READ_UNREAD,
+            "&Read the newest unread message\tCtrl+Shift+R",
+            "Read out the newest message not read out",
+        )
         .build();
     let mut channel = Menu::builder().append_item(
         ID_CH_INFO,
@@ -1593,6 +2092,16 @@ fn build_menus(frame: &Frame, speak: bool, admin: bool, channel_admin: bool, sta
                 ID_CH_SERVERS,
                 "Which &servers may join...",
                 "Admins: anyone, only some servers' accounts, or all but some",
+            )
+            .append_item(
+                ID_CH_KEEP,
+                "How long &history is kept...",
+                "Admins: how long the server keeps messages and voice",
+            )
+            .append_item(
+                ID_CH_WELCOME,
+                "&Welcome message...",
+                "Admins: what people joining are told",
             );
     }
     let channel = channel.build();
@@ -1617,6 +2126,16 @@ fn build_menus(frame: &Frame, speak: bool, admin: bool, channel_admin: bool, sta
             ID_VERIFY,
             "&Verify contact...\tCtrl+Shift+V",
             "Compare safety words with the selected contact",
+        )
+        .append_item(
+            ID_KEEP,
+            "How long the server &keeps history...",
+            "How long the server keeps the selected contact's messages and voice",
+        )
+        .append_item(
+            ID_CLEAR_HISTORY,
+            "Clear &history...",
+            "Delete what this computer kept of the selected conversation",
         )
         .append_separator()
         .append_item(
@@ -1660,6 +2179,16 @@ fn build_menus(frame: &Frame, speak: bool, admin: bool, channel_admin: bool, sta
             ID_SOUNDS,
             "S&ounds...",
             "Choose a sound pack, play the sounds or make your own pack",
+        )
+        .append_check_item(
+            ID_READ_MESSAGES,
+            "&Read messages out",
+            "Read incoming messages through the screen reader",
+        )
+        .append_item(
+            ID_CLEAR_ALL_HISTORY,
+            "Clear &all history...",
+            "Delete what this computer kept of every conversation",
         )
         .append_separator()
         .append_check_item(ID_LOG_OFF, "Diagnostic log &off", "Keep no log")
@@ -1707,6 +2236,16 @@ fn build_menus(frame: &Frame, speak: bool, admin: bool, channel_admin: bool, sta
                 "Disable or enable accounts",
             )
             .append_item(
+                ID_ADMIN_ANNOUNCE,
+                "Send an a&nnouncement...",
+                "A message to everyone on the server",
+            )
+            .append_item(
+                ID_ADMIN_MOTD,
+                "&Message of the day...",
+                "Shown to everyone as they log in",
+            )
+            .append_item(
                 ID_ADMIN_PAGE,
                 "Open the admin &page",
                 "The admin page, in the browser",
@@ -1718,6 +2257,7 @@ fn build_menus(frame: &Frame, speak: bool, admin: bool, channel_admin: bool, sta
     frame.set_menu_bar(bar);
     if let Some(bar) = frame.get_menu_bar() {
         bar.check_item(ID_SPEAK, speak);
+        bar.check_item(ID_READ_MESSAGES, read_messages);
     }
     check_log_level(frame);
     check_status(frame, status);
@@ -1936,7 +2476,15 @@ fn main() {
             .with_size(Size::new(560, 640))
             .build();
         wxdragon::app::set_top_window(&frame);
-        build_menus(&frame, speak, false, false, &Status::default());
+        let read_messages = config.read_bool("read_messages", true);
+        build_menus(
+            &frame,
+            speak,
+            read_messages,
+            false,
+            false,
+            &Status::default(),
+        );
 
         let book = SimpleBook::builder(&frame).build();
 
@@ -1996,6 +2544,13 @@ fn main() {
         );
         let list = ListBox::builder(&main_page).build();
         ms.add(&list, 2, SizerFlag::Expand | SizerFlag::All, 8);
+        let history = labelled(
+            &main_page,
+            &ms,
+            "&History of the selected conversation",
+            |p| ListBox::builder(p).build(),
+            2,
+        );
         let buttons = BoxSizer::builder(Orientation::Horizontal).build();
         let button = |label: &str, id: i32| {
             let b = Button::builder(&main_page).with_label(label).build();
@@ -2039,6 +2594,7 @@ fn main() {
             login_status,
             list_label,
             list,
+            history,
             talk_button: talk_button.0,
             activity,
         };
@@ -2063,6 +2619,13 @@ fn main() {
             saved_login: None,
             keys_changed: Vec::new(),
             link_login: false,
+            history_of: None,
+            history: Vec::new(),
+            unread: std::collections::HashMap::new(),
+            missed: std::collections::HashMap::new(),
+            last_unread: None,
+            solo_on: None,
+            read_messages,
         }));
         APP.with(|a| *a.borrow_mut() = Rc::downgrade(&app));
         for problem in sound_problems {
@@ -2188,6 +2751,29 @@ fn main() {
                     }
                     return; // swallow key repeat while held
                 }
+                // The history list's own keys: Enter plays or replies,
+                // Escape stops, the Applications key or Shift+F10 opens
+                // its menu.
+                if a.w.history.has_focus() {
+                    let menu_key = code == Some(WXK_WINDOWS_MENU)
+                        || (code == Some(WXK_F10) && key.shift_down());
+                    if menu_key || code == Some(WXK_RETURN) {
+                        drop(a);
+                        let app = app.clone();
+                        later(move |_| {
+                            if menu_key {
+                                history_menu(&app)
+                            } else {
+                                action(&app, ID_H_PLAY)
+                            }
+                        });
+                        return;
+                    }
+                    if code == Some(WXK_ESCAPE) {
+                        a.send(Command::StopPlaying);
+                        return;
+                    }
+                }
                 drop(a);
                 event.skip(true);
             });
@@ -2221,6 +2807,7 @@ fn main() {
         // Key releases only go to the focused control, so every control on
         // the page listens for them.
         release_talk_on(&list, &app);
+        release_talk_on(&history, &app);
         release_talk_on(&activity, &app);
         release_talk_on(&main_page, &app);
         release_talk_on(&book, &app);

@@ -33,44 +33,102 @@ const TONE_VOLUME: f32 = 0.2;
 // Resampling
 // ---------------------------------------------------------------------------
 
-/// Streaming linear resampler, good enough for speech.
+/// A streaming resampler for a fixed pair of rates: rubato's FFT
+/// resampler, fed in 10 ms chunks, the rest kept for the next call.
 pub struct Resampler {
-    step: f64,
-    pos: f64,
-    last: f32,
+    inner: Option<rubato::Fft<f32>>,
+    pending: Vec<f32>,
+    chunk: Vec<f32>,
 }
 
 impl Resampler {
     pub fn new(from: u32, to: u32) -> Self {
+        let inner = (from != to && from > 0 && to > 0)
+            .then(|| {
+                rubato::Fft::<f32>::new(
+                    from as usize,
+                    to as usize,
+                    (from as usize / 100).max(64),
+                    1,
+                    rubato::FixedSync::Input,
+                )
+            })
+            .and_then(|r| {
+                r.map_err(|e| tracing::warn!("no resampler from {from} to {to} Hz: {e}"))
+                    .ok()
+            });
         Resampler {
-            step: from as f64 / to as f64,
-            pos: 0.0,
-            last: 0.0,
+            inner,
+            pending: Vec::new(),
+            chunk: Vec::new(),
         }
     }
 
     pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
-        if self.step == 1.0 {
+        use rubato::Resampler as _;
+        use rubato::audioadapter_buffers::direct::InterleavedSlice;
+        let Some(r) = self.inner.as_mut() else {
             out.extend_from_slice(input);
             return;
-        }
-        let Some(&final_sample) = input.last() else {
-            return;
         };
-        let n = input.len() as f64;
-        // Index -1 is the last sample of the previous call.
-        let at = |i: isize| if i < 0 { self.last } else { input[i as usize] };
-        while self.pos < n - 1.0 {
-            let i = self.pos.floor();
-            let frac = (self.pos - i) as f32;
-            let a = at(i as isize);
-            let b = at(i as isize + 1);
-            out.push(a + (b - a) * frac);
-            self.pos += self.step;
+        self.pending.extend_from_slice(input);
+        loop {
+            let need = r.input_frames_next();
+            if self.pending.len() < need {
+                break;
+            }
+            let room = r.output_frames_next();
+            self.chunk.resize(room, 0.0);
+            let done = InterleavedSlice::new(&self.pending[..need], 1, need)
+                .map_err(|e| e.to_string())
+                .and_then(|input| {
+                    let mut output = InterleavedSlice::new_mut(&mut self.chunk, 1, room)
+                        .map_err(|e| e.to_string())?;
+                    r.process_into_buffer(&input, &mut output, None)
+                        .map_err(|e| e.to_string())
+                });
+            match done {
+                Ok((used, made)) => {
+                    out.extend_from_slice(&self.chunk[..made]);
+                    self.pending.drain(..used.max(1).min(self.pending.len()));
+                }
+                Err(e) => {
+                    tracing::warn!("resampling failed: {e}");
+                    self.pending.clear();
+                    break;
+                }
+            }
         }
-        self.pos -= n;
-        self.last = final_sample;
     }
+}
+
+/// A whole clip at another rate, with nothing held back.
+pub fn resample_all(from: u32, to: u32, input: &[f32]) -> Vec<f32> {
+    use rubato::Resampler as _;
+    use rubato::audioadapter_buffers::direct::InterleavedSlice;
+    if from == to || input.is_empty() {
+        return input.to_vec();
+    }
+    let result = (|| -> anyhow::Result<Vec<f32>> {
+        let mut r = rubato::Fft::<f32>::new(
+            from as usize,
+            to as usize,
+            1024,
+            1,
+            rubato::FixedSync::Input,
+        )?;
+        let len = r.process_all_needed_output_len(input.len());
+        let mut out = vec![0.0; len];
+        let source = InterleavedSlice::new(input, 1, input.len())?;
+        let mut target = InterleavedSlice::new_mut(&mut out, 1, len)?;
+        let (_, made) = r.process_all_into_buffer(&source, &mut target, input.len(), None)?;
+        out.truncate(made);
+        Ok(out)
+    })();
+    result.unwrap_or_else(|e| {
+        tracing::warn!("could not resample a sound: {e:#}");
+        Vec::new()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -386,11 +444,21 @@ pub enum Tone {
     Invitation,
     /// A contact's keys changed.
     KeysChanged,
+    /// A text message came.
+    Message,
+    /// Your text message went out.
+    MessageSent,
+    /// Someone nudged you.
+    Nudge,
+    /// Turns you missed wait to be played.
+    Missed,
+    /// An announcement from the server's admins.
+    Announcement,
 }
 
 impl Tone {
     /// Every sound, in the order they are listed to the user.
-    pub const ALL: [Tone; 13] = [
+    pub const ALL: [Tone; 18] = [
         Tone::Granted,
         Tone::OwnEnd,
         Tone::Busy,
@@ -404,6 +472,11 @@ impl Tone {
         Tone::ContactOffline,
         Tone::Invitation,
         Tone::KeysChanged,
+        Tone::Message,
+        Tone::MessageSent,
+        Tone::Nudge,
+        Tone::Missed,
+        Tone::Announcement,
     ];
 
     /// Its file name in a sound pack, without the extension.
@@ -422,6 +495,11 @@ impl Tone {
             Tone::TimeWarning => "time_warning",
             Tone::Invitation => "invitation",
             Tone::KeysChanged => "keys_changed",
+            Tone::Message => "message",
+            Tone::MessageSent => "message_sent",
+            Tone::Nudge => "nudge",
+            Tone::Missed => "missed",
+            Tone::Announcement => "announcement",
         }
     }
 
@@ -441,6 +519,11 @@ impl Tone {
             Tone::TimeWarning => "Five seconds of your turn are left",
             Tone::Invitation => "Someone adds you as a contact or makes you an admin",
             Tone::KeysChanged => "A contact's keys changed",
+            Tone::Message => "A text message comes",
+            Tone::MessageSent => "Your text message is sent",
+            Tone::Nudge => "Someone nudges you",
+            Tone::Missed => "Turns you missed wait to be played",
+            Tone::Announcement => "An announcement from the server's admins",
         }
     }
 }
@@ -712,6 +795,22 @@ pub(crate) fn make_tone(tone: Tone, rate: u32) -> Vec<f32> {
             (0.0, 40),
             (262.0, 200),
         ],
+        // Two quick high notes: short, so it rides over talk.
+        Tone::Message => &[(1760.0, 35), (0.0, 25), (2093.0, 45)],
+        Tone::MessageSent => &[(1568.0, 30)],
+        // A knock, knock.
+        Tone::Nudge => &[(392.0, 50), (0.0, 70), (392.0, 50), (0.0, 140), (587.3, 90)],
+        Tone::Missed => &[(659.3, 70), (0.0, 40), (523.3, 70), (0.0, 40), (659.3, 110)],
+        // A fanfare, lower than the invitation.
+        Tone::Announcement => &[
+            (523.3, 80),
+            (0.0, 20),
+            (659.3, 80),
+            (0.0, 20),
+            (784.0, 80),
+            (0.0, 20),
+            (1046.5, 160),
+        ],
     };
     let mut out = Vec::new();
     for &(freq, ms) in beeps {
@@ -830,14 +929,33 @@ mod tests {
                 r.process(&block, &mut out);
             }
             let expected = (441 * blocks) as f64 * to as f64 / from as f64;
+            // Up to a chunk is held back, and the filter delays a little.
+            let slack = f64::from(to) / 25.0;
             assert!(
-                (out.len() as f64 - expected).abs() <= 2.0,
+                (out.len() as f64 - expected).abs() <= slack,
                 "{from}->{to}: got {} want about {expected}",
                 out.len()
             );
-            // A constant signal stays constant (after the first sample,
-            // which blends from silence).
-            assert!(out[2..].iter().all(|&s| (s - 0.5).abs() < 1e-6));
+            // A constant signal stays constant once the filter has settled.
+            let settled = &out[out.len() / 2..];
+            assert!(
+                settled.iter().all(|&s| (s - 0.5).abs() < 1e-3),
+                "{from}->{to}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_whole_clip_keeps_its_length() {
+        for (from, to) in [(44_100, 48_000), (48_000, 22_050)] {
+            let clip = vec![0.25f32; from as usize / 2];
+            let out = resample_all(from, to, &clip);
+            let expected = to as usize / 2;
+            assert!(
+                out.len().abs_diff(expected) <= 2,
+                "{} vs {expected}",
+                out.len()
+            );
         }
     }
 

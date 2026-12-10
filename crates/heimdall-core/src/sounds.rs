@@ -25,7 +25,7 @@ use symphonia::core::formats::{FormatOptions, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 
-use crate::audio::{Resampler, Tone, make_tone};
+use crate::audio::{Tone, make_tone};
 
 /// The kinds of file a pack may hold, by extension.
 pub const EXTENSIONS: [&str; 4] = ["wav", "ogg", "flac", "mp3"];
@@ -277,13 +277,7 @@ pub fn current() -> Option<String> {
 pub(crate) fn samples(tone: Tone, rate: u32) -> Vec<f32> {
     let pack = PACK.read().clone();
     match pack.as_ref().and_then(|p| p.clips.get(&tone)) {
-        Some(clip) => {
-            let mut out =
-                Vec::with_capacity(clip.samples.len() * rate as usize / clip.rate as usize);
-            let mut resampler = Resampler::new(clip.rate, rate);
-            resampler.process(&clip.samples, &mut out);
-            out
-        }
+        Some(clip) => crate::audio::resample_all(clip.rate, rate, &clip.samples),
         None => make_tone(tone, rate),
     }
 }
