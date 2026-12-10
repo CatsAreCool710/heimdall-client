@@ -10,8 +10,9 @@
 
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 
+use heimdall_core::control;
 use heimdall_core::engine::{
     self, Command, Event, Handle, InvitationInfo, Login, LoginLink, Moderate, Secret,
     describe_status,
@@ -20,6 +21,7 @@ use heimdall_core::history::{HistoryItem, ItemKind};
 use heimdall_core::links;
 use heimdall_core::logs;
 use heimdall_core::sounds;
+mod scripting;
 mod speech;
 mod talk_key;
 
@@ -28,6 +30,7 @@ use heimdall_proto::{
     AccountInfo, AdminRequest, Availability, ChannelInfo, ClientMessage, ContactInfo,
     PendingSignup, Retention, SignupMode, Status, Target, is_echo,
 };
+use scripting::{ControlChange, TurnChange, Turns};
 use speech::Speech;
 use wxdragon::ipc::{IPCClient, IPCConnection, IPCFormat, IPCServer};
 use wxdragon::prelude::*;
@@ -96,10 +99,21 @@ const ID_CH_PRIVATE: i32 = 1064;
 const ID_CH_PUBLIC: i32 = 1065;
 const ID_INVITATIONS: i32 = 1066;
 const ID_AUTO_JOIN: i32 = 1067;
+const ID_CONTROL_SOCKET: i32 = 1068;
 const ID_LOG_OFF: i32 = 1025;
 const ID_LOG_NORMAL: i32 = 1026;
 const ID_LOG_DETAILED: i32 = 1027;
 const ID_LOG_FOLDER: i32 = 1028;
+
+/// The space between controls, in device-independent pixels.
+const GAP: i32 = 8;
+
+/// The width of the login form's fields, in device-independent pixels.
+const LOGIN_WIDTH: i32 = 380;
+
+/// wxWidgets' default status bar style (`wxSTB_DEFAULT_STYLE`): a size
+/// grip, tooltips for cut-off text, and an ellipsis where it is cut.
+const STATUS_BAR_STYLE: i64 = 0x0001_0130;
 
 /// Topic for messages from a second copy of the app, such as a login link
 /// opened while this one runs.
@@ -293,6 +307,8 @@ struct Widgets {
     remember: CheckBox,
     login_button: Button,
     login_status: StaticText,
+    /// The login page, laid out again when its status line changes.
+    login_page: Panel,
     /// The conversation list's label, which names the talk key.
     list_label: StaticText,
     list: ListBox,
@@ -313,6 +329,8 @@ struct App {
     items: Vec<Item>,
     /// In a talk turn, as far as the UI knows.
     talking: bool,
+    /// Who the turn this app started talks to, for the status bar.
+    talk_to: Option<String>,
     /// Solo mode is on.
     solo: bool,
     /// The talk key is down.
@@ -355,6 +373,25 @@ struct App {
     solo_on: Option<Target>,
     /// Incoming messages are read out.
     read_messages: bool,
+    /// Which talk turns this app started, and which a script did.
+    turns: Turns,
+    /// Scripts and other programs may control the app through the control
+    /// socket (an option).
+    control_socket: bool,
+    /// The control socket, while served. The engine's event callback
+    /// publishes to it; each session has its own.
+    control: ControlSlot,
+    /// Said that another Heimdall serves the control socket.
+    control_busy_said: bool,
+}
+
+/// Where the session's control socket is kept, shared with the engine
+/// thread, which publishes every event to it.
+type ControlSlot = Arc<Mutex<Option<control::Hub>>>;
+
+/// The slot's hub, even if a thread panicked holding it.
+fn hub_of(slot: &ControlSlot) -> std::sync::MutexGuard<'_, Option<control::Hub>> {
+    slot.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 type Shared = Rc<RefCell<App>>;
@@ -374,6 +411,7 @@ impl App {
             Menus {
                 speak: self.speech.enabled,
                 read_messages: self.read_messages,
+                control_socket: self.control_socket,
                 admin: self.admin.is_some(),
                 channel_admin: self.channel_admin,
                 channel_private: self.channel_private,
@@ -438,6 +476,8 @@ impl App {
             return;
         };
         self.talking = true;
+        self.talk_to = Some(engine::target_name(&target).to_string());
+        self.turns.asked();
         self.send(Command::TalkStart(target));
     }
 
@@ -458,23 +498,63 @@ impl App {
     }
 
     /// Ends any turn, held or started with Ctrl+T, and says why, so the
-    /// microphone is never left on unnoticed.
+    /// microphone is never left on unnoticed. A turn a script started
+    /// through the control socket is left to it: it was announced, and
+    /// Ctrl+T still stops it.
     fn stop_talking_because(&mut self, why: &str) {
         self.key_held = false;
-        if self.talking {
+        if self.talking && !self.turns.foreign() {
             self.talk_stop();
             self.say(&format!("Stopped talking: {why}"));
         }
     }
 
-    fn show_talking(&self) {
+    fn show_talking(&mut self) {
         self.w
             .talk_button
             .set_label(if self.talking { "Stop talking" } else { "Talk" });
+        if !self.talking {
+            self.talk_to = None;
+        }
+        self.show_state();
+    }
+
+    /// The status bar: whether and as whom we are logged in, with our
+    /// status, then whether we are talking and to whom. All of it is also
+    /// announced as it changes; the bar shows it at a glance, and screen
+    /// readers read it on request (NVDA+End).
+    fn show_state(&self) {
+        let connection = if self.engine.is_none() {
+            "Not logged in".to_string()
+        } else if self.address.is_empty() {
+            "Connecting...".to_string()
+        } else {
+            format!(
+                "Logged in as {}, {}",
+                self.address,
+                describe_status(&self.status)
+            )
+        };
+        self.w.frame.set_status_text(&connection, 0);
+        let talking = match (&self.talk_to, self.talking) {
+            (_, false) => String::new(),
+            (Some(name), true) => format!("Talking to {name}"),
+            (None, true) => "Talking".to_string(),
+        };
+        self.w.frame.set_status_text(&talking, 1);
+    }
+
+    /// The line under the login button, wrapped to the form's width so
+    /// long reasons are not cut off.
+    fn set_login_status(&self, text: &str) {
+        let status = self.w.login_status;
+        status.set_label(text);
+        status.wrap(status.from_dip_int(LOGIN_WIDTH));
+        self.w.login_page.layout();
     }
 
     fn status_line(&mut self, text: &str) {
-        self.w.login_status.set_label(text);
+        self.set_login_status(text);
         self.speech.say(text);
     }
 
@@ -558,14 +638,58 @@ impl App {
         // Encryption keys live per account, next to the app's settings.
         login.key_store = links::key_store(&login.username);
         self.w.login_button.enable(false);
-        self.w.login_status.set_label("Connecting...");
+        self.set_login_status("Connecting...");
         let tx = self.events_tx.clone();
         self.session += 1;
         let session = self.session;
+        self.stop_control();
+        self.control = ControlSlot::default();
+        let control = self.control.clone();
         self.engine = Some(engine::start(login, move |event| {
+            // Scripts get every event, as it happens, from this thread.
+            if let Some(hub) = hub_of(&control).as_ref() {
+                hub.publish(&event);
+            }
             let _ = tx.send((session, event));
             wake_pump();
         }));
+        self.show_state();
+        self.update_control();
+    }
+
+    /// Serves the control socket, or stops, for whether an engine runs and
+    /// the option is on.
+    fn update_control(&mut self) {
+        let serving = hub_of(&self.control).is_some();
+        match scripting::control_change(self.control_socket, self.engine.is_some(), serving) {
+            Some(ControlChange::Serve) => {
+                let Some(engine) = &self.engine else { return };
+                let sender = engine.sender();
+                match control::serve(move |command| sender.send(command)) {
+                    Ok(hub) => {
+                        // Not where: the pipe name has the user name in it.
+                        tracing::info!("serving the control socket");
+                        *hub_of(&self.control) = Some(hub);
+                    }
+                    Err(e) => {
+                        tracing::warn!("control socket: {e}");
+                        if !self.control_busy_said {
+                            self.control_busy_said = true;
+                            self.say(&scripting::control_problem(&e));
+                        }
+                    }
+                }
+            }
+            Some(ControlChange::Stop) => self.stop_control(),
+            None => {}
+        }
+    }
+
+    /// Stops serving the control socket. Connected scripts get the events
+    /// so far, then the connection closes.
+    fn stop_control(&mut self) {
+        let hub = hub_of(&self.control).take();
+        drop(hub);
     }
 
     /// Logs out for good on this computer: the saved login is revoked.
@@ -624,7 +748,8 @@ impl App {
                     .frame
                     .set_title(&format!("Heimdall - {}", self.address));
                 self.w.password.set_value("");
-                self.w.login_status.set_label("");
+                self.set_login_status("");
+                self.show_state();
                 self.w.book.set_selection(1);
                 self.w.list.set_focus();
                 if admin {
@@ -640,6 +765,7 @@ impl App {
             }
             Event::OwnStatus(status) => {
                 self.status = status;
+                self.show_state();
                 check_status(&self.w.frame, &self.status);
                 let text = format!("Your status: {}.", describe_status(&self.status));
                 self.say(&text);
@@ -690,6 +816,16 @@ impl App {
                 });
             }
             Event::Talking(on) => {
+                // Follows the engine, so a turn a script starts or stops
+                // shows here too.
+                match self.turns.talking(on) {
+                    TurnChange::Started { here: false } => {
+                        self.talk_to = None;
+                        self.say("Another program started talking.")
+                    }
+                    TurnChange::Ended { here: false } => self.say("Stopped talking."),
+                    _ => {}
+                }
                 self.talking = on;
                 self.show_talking();
             }
@@ -776,6 +912,8 @@ impl App {
     /// Ends the session, if there is one, and goes back to the login page.
     fn reset_session(&mut self) {
         self.engine = None;
+        self.update_control();
+        self.turns = Turns::default();
         self.address.clear();
         self.admin = None;
         self.new_token = None;
@@ -1518,6 +1656,24 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
                 "Messages are not read out; Ctrl+Shift+R reads the newest."
             });
         }
+        ID_CONTROL_SOCKET => {
+            let mut a = app.borrow_mut();
+            a.control_socket = !a.control_socket;
+            let on = a.control_socket;
+            a.config.write_bool("control_socket", on);
+            a.config.flush(false);
+            if let Some(bar) = frame.get_menu_bar() {
+                bar.check_item(ID_CONTROL_SOCKET, on);
+            }
+            // Asked for again: say again if it cannot be served.
+            a.control_busy_said = false;
+            a.update_control();
+            a.say(if on {
+                "Scripts and other programs can control Heimdall while you are logged in."
+            } else {
+                "Scripts and other programs cannot control Heimdall."
+            });
+        }
         ID_H_PLAY | ID_H_COPY | ID_H_HEARD | ID_H_DELETE | ID_H_DELETE_ALL => {
             history_command(app, &frame, id)
         }
@@ -1950,12 +2106,22 @@ fn choose_talk_key(app: &Shared) {
             talk_key_name(current)
         ))
         .build();
-    sizer.add(&prompt, 0, SizerFlag::Expand | SizerFlag::All, 12);
+    // Wrapped, so a long reason makes the dialog taller, not wider than
+    // the screen.
+    let prompt_width = dialog.from_dip_int(360);
+    prompt.wrap(prompt_width);
+    let border = dialog.from_dip_int(12);
+    sizer.add(&prompt, 0, SizerFlag::Expand | SizerFlag::All, border);
     let cancel = Button::builder(&dialog)
         .with_id(ID_CANCEL)
         .with_label("Cancel")
         .build();
-    sizer.add(&cancel, 0, SizerFlag::AlignRight | SizerFlag::All, 12);
+    sizer.add(
+        &cancel,
+        0,
+        SizerFlag::AlignRight | SizerFlag::Left | SizerFlag::Right | SizerFlag::Bottom,
+        border,
+    );
     dialog.set_sizer_and_fit(sizer, true);
     dialog.centre();
 
@@ -2001,6 +2167,8 @@ fn choose_talk_key(app: &Shared) {
                     prompt.set_label(&format!(
                         "{reason} Press another key, or Escape to keep it."
                     ));
+                    prompt.wrap(prompt_width);
+                    dialog.fit();
                     // Said even with announcements off: it answers a key press.
                     with_app(&app, move |a| {
                         let on = a.speech.enabled;
@@ -2114,6 +2282,7 @@ fn check_log_level(frame: &Frame) {
 struct Menus<'a> {
     speak: bool,
     read_messages: bool,
+    control_socket: bool,
     /// A server admin: the Admin menu.
     admin: bool,
     /// The selected channel is one this device administers.
@@ -2132,6 +2301,7 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
     let Menus {
         speak,
         read_messages,
+        control_socket,
         admin,
         channel_admin,
         channel_private,
@@ -2389,6 +2559,11 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
             "&Join invitations from verified contacts at once",
             "Otherwise every invitation waits in Invitations for you to join or decline",
         )
+        .append_check_item(
+            ID_CONTROL_SOCKET,
+            "Let s&cripts and other programs control Heimdall",
+            "Scripts and other programs of yours can talk, send messages and follow events while you are logged in",
+        )
         .append_item(
             ID_CLEAR_ALL_HISTORY,
             "Clear &all history...",
@@ -2462,6 +2637,7 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
     if let Some(bar) = frame.get_menu_bar() {
         bar.check_item(ID_SPEAK, speak);
         bar.check_item(ID_READ_MESSAGES, read_messages);
+        bar.check_item(ID_CONTROL_SOCKET, control_socket);
         bar.check_item(ID_AUTO_JOIN, auto_join);
     }
     check_log_level(frame);
@@ -2519,15 +2695,16 @@ fn labelled<W: WxWidget>(
     make: impl FnOnce(&Panel) -> W,
     grow: i32,
 ) -> W {
+    let gap = panel.from_dip_int(GAP);
     let text = StaticText::builder(panel).with_label(label).build();
     sizer.add(
         &text,
         0,
         SizerFlag::Left | SizerFlag::Right | SizerFlag::Top,
-        8,
+        gap,
     );
     let control = make(panel);
-    sizer.add(&control, grow, SizerFlag::Expand | SizerFlag::All, 8);
+    sizer.add(&control, grow, SizerFlag::Expand | SizerFlag::All, gap);
     control
 }
 
@@ -2676,17 +2853,32 @@ fn main() {
         let sound_problems = sounds::restore();
         let talk_key = talk_key::from_saved(config.read_long("talk_key", talk_key::DEFAULT as i64));
 
-        let frame = Frame::builder()
-            .with_title("Heimdall")
-            .with_size(Size::new(560, 640))
-            .build();
+        let frame = Frame::builder().with_title("Heimdall").build();
+        // Sizes are in device-independent pixels, so the window keeps its
+        // proportions at any display scaling.
+        // Never bigger than the screen, as at 200% on a small display.
+        let mut size = frame.from_dip(Size::new(880, 680));
+        let mut min = frame.from_dip(Size::new(480, 520));
+        if let Some(area) = Display::from_window(&frame).map(|d| d.client_area()) {
+            size.width = size.width.min(area.width);
+            size.height = size.height.min(area.height);
+            min.width = min.width.min(area.width);
+            min.height = min.height.min(area.height);
+        }
+        frame.set_size(size);
+        frame.set_min_size(min);
         wxdragon::app::set_top_window(&frame);
+        let status_bar = frame.create_status_bar(2, STATUS_BAR_STYLE, ID_ANY as i32, "status");
+        status_bar.set_status_widths(&[-3, -2]);
+        frame.set_status_text("Not logged in", 0);
         let read_messages = config.read_bool("read_messages", true);
+        let control_socket = config.read_bool("control_socket", true);
         build_menus(
             &frame,
             Menus {
                 speak,
                 read_messages,
+                control_socket,
                 admin: false,
                 channel_admin: false,
                 channel_private: false,
@@ -2696,15 +2888,28 @@ fn main() {
         );
 
         let book = SimpleBook::builder(&frame).build();
+        let gap = frame.from_dip_int(GAP);
 
-        // Login page.
+        // Login page: a form of comfortable width, centred. Controls are
+        // made in reading order, each label just before its control, so
+        // screen readers pair them and Tab follows the same order.
         let login_page = Panel::builder(&book).build();
         let ls = BoxSizer::builder(Orientation::Vertical).build();
+        let heading = StaticText::builder(&login_page)
+            .with_label("Log in to Heimdall")
+            .build();
+        if let Some(mut font) = heading.get_font() {
+            font.make_bold();
+            font.set_point_size(font.get_point_size() * 3 / 2);
+            heading.set_font(&font);
+        }
+        ls.add(&heading, 0, SizerFlag::All, gap);
+        let field_width = frame.from_dip(Size::new(LOGIN_WIDTH, -1));
         let username = labelled(
             &login_page,
             &ls,
             "&Address, like kim@example.org",
-            |p| TextCtrl::builder(p).build(),
+            |p| TextCtrl::builder(p).with_size(field_width).build(),
             0,
         );
         username.set_value(&config.read_string("username", ""));
@@ -2714,6 +2919,7 @@ fn main() {
             "&Password",
             |p| {
                 TextCtrl::builder(p)
+                    .with_size(field_width)
                     .with_style(TextCtrlStyle::Password | TextCtrlStyle::ProcessEnter)
                     .build()
             },
@@ -2723,7 +2929,7 @@ fn main() {
             &login_page,
             &ls,
             "&Server, only if it cannot be found from your address",
-            |p| TextCtrl::builder(p).build(),
+            |p| TextCtrl::builder(p).with_size(field_width).build(),
             0,
         );
         server.set_value(&config.read_string("server", ""));
@@ -2731,42 +2937,67 @@ fn main() {
             .with_label("Stay logged in on this &computer")
             .build();
         remember.set_value(config.read_bool("remember", true));
-        ls.add(&remember, 0, SizerFlag::All, 8);
+        ls.add(&remember, 0, SizerFlag::All, gap);
         let login_button = Button::builder(&login_page).with_label("&Log in").build();
         login_button.set_default();
-        ls.add(&login_button, 0, SizerFlag::All, 8);
+        ls.add(&login_button, 0, SizerFlag::All, gap);
         let login_status = StaticText::builder(&login_page).with_label("").build();
-        ls.add(&login_status, 0, SizerFlag::Expand | SizerFlag::All, 8);
-        login_page.set_sizer(ls, true);
+        ls.add(&login_status, 0, SizerFlag::Expand | SizerFlag::All, gap);
+        // Centred across, and a little above the middle down.
+        let across = BoxSizer::builder(Orientation::Horizontal).build();
+        across.add_stretch_spacer(1);
+        across.add_sizer(&ls, 0, SizerFlag::Expand | SizerFlag::All, gap);
+        across.add_stretch_spacer(1);
+        let down = BoxSizer::builder(Orientation::Vertical).build();
+        down.add_stretch_spacer(1);
+        down.add_sizer(&across, 0, SizerFlag::Expand, 0);
+        down.add_stretch_spacer(2);
+        login_page.set_sizer(down, true);
 
-        // Conversation page.
+        // Conversation page: conversations beside the history of the one
+        // selected, the buttons, then the activity log. Made in that order
+        // too, so Tab goes list, history, buttons, log, as before.
         let main_page = Panel::builder(&book).build();
         let ms = BoxSizer::builder(Orientation::Vertical).build();
+        let lists = BoxSizer::builder(Orientation::Horizontal).build();
+        let left = BoxSizer::builder(Orientation::Vertical).build();
         let list_label = StaticText::builder(&main_page)
             .with_label(&list_label_text(talk_key))
             .build();
-        ms.add(
+        left.add(
             &list_label,
             0,
             SizerFlag::Left | SizerFlag::Right | SizerFlag::Top,
-            8,
+            gap,
         );
         let list = ListBox::builder(&main_page).build();
-        ms.add(&list, 2, SizerFlag::Expand | SizerFlag::All, 8);
+        left.add(&list, 1, SizerFlag::Expand | SizerFlag::All, gap);
+        let right = BoxSizer::builder(Orientation::Vertical).build();
         let history = labelled(
             &main_page,
-            &ms,
+            &right,
             "Histor&y of the selected conversation",
             |p| ListBox::builder(p).build(),
-            2,
+            1,
         );
-        let buttons = BoxSizer::builder(Orientation::Horizontal).build();
+        lists.add_sizer(&left, 2, SizerFlag::Expand, 0);
+        lists.add_sizer(&right, 3, SizerFlag::Expand, 0);
+        ms.add_sizer(&lists, 3, SizerFlag::Expand | SizerFlag::Top, gap / 2);
+        // The buttons wrap onto a second row when the window is narrow or
+        // the text is large, instead of being cut off.
+        let buttons = WrapSizer::builder(Orientation::Horizontal).build();
         let button = |label: &str, id: i32| {
             let b = Button::builder(&main_page).with_label(label).build();
-            buttons.add(&b, 0, SizerFlag::All, 4);
+            buttons.add(&b, 0, SizerFlag::All, gap / 2);
             (b, id)
         };
         let talk_button = button("Talk", ID_TALK);
+        // Talk is the main thing to do here: bold, and set apart.
+        if let Some(mut font) = talk_button.0.get_font() {
+            font.make_bold();
+            talk_button.0.set_font(&font);
+        }
+        buttons.add_spacer(gap);
         let others = [
             button("New channel", ID_NEW_CHANNEL),
             button("Add channel", ID_ADD_CHANNEL),
@@ -2774,7 +3005,12 @@ fn main() {
             button("Remove", ID_REMOVE),
             button("Who is online", ID_WHO),
         ];
-        ms.add_sizer(&buttons, 0, SizerFlag::All, 4);
+        ms.add_sizer(
+            &buttons,
+            0,
+            SizerFlag::Expand | SizerFlag::Left | SizerFlag::Right,
+            gap / 2,
+        );
         let activity = labelled(
             &main_page,
             &ms,
@@ -2801,6 +3037,7 @@ fn main() {
             remember,
             login_button,
             login_status,
+            login_page,
             list_label,
             list,
             history,
@@ -2816,6 +3053,7 @@ fn main() {
             events_tx,
             items: Vec::new(),
             talking: false,
+            talk_to: None,
             solo: false,
             key_held: false,
             talk_key,
@@ -2838,6 +3076,10 @@ fn main() {
             last_unread: None,
             solo_on: None,
             read_messages,
+            turns: Turns::default(),
+            control_socket,
+            control: ControlSlot::default(),
+            control_busy_said: false,
         }));
         APP.with(|a| *a.borrow_mut() = Rc::downgrade(&app));
         for problem in sound_problems {
