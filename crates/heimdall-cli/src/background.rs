@@ -563,7 +563,7 @@ pub(crate) fn daemon(args: &Args) -> ExitCode {
         out!("Connecting as {address}...");
         let handle = {
             let (hub, address) = (hub.clone(), address.clone());
-            let mut token = None;
+            let mut tokens = links::Tokens::new(None, None, Some(address.clone()));
             let mut watch = Watch {
                 notes: notes_tx.clone(),
                 refusal: None,
@@ -571,8 +571,10 @@ pub(crate) fn daemon(args: &Args) -> ExitCode {
             };
             engine::start(login, move |event| {
                 hub.publish(&event);
+                if let Some(Err(e)) = tokens.event(&event) {
+                    out!("Could not keep the login: {}.", printable(&e.why));
+                }
                 match event {
-                    Event::DeviceToken(t) => token = Some(t),
                     // Back after a lost connection: the engine has said
                     // so, and nothing is new.
                     Event::Connected { resumed: true, .. } => {}
@@ -583,11 +585,6 @@ pub(crate) fn daemon(args: &Args) -> ExitCode {
                             saved.address = address.clone();
                             saved.servers.insert(address.to_lowercase(), server);
                         });
-                        if let Some(t) = token.take()
-                            && let Err(e) = links::save_token(&address, &t)
-                        {
-                            out!("Could not keep the login: {}.", printable(&e));
-                        }
                         out!("Connected as {address}.");
                     }
                     Event::Say(text) => out!("{}", printable(&text)),

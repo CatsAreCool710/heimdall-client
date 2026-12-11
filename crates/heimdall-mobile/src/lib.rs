@@ -222,58 +222,23 @@ impl TryFrom<LoginInfo> for engine::Login {
     }
 }
 
-/// Keeps device tokens in the engine, as the desktop app does: a new one
-/// is saved once logged in (the address is known then), and replaces the
-/// saved one when the password changes; a saved login the server turns
-/// down for good is forgotten. [`Event::DeviceToken`] is not passed on, so
-/// a token never reaches the app's code or its logs.
-struct Tokens {
-    /// The address a saved token logged in with, to forget if refused.
-    saved_login: Option<String>,
-    /// A token that came before `Connected` said the address.
-    pending: Option<Hidden>,
-    address: Option<String>,
-}
-
-impl Tokens {
-    /// What to pass on to the app, if anything.
-    fn filter(&mut self, event: Event) -> Option<Event> {
-        match event {
-            Event::DeviceToken(token) => match &self.address {
-                Some(address) if links::saved_token(address).is_some() => {
-                    save(address, &token).map(Event::Say)
-                }
-                Some(_) => None,
-                None => {
-                    self.pending = Some(token);
-                    None
-                }
-            },
-            Event::Connected { ref address, .. } => {
-                self.address = Some(address.clone());
-                if let Some(token) = self.pending.take()
-                    && let Some(problem) = save(address, &token)
-                {
-                    tracing::warn!("{problem}");
-                }
-                Some(event)
+/// Keeps device tokens in the engine, as the desktop app does
+/// ([`links::Tokens`]). [`Event::DeviceToken`] is not passed on, so a
+/// token never reaches the app's code or its logs.
+fn filter(tokens: &mut links::Tokens, event: Event) -> Option<Event> {
+    let problem = tokens
+        .event(&event)
+        .and_then(Result::err)
+        .map(|e| format!("Could not save the login on this phone: {}", e.why));
+    match event {
+        Event::DeviceToken(_) => problem.map(Event::Say),
+        other => {
+            if let Some(problem) = problem {
+                tracing::warn!("{problem}");
             }
-            Event::LoginRefused(engine::Refusal::Invalid) => {
-                if let Some(address) = self.saved_login.take().or_else(|| self.address.clone()) {
-                    links::forget_token(&address);
-                }
-                Some(event)
-            }
-            other => Some(other),
+            Some(other)
         }
     }
-}
-
-/// Saves a token; says why not if it could not be.
-fn save(address: &str, token: &Hidden) -> Option<String> {
-    links::save_token(address, token)
-        .err()
-        .map(|e| format!("Could not save the login on this phone: {e}"))
 }
 
 /// What a `heimdall://login?...` link is for, to show before using it
@@ -800,13 +765,9 @@ pub fn start_session(login: LoginInfo, events: Arc<dyn EventSink>) -> Arc<Sessio
     let spawned = std::thread::Builder::new()
         .name("heimdall-engine".into())
         .spawn(move || {
-            let mut tokens = Tokens {
-                saved_login,
-                pending: None,
-                address: None,
-            };
+            let mut tokens = links::Tokens::new(saved_login, None, None);
             let mut notify = move |event: Event| {
-                if let Some(event) = tokens.filter(event) {
+                if let Some(event) = filter(&mut tokens, event) {
                     send_event(&*events, &event);
                 }
             };
@@ -1045,16 +1006,8 @@ mod tests {
     fn tokens_stay_in_the_engine() {
         let (_one, _, safe) = app();
         let address = "kim@example.org";
-        let mut tokens = Tokens {
-            saved_login: None,
-            pending: None,
-            address: None,
-        };
-        assert!(
-            tokens
-                .filter(Event::DeviceToken(Hidden::new("t1")))
-                .is_none()
-        );
+        let mut tokens = links::Tokens::default();
+        assert!(filter(&mut tokens, Event::DeviceToken(Hidden::new("t1"))).is_none());
         assert!(!has_saved_login(address.into()));
         let connected = Event::Connected {
             name: "kim".into(),
@@ -1066,18 +1019,14 @@ mod tests {
             web: true,
             resumed: false,
         };
-        assert!(tokens.filter(connected).is_some());
+        assert!(filter(&mut tokens, connected).is_some());
         assert!(has_saved_login(address.into()));
         // A new password's token replaces it.
-        assert!(
-            tokens
-                .filter(Event::DeviceToken(Hidden::new("t2")))
-                .is_none()
-        );
+        assert!(filter(&mut tokens, Event::DeviceToken(Hidden::new("t2"))).is_none());
         assert_eq!(links::saved_token(address).unwrap().expose(), "t2");
         // A saved login the server turns down for good is forgotten.
         let refused = Event::LoginRefused(engine::Refusal::Invalid);
-        assert!(tokens.filter(refused).is_some());
+        assert!(filter(&mut tokens, refused).is_some());
         assert!(!has_saved_login(address.into()));
         assert!(safe.0.lock().is_empty());
     }

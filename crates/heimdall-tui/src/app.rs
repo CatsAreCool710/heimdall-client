@@ -115,11 +115,8 @@ struct Hosted {
     handle: Handle,
     /// The address typed: what is kept goes under it.
     typed: String,
-    /// A token the server gave, saved once logged in.
-    new_token: Option<heimdall_core::engine::Hidden>,
-    /// Logged in with a saved token (or kept one on getting in): forget it
-    /// if it is no good any more, else try it again if the session ends.
-    saved_login: Option<String>,
+    /// The login kept on this computer.
+    tokens: links::Tokens,
     /// How the server turned the login down, if it did.
     refusal: Option<Refusal>,
     /// The engine said the session is over.
@@ -397,8 +394,11 @@ impl App {
         self.link = Link::Hosted(Hosted {
             handle,
             typed: address.to_string(),
-            new_token: how.new_token,
-            saved_login: saved_login.filter(|_| self.remember()),
+            tokens: links::Tokens::new(
+                saved_login.filter(|_| self.remember()),
+                how.new_token.filter(|_| self.remember()),
+                Some(address.to_string()),
+            ),
             refusal: None,
             closed: false,
             temporary: how.temporary,
@@ -527,50 +527,19 @@ impl App {
         if matches!(event, Event::Connected { resumed: false, .. }) {
             self.told_selected = None;
         }
-        let remember = self.remember();
         if let Link::Hosted(hosted) = &mut self.link {
+            if let Some(Err(e)) = hosted.tokens.event(&event) {
+                self.model.say(e.to_string());
+            }
             match &event {
-                Event::DeviceToken(token) => hosted.new_token = Some(token.clone()),
-                // The new token came first: it replaces the login kept.
-                Event::PasswordChanged => {
-                    if let Some(token) = hosted.new_token.take()
-                        && remember
-                    {
-                        match links::save_token(&hosted.typed, &token) {
-                            Ok(()) => hosted.saved_login = Some(hosted.typed.clone()),
-                            Err(e) => self.model.say(format!(
-                                "Could not keep the new login on this computer, so you will need your new password next time: {e}."
-                            )),
-                        }
-                    }
-                }
                 Event::Connected { server, .. } => {
                     let address = hosted.typed.clone();
-                    if let Some(token) = hosted.new_token.take()
-                        && remember
-                    {
-                        match links::save_token(&address, &token) {
-                            // Kept: tried again if the connection drops.
-                            Ok(()) => hosted.saved_login = Some(address.clone()),
-                            Err(e) => self.model.say(format!(
-                                "Could not keep the login on this computer, so you will need your password next time: {e}."
-                            )),
-                        }
-                    }
                     Saved::update(|saved| {
                         saved.address = address.clone();
                         saved.servers.insert(address.to_lowercase(), server.clone());
                     });
                 }
-                Event::LoginRefused(refusal) => {
-                    hosted.refusal = Some(*refusal);
-                    // Only a login that is no good any more is forgotten.
-                    if *refusal == Refusal::Invalid
-                        && let Some(address) = hosted.saved_login.take()
-                    {
-                        links::forget_token(&address);
-                    }
-                }
+                Event::LoginRefused(refusal) => hosted.refusal = Some(*refusal),
                 Event::Closed(_) => hosted.closed = true,
                 _ => {}
             }

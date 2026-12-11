@@ -262,6 +262,119 @@ pub fn save_token(address: &str, token: &Hidden) -> Result<(), String> {
     write_private(&file, token).map_err(|e| e.to_string())
 }
 
+/// Keeps the device tokens the engine hands out ([`Event::DeviceToken`]),
+/// as every app does: one that comes while logging in (or from a browser
+/// login, [`Tokens::pending`]) is saved once [`Event::Connected`] says the
+/// address; one that comes later, with a changed password, replaces the
+/// saved one, if this computer keeps one; and a login saved here that the
+/// server turns down for good is forgotten. The engine only hands out
+/// tokens for a login the person asked to keep.
+///
+/// [`Event::DeviceToken`]: crate::engine::Event::DeviceToken
+/// [`Event::Connected`]: crate::engine::Event::Connected
+#[derive(Debug, Default)]
+pub struct Tokens {
+    /// The address a saved token logged in with, to forget if refused.
+    pub saved_login: Option<String>,
+    /// A token waiting for the address it is kept under.
+    pub pending: Option<Hidden>,
+    /// The address to keep tokens under, if not the one the server says
+    /// when connected: as typed, for the terminals.
+    pub keep_as: Option<String>,
+    /// The address tokens are kept under, once connected.
+    address: Option<String>,
+}
+
+/// A token that could not be saved: why, and whether it came with a new
+/// password. Shown, it reads as the terminals say it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotSaved {
+    pub new_password: bool,
+    pub why: String,
+}
+
+impl std::fmt::Display for NotSaved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.new_password {
+            write!(
+                f,
+                "Could not keep the new login on this computer, so you will need your new password next time: {}.",
+                self.why
+            )
+        } else {
+            write!(
+                f,
+                "Could not keep the login on this computer, so you will need your password next time: {}.",
+                self.why
+            )
+        }
+    }
+}
+
+impl Tokens {
+    /// For a login made with the token saved for `saved_login`, if any;
+    /// with a token waiting to be kept (`pending`), under `keep_as` if
+    /// given.
+    pub fn new(
+        saved_login: Option<String>,
+        pending: Option<Hidden>,
+        keep_as: Option<String>,
+    ) -> Self {
+        Tokens {
+            saved_login,
+            pending,
+            keep_as,
+            address: None,
+        }
+    }
+
+    /// Takes in one of the engine's events: `Some` when it saved a token,
+    /// or could not.
+    pub fn event(&mut self, event: &crate::engine::Event) -> Option<Result<(), NotSaved>> {
+        use crate::engine::{Event, Refusal};
+        match event {
+            Event::DeviceToken(token) => match &self.address {
+                Some(address) if saved_token(address).is_some() => {
+                    Some(self.save(address.clone(), token, true))
+                }
+                Some(_) => None,
+                None => {
+                    self.pending = Some(token.clone());
+                    None
+                }
+            },
+            Event::Connected {
+                address,
+                resumed: false,
+                ..
+            } => {
+                let address = self.keep_as.clone().unwrap_or_else(|| address.clone());
+                self.address = Some(address.clone());
+                let token = self.pending.take()?;
+                Some(self.save(address, &token, false))
+            }
+            Event::LoginRefused(Refusal::Invalid) => {
+                if let Some(address) = self.saved_login.take() {
+                    forget_token(&address);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn save(
+        &mut self,
+        address: String,
+        token: &Hidden,
+        new_password: bool,
+    ) -> Result<(), NotSaved> {
+        save_token(&address, token).map_err(|why| NotSaved { new_password, why })?;
+        self.saved_login = Some(address);
+        Ok(())
+    }
+}
+
 /// Makes a folder, and the folders above it, that only this user can open
 /// (mode 0700 on Unix; on Windows the user's profile already is private).
 pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {

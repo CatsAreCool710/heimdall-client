@@ -650,7 +650,7 @@ impl App {
         self.config.flush(false);
         self.w.username.set_value(&signup.address);
         self.w.server.set_value(&form.server);
-        self.saved_login = None;
+        self.tokens = links::Tokens::default();
         self.link_login = false;
         let secret = Secret::Signup {
             password: form.password.clone().into(),
@@ -962,7 +962,7 @@ fn browser_finished(
     a.config.write_string("username", &address);
     a.config.write_bool("remember", remember);
     a.config.flush(false);
-    a.saved_login = None;
+    a.tokens = links::Tokens::default();
     a.link_login = false;
     a.start(Login {
         server: websocket,
@@ -975,7 +975,7 @@ fn browser_finished(
     // Kept like a device token when staying logged in; otherwise given
     // back when the session ends.
     if remember {
-        a.new_token = Some(token);
+        a.tokens.pending = Some(token);
     } else {
         a.browser_temporary = true;
     }

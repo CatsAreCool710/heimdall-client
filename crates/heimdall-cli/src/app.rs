@@ -194,11 +194,8 @@ pub(crate) struct State {
     pub(crate) reconnecting: bool,
     /// Our own address, once logged in.
     pub(crate) address: String,
-    pub(crate) remember: bool,
-    /// A token the server gave, saved once logged in.
-    pub(crate) new_token: Option<engine::Hidden>,
-    /// Logged in with a saved token: forget it if it is no good any more.
-    pub(crate) saved_login: Option<String>,
+    /// The login kept on this computer, for a Heimdall run here.
+    pub(crate) tokens: links::Tokens,
     /// The login was turned down for good: ask for the password next.
     pub(crate) refused: bool,
     /// Show the admin state when it comes, as it was asked for.
@@ -1017,9 +1014,11 @@ fn hosted(
         let first_in = start != Start::Usual && !hub.serving();
         let wait_first = first_in || signup_invited.is_some();
         *state.lock() = State {
-            remember,
-            saved_login: saved_login.filter(|_| remember),
-            new_token: from_browser,
+            tokens: links::Tokens::new(
+                saved_login.filter(|_| remember),
+                from_browser.filter(|_| remember),
+                Some(address.clone()).filter(|a| !a.is_empty()),
+            ),
             quitting: wait_first,
             ..State::default()
         };
@@ -1901,6 +1900,10 @@ pub(crate) fn on_event(
     closed: &mpsc::Sender<()>,
 ) {
     let say = |text: String| print(printer, text);
+    let not_saved = state.lock().tokens.event(&event).and_then(Result::err);
+    if let Some(e) = not_saved {
+        say(e.to_string());
+    }
     {
         let mut s = state.lock();
         s.talk.event(&event);
@@ -1930,7 +1933,8 @@ pub(crate) fn on_event(
     }
     match event {
         Event::TalkTargets { .. } => {}
-        Event::DeviceToken(token) => state.lock().new_token = Some(token),
+        // Kept by the State's tokens.
+        Event::DeviceToken(_) | Event::PasswordChanged => {}
         // The connection is down; the engine has said so, and gets it
         // back by itself. Commands still go to it: it refuses out loud
         // what needs the server.
@@ -1970,14 +1974,6 @@ pub(crate) fn on_event(
             s.admin = admin;
             s.address = address.clone();
             let attached = s.attached;
-            if let Some(token) = s.new_token.take()
-                && s.remember
-                && let Err(e) = links::save_token(&address, &token)
-            {
-                say(format!(
-                    "Could not keep the login on this computer, so you will need your password next time: {e}."
-                ));
-            }
             drop(s);
             // The program running Heimdall keeps its own.
             if !attached {
@@ -2144,23 +2140,6 @@ pub(crate) fn on_event(
                 });
             }
         }
-        Event::PasswordChanged => {
-            // The new token comes first: it replaces the login kept.
-            let mut s = state.lock();
-            let token = s.new_token.take();
-            let address = s.address.clone();
-            let remember = s.remember;
-            drop(s);
-            if let Some(token) = token
-                && remember
-                && !address.is_empty()
-                && let Err(e) = links::save_token(&address, &token)
-            {
-                say(format!(
-                    "Could not keep the new login on this computer, so you will need your new password next time: {e}."
-                ));
-            }
-        }
         Event::Devices(devices) => {
             let mut s = state.lock();
             let show = std::mem::take(&mut s.show_devices);
@@ -2184,21 +2163,11 @@ pub(crate) fn on_event(
             }
         }
         Event::LoginRefused(refusal) => {
-            let mut s = state.lock();
-            // After a lost connection too: the login kept here was ended
-            // meanwhile, such as by a changed password.
-            let saved_login = s
-                .saved_login
-                .take()
-                .or_else(|| (s.connected && !s.attached && s.remember).then(|| s.address.clone()));
-            // Only a login that is no good any more is forgotten: one
-            // turned down for now (too many attempts, a server error) is
-            // kept for next time.
+            // Only a login that is no good any more is forgotten (by the
+            // State's tokens, after a lost connection too); one turned
+            // down for now (too many attempts, a server error) is kept.
             if refusal == Refusal::Invalid {
-                s.refused = true;
-                if let Some(address) = saved_login {
-                    links::forget_token(&address);
-                }
+                state.lock().refused = true;
             }
         }
         Event::Closed(reason) => {

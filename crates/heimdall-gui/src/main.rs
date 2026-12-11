@@ -403,13 +403,13 @@ struct App {
     /// Invitations from verified contacts join at once.
     auto_join: bool,
     status: Status,
-    /// A device token handed over at login, saved once the address is known.
-    new_token: Option<engine::Hidden>,
+    /// The login kept on this computer: device tokens handed over at
+    /// login, saved once the address is known, and the saved login this
+    /// session started with.
+    tokens: links::Tokens,
     /// The connection is down and the engine is getting it back: talking
     /// is refused meanwhile, and the title and status bar say so.
     reconnecting: bool,
-    /// The address whose saved login this session started with.
-    saved_login: Option<String>,
     /// Verified contacts whose keys changed, until accepted.
     keys_changed: Vec<String>,
     /// This session was started by a login link.
@@ -1099,7 +1099,7 @@ impl App {
         let remember = self.w.remember.is_checked();
         self.config.write_bool("remember", remember);
         self.config.flush(false);
-        self.saved_login = None;
+        self.tokens = links::Tokens::default();
         self.link_login = false;
         self.start(Login {
             server,
@@ -1129,7 +1129,7 @@ impl App {
         } else {
             server
         };
-        self.saved_login = Some(username.clone());
+        self.tokens = links::Tokens::new(Some(username.clone()), None, None);
         self.link_login = false;
         self.start(Login {
             server,
@@ -1147,7 +1147,7 @@ impl App {
     fn login_link(&mut self, link: LoginLink) {
         self.w.username.set_value(&link.address);
         let remember = self.w.remember.is_checked();
-        self.saved_login = None;
+        self.tokens = links::Tokens::default();
         self.link_login = true;
         self.say(&format!("Logging in as {} from a link.", link.address));
         self.start(Login {
@@ -1262,6 +1262,13 @@ impl App {
             // A new session starts in use: told again at the next check.
             self.idle = false;
         }
+        let kept = self.tokens.event(&event);
+        if let Some(Err(e)) = &kept {
+            self.say(&format!(
+                "Could not save the login on this computer: {}",
+                e.why
+            ));
+        }
         match event {
             Event::TalkTargets {
                 mode,
@@ -1286,17 +1293,10 @@ impl App {
                     }
                 }
             }
-            // A new token while logged in comes with a changed password.
-            // It replaces the saved one, if this computer stays logged in;
-            // a session not remembered keeps nothing.
-            Event::DeviceToken(token) if self.logged_in() => {
-                if links::saved_token(&self.address).is_some()
-                    && let Err(e) = links::save_token(&self.address, &token)
-                {
-                    self.say(&format!("Could not save the login on this computer: {e}"));
-                }
-            }
-            Event::DeviceToken(token) => self.new_token = Some(token),
+            // A new token while logged in comes with a changed password:
+            // it replaces the saved one, if this computer stays logged in
+            // (a session not remembered keeps nothing). The tokens keep it.
+            Event::DeviceToken(_) => {}
             // Back after a lost connection: the session carried on, so
             // nothing is set up anew and the focus stays where it is. The
             // engine has said "Reconnected."
@@ -1349,15 +1349,7 @@ impl App {
                 // A talk key chosen on the login page was let go there,
                 // where nothing listens for it.
                 self.key_held = false;
-                let mut saved = false;
-                if let Some(token) = self.new_token.take() {
-                    match links::save_token(&self.address, &token) {
-                        Ok(()) => saved = true,
-                        Err(e) => {
-                            self.say(&format!("Could not save the login on this computer: {e}"))
-                        }
-                    }
-                }
+                let saved = matches!(kept, Some(Ok(())));
                 // A link's login changes what this computer remembers only
                 // when it is the one remembered from now on.
                 if !self.link_login || saved {
@@ -1391,23 +1383,10 @@ impl App {
                 }
                 self.speech.focus_moved();
             }
-            Event::LoginRefused(refusal) => {
-                // A saved login that no longer works is of no use; one
-                // turned down for now (too many attempts, a server error)
-                // is kept.
-                // After a lost connection too: the login kept on this
-                // computer was ended meanwhile, such as by a changed
-                // password.
-                let address = self
-                    .saved_login
-                    .take()
-                    .or_else(|| self.logged_in().then(|| self.address.clone()));
-                if refusal == engine::Refusal::Invalid
-                    && let Some(address) = address
-                {
-                    links::forget_token(&address);
-                }
-            }
+            // A saved login that no longer works is forgotten by the
+            // tokens, after a lost connection too; one turned down for now
+            // (too many attempts, a server error) is kept.
+            Event::LoginRefused(_) => {}
             Event::OwnStatus(status) => {
                 self.status = status;
                 self.show_state();
@@ -1639,7 +1618,7 @@ impl App {
         self.talk_scripted = false;
         self.address.clear();
         self.admin = None;
-        self.new_token = None;
+        self.tokens.pending = None;
         self.talking = false;
         self.solo = false;
         self.key_held = false;
@@ -4855,9 +4834,8 @@ fn main() {
             contact_requests: Vec::new(),
             auto_join: false,
             status: Status::default(),
-            new_token: None,
+            tokens: links::Tokens::default(),
             reconnecting: false,
-            saved_login: None,
             keys_changed: Vec::new(),
             link_login: false,
             history_of: None,
