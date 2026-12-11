@@ -141,7 +141,10 @@ pub(super) fn capture(
             if waiting > 0 {
                 pcm.resize(waiting, 0);
                 if mic.capture_samples(&mut pcm[..]).is_ok() && gate.wanted() {
-                    let mono = pcm.iter().map(|&s| f32::from(s) / 32768.0).collect();
+                    let mono = pcm
+                        .iter()
+                        .map(|&s| f32::from(s) / crate::audio::PCM_SCALE)
+                        .collect();
                     let _ = chunks.try_send(Chunk::Samples(mono));
                 }
             }
@@ -196,7 +199,7 @@ pub(super) fn playback(
                 {
                     let mut p = shared.lock();
                     for s in pcm.iter_mut() {
-                        *s = (p.next_sample().clamp(-1.0, 1.0) * 32767.0) as i16;
+                        *s = (p.next_sample().clamp(-1.0, 1.0) * crate::audio::I16_SCALE) as i16;
                     }
                     p.drop_finished();
                 }

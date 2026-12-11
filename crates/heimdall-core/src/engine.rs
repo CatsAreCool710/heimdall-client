@@ -155,30 +155,14 @@ pub fn parse_login_link(link: &str) -> Option<LoginLink> {
         server: get("server").unwrap_or_default(),
         token: get("token")?.into(),
     };
-    if link.token.is_empty() || !(link.server.is_empty() || link_server_ok(&link.server)) {
+    // A link is a click away from anyone, so it must not send the app's
+    // login in the clear across a network.
+    if link.token.is_empty()
+        || !(link.server.is_empty() || crate::links::link_server_host(&link.server, "").is_ok())
+    {
         return None;
     }
     Some(link)
-}
-
-/// Whether a login link may send the app to `server`: over TLS (wss://),
-/// or unencrypted (ws://) only to this computer. A link is a click away
-/// from anyone, so it must not send the app's login in the clear across
-/// a network.
-fn link_server_ok(server: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(server) else {
-        return false;
-    };
-    match url.scheme() {
-        "wss" => url.host_str().is_some(),
-        // The parser writes addresses one way: 127.1 comes out as
-        // 127.0.0.1, and IPv6 ones in brackets.
-        "ws" => matches!(
-            url.host_str().map(str::to_ascii_lowercase).as_deref(),
-            Some("localhost" | "127.0.0.1" | "[::1]")
-        ),
-        _ => false,
-    }
 }
 
 /// The web page for an account, on the host the app connects to:
@@ -222,18 +206,33 @@ pub struct Discovery {
     pub quic: Option<QuicDoc>,
     /// Whether its web pages, and with them logging in through the
     /// browser, are there. Servers that do not say have them.
-    #[serde(default = "yes")]
+    #[serde(default = "crate::yes")]
     pub web_login: bool,
-}
-
-fn yes() -> bool {
-    true
 }
 
 /// Finds the server for a domain, so users only need their address: users
 /// can be kim@example.org while the server runs on heimdall.example.org.
 pub async fn discover(domain: &str) -> anyhow::Result<Discovery> {
-    discover_at(&format!("https://{domain}/.well-known/heimdall")).await
+    discover_on(&format!("https://{domain}")).await
+}
+
+/// Reads the discovery document of the web pages at `base`.
+pub async fn discover_on(base: &str) -> anyhow::Result<Discovery> {
+    discover_at(&format!("{base}/.well-known/heimdall")).await
+}
+
+/// Finds the server for `address`'s domain: its discovery document, and
+/// a line saying where it is.
+async fn discover_address(address: &str) -> anyhow::Result<(Discovery, String)> {
+    let (_, domain) = heimdall_proto::split_address(address.trim());
+    let Some(domain) = domain.filter(|d| !d.is_empty()) else {
+        anyhow::bail!("Type your full address, like kim@example.org, or fill in the server.");
+    };
+    let doc = discover(domain)
+        .await
+        .with_context(|| format!("Could not find the Heimdall server for {domain}"))?;
+    let found = format!("Found the server for {domain} at {}.", doc.websocket);
+    Ok((doc, found))
 }
 
 /// Reads a discovery document from `url`.
@@ -290,27 +289,17 @@ async fn connect_route(
                 tracing::info!("not asking about QUIC over plain http");
                 None
             }
-            Some(base) => tokio::time::timeout(
-                Duration::from_secs(3),
-                discover_at(&format!("{base}/.well-known/heimdall")),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok),
+            Some(base) => tokio::time::timeout(Duration::from_secs(3), discover_on(&base))
+                .await
+                .ok()
+                .and_then(Result::ok),
             None => None,
         };
         // Without an answer, the web pages are taken to be there.
         let web = doc.as_ref().is_none_or(|d| d.web_login);
         return Ok((ws, doc.and_then(|d| d.quic), web, None));
     }
-    let (_, domain) = heimdall_proto::split_address(login.username.trim());
-    let Some(domain) = domain.filter(|d| !d.is_empty()) else {
-        anyhow::bail!("Type your full address, like kim@example.org, or fill in the server.");
-    };
-    let doc = discover(domain)
-        .await
-        .with_context(|| format!("Could not find the Heimdall server for {domain}"))?;
-    let found = format!("Found the server for {domain} at {}.", doc.websocket);
+    let (doc, found) = discover_address(&login.username).await?;
     Ok((doc.websocket, doc.quic, doc.web_login, Some(found)))
 }
 
@@ -331,17 +320,8 @@ pub(crate) async fn find_server(
     if !server.trim().is_empty() {
         return Ok(server_url(server));
     }
-    let (_, domain) = heimdall_proto::split_address(address.trim());
-    let Some(domain) = domain.filter(|d| !d.is_empty()) else {
-        anyhow::bail!("Type your full address, like kim@example.org, or fill in the server.");
-    };
-    let doc = discover(domain)
-        .await
-        .with_context(|| format!("Could not find the Heimdall server for {domain}"))?;
-    events(Event::Say(format!(
-        "Found the server for {domain} at {}.",
-        doc.websocket
-    )));
+    let (doc, found) = discover_address(address).await?;
+    events(Event::Say(found));
     Ok(doc.websocket)
 }
 
@@ -1128,19 +1108,6 @@ pub fn is_local_host(host: &str) -> bool {
     }
 }
 
-/// The host of `host:port`, `[v6]:port` or a bare host.
-fn host_part(authority: &str) -> String {
-    match authority.parse::<http::uri::Authority>() {
-        Ok(a) => a
-            .host()
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_string(),
-        // An IPv6 address without brackets.
-        Err(_) => authority.to_string(),
-    }
-}
-
 /// Text from elsewhere (the server, other people) made safe to show and
 /// speak: no control characters, which could move a terminal's cursor or
 /// change its colours, and no marks that reverse the way text reads. Line
@@ -1178,31 +1145,26 @@ const MAX_SERVER_TEXT: usize = 500;
 /// computer or the local network gets plain ws:// on Heimdall's port.
 pub fn server_url(server: &str) -> String {
     let server = server.trim().trim_end_matches('/');
-    let (scheme, rest) = match server.split_once("://") {
-        Some((scheme, rest)) => (scheme.to_string(), rest),
-        None => (String::new(), server),
-    };
-    let (host, path) = match rest.split_once('/') {
-        Some((host, path)) => (host, format!("/{path}")),
-        None => (rest, "/ws".to_string()),
-    };
-    let scheme = match scheme.as_str() {
-        "" if is_local_host(&host_part(host)) => "ws".to_string(),
-        "" => "wss".to_string(),
-        _ => scheme,
-    };
-    // Add the default port unless one is given. A bracketed IPv6 address
-    // only has a port after the closing bracket.
-    let has_port = match host.rfind(']') {
-        Some(bracket) => host[bracket..].contains(':'),
-        None => host.contains(':'),
-    };
-    let host = if has_port || scheme == "wss" {
-        host.to_string()
+    let typed_scheme = server.contains("://");
+    let Ok(mut url) = reqwest::Url::parse(&if typed_scheme {
+        server.to_string()
     } else {
-        format!("{host}:{DEFAULT_PORT}")
+        format!("wss://{server}")
+    }) else {
+        // Not an address: connecting says so.
+        return server.to_string();
     };
-    format!("{scheme}://{host}{path}")
+    if !typed_scheme && url.host_str().is_some_and(is_local_host) {
+        // Both are special schemes, so this cannot fail.
+        let _ = url.set_scheme("ws");
+    }
+    if url.path() == "/" {
+        url.set_path("/ws");
+    }
+    if url.scheme() == "ws" && url.port().is_none() {
+        let _ = url.set_port(Some(DEFAULT_PORT));
+    }
+    url.to_string()
 }
 
 /// A conversation as people say it: "General" or "Sam".
@@ -3262,11 +3224,6 @@ async fn open_history(
     Ok((history, removal))
 }
 
-/// The local part of an address, for when nothing better is known.
-fn local_part(address: &str) -> &str {
-    address.split('@').next().unwrap_or(address)
-}
-
 /// Eight digits as people read them: 1234 5678.
 fn spaced(code: &str) -> String {
     let (a, b) = code.split_at(code.len() / 2);
@@ -3415,7 +3372,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         if let Some(l) = self.directory.get(&address) {
             return l.name.clone();
         }
-        local_part(&address).to_string()
+        heimdall_proto::split_address(&address).0.to_string()
     }
 
     // --- the lists --------------------------------------------------------
@@ -5082,7 +5039,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         let Some(identity) = listing.identity.clone() else {
             self.say(format!(
                 "There is no account called {}.",
-                local_part(address)
+                heimdall_proto::split_address(address).0
             ));
             return Vec::new();
         };

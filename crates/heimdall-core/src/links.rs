@@ -611,10 +611,7 @@ fn private_temp_dir(_user: &str) -> Option<PathBuf> {
 pub fn link_server_host(server: &str, address: &str) -> Result<String, String> {
     let server = server.trim();
     if server.is_empty() {
-        let domain = address
-            .rsplit_once('@')
-            .map(|(_, d)| d.trim())
-            .unwrap_or("");
+        let domain = heimdall_proto::split_address(address).1.unwrap_or("");
         return if domain.is_empty() {
             Err("The link names no server, and its address has no domain.".to_string())
         } else {
@@ -632,7 +629,7 @@ pub fn link_server_host(server: &str, address: &str) -> Result<String, String> {
         .to_lowercase();
     match url.scheme() {
         "wss" => Ok(host),
-        "ws" if is_local_host(&host) => Ok(host),
+        "ws" if is_this_computer(&host) => Ok(host),
         "ws" => Err(format!(
             "The link would connect to {host} without encryption, so it was not used."
         )),
@@ -747,8 +744,10 @@ pub fn holds_secret_link(text: &str) -> bool {
     )
 }
 
-/// This computer: localhost, or a loopback address.
-fn is_local_host(host: &str) -> bool {
+/// This computer: localhost, or a loopback address. Narrower than
+/// [`crate::engine::is_local_host`], which also takes the local network
+/// and .test names for a server typed in by hand.
+fn is_this_computer(host: &str) -> bool {
     host == "localhost"
         || host.ends_with(".localhost")
         || host

@@ -77,8 +77,12 @@ const CODEC2_FRAME_SAMPLES: usize = 320;
 const CODEC2_FRAME_BYTES: usize = 8;
 const CODEC2_FRAMES: usize = 3;
 const CODEC2_PACKET_BYTES: usize = CODEC2_FRAME_BYTES * CODEC2_FRAMES;
-/// Scales Codec2's 16-bit samples to and from ours.
-const I16_SCALE: f32 = 32_767.0;
+/// Scales 16-bit samples to and from ours: Codec2's, OpenAL's output and
+/// saved sounds.
+pub(crate) const I16_SCALE: f32 = 32_767.0;
+/// Scales 16-bit-range samples to and from ours where the full range
+/// counts: RNNoise's and OpenAL's capture.
+pub(crate) const PCM_SCALE: f32 = 32_768.0;
 
 /// The loss Opus prepares for: each packet carries a rough copy of the
 /// one before (in-band FEC), so one lost is rebuilt from the next.
@@ -1152,9 +1156,6 @@ impl VoxGate {
         None
     }
 }
-
-/// Scales RNNoise's 16-bit-range samples to and from ours.
-const PCM_SCALE: f32 = 32_768.0;
 
 /// Takes noise out of the microphone with RNNoise, 10 ms at a time. Its
 /// output comes one frame (10 ms) after its input.

@@ -435,7 +435,7 @@ pub fn write_default_pack_to(dir: &Path) -> anyhow::Result<()> {
         let mut w = hound::WavWriter::create(&path, spec)
             .with_context(|| format!("writing {}", path.display()))?;
         for s in crate::sound_styles::samples(tone, DEFAULT_RATE) {
-            w.write_sample((s.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16)?;
+            w.write_sample((s.clamp(-1.0, 1.0) * crate::audio::I16_SCALE) as i16)?;
         }
         w.finalize()?;
         note.push_str(&format!("{}.wav: {}.\r\n", tone.name(), tone.describe()));

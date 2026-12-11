@@ -1360,13 +1360,7 @@ impl Model {
         let Some(item) = self.history.get(at) else {
             return;
         };
-        let original = match item.reply.as_ref().map(|r| &r.original) {
-            Some(heimdall_core::history::Original::Known { id, .. }) => {
-                self.history.iter().position(|i| i.id == *id)
-            }
-            _ => None,
-        };
-        match original {
+        match commands::original_at(item, &self.history) {
             Some(found) => {
                 self.history_pane.selected = found;
                 self.focus = Focus::History;

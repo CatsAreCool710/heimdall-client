@@ -13,12 +13,13 @@ use std::rc::{Rc, Weak};
 use std::sync::mpsc;
 use std::time::Instant;
 
+use heimdall_core::commands;
 use heimdall_core::control;
 use heimdall_core::engine::{
     self, Command, ContactRequestInfo, Event, Handle, InvitationInfo, Login, LoginLink, Moderate,
     Secret, describe_status, volume_words,
 };
-use heimdall_core::history::{HistoryItem, ItemKind, Original, Placed};
+use heimdall_core::history::{HistoryItem, ItemKind, Placed};
 use heimdall_core::links;
 use heimdall_core::logs;
 use heimdall_core::sounds;
@@ -342,7 +343,7 @@ impl Item {
                     engine::describe_audience(c.can_hear, c.online),
                     if c.voice_muted { ", voices muted" } else { "" },
                     volume_words(c.volume, c.local_volume)
-                ) + heimdall_core::commands::pin_words(c.pinned, c.local_pinned)
+                ) + commands::pin_words(c.pinned, c.local_pinned)
             }
             Item::Contact(c) if is_echo(&c.name) => {
                 format!("{}: test contact, plays back what you say", c.name)
@@ -378,7 +379,7 @@ impl Item {
                     "{name}: contact, {state}{verified}{muted}{}{}{strangers}",
                     if c.voice_muted { ", voice muted" } else { "" },
                     volume_words(c.volume, c.local_volume)
-                ) + heimdall_core::commands::pin_words(c.pinned, c.local_pinned)
+                ) + commands::pin_words(c.pinned, c.local_pinned)
             }
         }
     }
@@ -1811,11 +1812,7 @@ impl App {
             self.say("Select an item in the history list first.");
             return;
         };
-        let found = match item.reply.as_ref().map(|r| &r.original) {
-            Some(Original::Known { id, .. }) => self.history.iter().position(|i| i.id == *id),
-            _ => None,
-        };
-        match found {
+        match commands::original_at(&item, &self.history) {
             Some(at) => {
                 // The selection moving is what a screen reader reads, and
                 // what shows on screen.
@@ -1823,19 +1820,7 @@ impl App {
                 self.w.history.ensure_visible(at as i32);
                 self.w.history.set_focus();
             }
-            None => {
-                let text = match item.reply.as_ref().map(|r| &r.original) {
-                    None => "This item does not answer another.".to_string(),
-                    Some(Original::Deleted) => "The message it answers was deleted.".into(),
-                    Some(Original::Unknown) => {
-                        "The message it answers is not on this computer.".into()
-                    }
-                    Some(Original::Known { name, excerpt, .. }) => format!(
-                        "It answers a message from {name} that is no longer in the list: \"{excerpt}\""
-                    ),
-                };
-                self.say(&text);
-            }
+            None => self.say(&commands::original_line(&item, &self.history)),
         }
     }
 
@@ -2930,7 +2915,7 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
             let wait = wait.trim();
             let request = if matches!(wait.to_lowercase().as_str(), "off" | "cancel") {
                 AdminRequest::CancelRestart
-            } else if let Some(seconds) = heimdall_core::commands::wait_seconds(wait) {
+            } else if let Some(seconds) = commands::wait_seconds(wait) {
                 let Some(reason) = ask_with(
                     &frame,
                     "Why, told to everyone (optional, not end-to-end encrypted):",

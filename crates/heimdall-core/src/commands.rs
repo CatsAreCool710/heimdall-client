@@ -460,6 +460,17 @@ pub fn history_lines(items: &[crate::history::HistoryItem]) -> Vec<String> {
         .collect()
 }
 
+/// Where in `shown` the message `item` answers is, if it is there.
+pub fn original_at(
+    item: &crate::history::HistoryItem,
+    shown: &[crate::history::HistoryItem],
+) -> Option<usize> {
+    match &item.reply.as_ref()?.original {
+        crate::history::Original::Known { id, .. } => shown.iter().position(|i| i.id == *id),
+        _ => None,
+    }
+}
+
 /// What `history original` says of an item: the message it answers.
 pub fn original_line(
     item: &crate::history::HistoryItem,
@@ -470,9 +481,7 @@ pub fn original_line(
         None => "That item does not answer another.".into(),
         Some(Original::Deleted) => "The message it answers was deleted.".into(),
         Some(Original::Unknown) => "The message it answers is not on this computer.".into(),
-        Some(Original::Known {
-            id, name, excerpt, ..
-        }) => match shown.iter().position(|i| i.id == *id) {
+        Some(Original::Known { name, excerpt, .. }) => match original_at(item, shown) {
             Some(at) => format!("It answers {}. {}", at + 1, shown[at].line()),
             None => format!(
                 "It answers a message from {name} that is not in the history shown: \"{excerpt}\""
@@ -1176,7 +1185,7 @@ fn message(rest: &str, ctx: &Context) -> Input {
     let named = rest.split_once(':').and_then(|(name, text)| {
         let item = ctx.items.iter().find(|i| {
             let whole = i.name();
-            let local = whole.split('@').next().unwrap_or(whole);
+            let local = heimdall_proto::split_address(whole).0;
             [whole, local]
                 .iter()
                 .any(|n| n.eq_ignore_ascii_case(name.trim()))

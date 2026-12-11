@@ -93,7 +93,7 @@ impl Registration {
             let base = engine::web_base(&websocket).context("the server address is not valid")?;
             // A server whose web pages are off says so in its discovery
             // document; one that says nothing is tried.
-            if let Ok(doc) = engine::discover_at(&format!("{base}/.well-known/heimdall")).await
+            if let Ok(doc) = engine::discover_on(&base).await
                 && !doc.web_login
             {
                 anyhow::bail!(NO_WEB_LOGIN);
