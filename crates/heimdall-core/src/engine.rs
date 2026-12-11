@@ -5982,7 +5982,10 @@ mod tests {
         assert_eq!(server_url("example.org:9000"), "wss://example.org:9000/ws");
         assert_eq!(server_url("203.0.113.7"), "wss://203.0.113.7/ws");
         assert_eq!(server_url("[2001:db8::1]"), "wss://[2001:db8::1]/ws");
-        assert_eq!(server_url("example.test.org"), "wss://example.test.org/ws");
+        assert_eq!(
+            server_url("chat.test.example.org"),
+            "wss://chat.test.example.org/ws"
+        );
         // A scheme typed is taken as it is.
         assert_eq!(server_url("ws://example.org"), "ws://example.org:7373/ws");
         assert_eq!(
@@ -6015,10 +6018,10 @@ mod tests {
         }
         for host in [
             "example.org",
-            "8.8.8.8",
+            "198.51.100.7",
             "2001:db8::1",
             "test",
-            "localhost.org",
+            "localhost.example.org",
         ] {
             assert!(!is_local_host(host), "{host}");
         }
