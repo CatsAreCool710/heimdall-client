@@ -1128,12 +1128,8 @@ pub fn printable(text: &str) -> String {
 
 /// As [`printable`], on one line and at most `max` characters long.
 fn one_line(text: &str, max: usize) -> String {
-    printable(text)
-        .replace('\n', " ")
-        .trim()
-        .chars()
-        .take(max)
-        .collect()
+    let text = printable(text).replace('\n', " ");
+    crate::history::cut(text.trim(), max).to_string()
 }
 
 /// The longest message from the server shown, in characters.
@@ -1359,7 +1355,6 @@ const CLOCK_TOLD_EVERY: Duration = Duration::from_secs(600);
 /// How long a difference between clocks is, in words: "12 minutes",
 /// "3 days 4 hours".
 fn gap_words(seconds: u64) -> String {
-    use jiff::fmt::friendly::{Designator, Spacing, SpanPrinter};
     let span = jiff::Span::new()
         .seconds(
             i64::try_from(seconds)
@@ -1373,13 +1368,21 @@ fn gap_words(seconds: u64) -> String {
                 .days_are_24_hours(),
         );
     match span {
-        Ok(span) => SpanPrinter::new()
-            .designator(Designator::Verbose)
-            .spacing(Spacing::BetweenUnitsAndDesignators)
-            .comma_after_designator(false)
-            .span_to_string(&span),
+        Ok(span) => span_words(&span),
         Err(_) => format!("{} minutes", seconds / 60),
     }
+}
+
+/// A span of time in words, as people say it: "1 minute", "1.5 seconds",
+/// "3 days 4 hours".
+pub(crate) fn span_words(span: &jiff::Span) -> String {
+    use jiff::fmt::friendly::{Designator, FractionalUnit, Spacing, SpanPrinter};
+    SpanPrinter::new()
+        .designator(Designator::Verbose)
+        .spacing(Spacing::BetweenUnitsAndDesignators)
+        .comma_after_designator(false)
+        .fractional(Some(FractionalUnit::Second))
+        .span_to_string(span)
 }
 
 fn unix_now() -> u64 {
@@ -8058,6 +8061,10 @@ mod tests {
         assert_eq!(gap_words(720), "12 minutes");
         assert_eq!(gap_words(3 * 86_400 + 4 * 3600 + 20), "3 days 4 hours");
         assert_eq!(gap_words(60), "1 minute");
+        let words = |ms| crate::audio_settings::vox_hang_words(ms);
+        assert_eq!(words(500), "0.5 seconds");
+        assert_eq!(words(1000), "1 second");
+        assert_eq!(words(1500), "1.5 seconds");
         assert_eq!(gap_words(1_800_000_000).split(' ').nth(1), Some("days"));
     }
 

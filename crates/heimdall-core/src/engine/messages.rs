@@ -118,20 +118,19 @@ fn hours(n: u32) -> Duration {
 
 /// How long ago, for the user.
 pub(super) fn ago(at: i64) -> String {
-    let secs = (unix_now() as i64 - at).max(0);
-    match secs {
-        0..=59 => "just now".into(),
-        60..=3599 => format!("{} minutes ago", secs / 60),
-        3600..=86_399 => format!("{} hours ago", secs / 3600),
-        _ => format!("{} days ago", secs / 86_400),
-    }
+    // A hundred years at most, which jiff's spans hold.
+    let secs = (unix_now() as i64 - at).clamp(0, 36_500 * 86_400);
+    let span = match secs {
+        0..=59 => return "just now".into(),
+        60..=3599 => jiff::Span::new().minutes(secs / 60),
+        3600..=86_399 => jiff::Span::new().hours(secs / 3600),
+        _ => jiff::Span::new().days(secs / 86_400),
+    };
+    format!("{} ago", super::span_words(&span))
 }
 
 fn seconds(millis: u32) -> String {
-    match millis.div_ceil(1000) {
-        1 => "1 second".into(),
-        n => format!("{n} seconds"),
-    }
+    super::span_words(&jiff::Span::new().seconds(millis.div_ceil(1000)))
 }
 
 impl<M: Mic, S: Speaker> Session<'_, M, S> {
@@ -1573,6 +1572,9 @@ mod tests {
         assert_eq!(ago(now), "just now");
         assert_eq!(ago(now - 120), "2 minutes ago");
         assert_eq!(ago(now - 7200), "2 hours ago");
+        assert_eq!(ago(now - 60), "1 minute ago");
+        assert_eq!(ago(now - 3600), "1 hour ago");
+        assert_eq!(ago(now - 86_400), "1 day ago");
         assert_eq!(days(u32::MAX), Duration::from_secs(36_500 * 86_400));
     }
 

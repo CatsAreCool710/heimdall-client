@@ -327,7 +327,7 @@ pub const VOX_HANGS: [u16; 5] = [500, 1000, 1500, 2000, 3000];
 
 /// How a VOX wait reads.
 pub fn vox_hang_words(ms: u16) -> String {
-    format!("{} seconds", f32::from(ms) / 1000.0)
+    crate::engine::span_words(&jiff::Span::new().milliseconds(ms))
 }
 
 /// Whether VOX listens for you to speak: read by the microphone as it

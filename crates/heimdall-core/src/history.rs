@@ -139,11 +139,21 @@ pub fn place(shown: &mut Vec<HistoryItem>, item: HistoryItem) -> Placed {
 /// The most characters of a message quoted where a reply is introduced.
 pub const EXCERPT_CHARS: usize = 60;
 
+/// The first `max` characters of `text` as people see them (grapheme
+/// clusters), so a cut never splits an accented letter or an emoji.
+pub fn cut(text: &str, max: usize) -> &str {
+    use unicode_segmentation::UnicodeSegmentation;
+    match text.grapheme_indices(true).nth(max) {
+        Some((at, _)) => &text[..at],
+        None => text,
+    }
+}
+
 /// The start of `text`, for quoting in a reply's lead-in: at most
 /// [`EXCERPT_CHARS`] characters, with an ellipsis if it was cut.
 pub fn excerpt(text: &str) -> String {
     let text = text.trim();
-    let mut short: String = text.chars().take(EXCERPT_CHARS).collect();
+    let mut short = cut(text, EXCERPT_CHARS).to_string();
     if short.len() < text.len() {
         short = short.trim_end().to_string();
         short.push('\u{2026}');
@@ -1664,6 +1674,10 @@ mod tests {
             excerpt(&"\u{e9}".repeat(EXCERPT_CHARS)).chars().count(),
             EXCERPT_CHARS
         );
+        // An accent or an emoji made of several characters stays whole.
+        assert_eq!(cut("e\u{301}e\u{301}", 1), "e\u{301}");
+        assert_eq!(cut("👍🏽 yes", 1), "👍🏽");
+        assert_eq!(cut("ok", 5), "ok");
     }
 
     #[tokio::test(flavor = "multi_thread")]
