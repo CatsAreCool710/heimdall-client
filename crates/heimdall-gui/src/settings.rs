@@ -1,6 +1,5 @@
 //! The Account and Settings dialogs, laid out as a screen reader user
-//! expects from NVDA's own: a list of categories on the left, the chosen
-//! category's controls on the right, then OK, Cancel and Apply. Account
+//! expects: a tab for each category, then OK, Cancel and Apply. Account
 //! holds what goes to every device of the account through its sealed
 //! vault; Settings holds this computer's.
 //!
@@ -12,7 +11,6 @@ use heimdall_core::history::Limits;
 use heimdall_core::logs;
 use heimdall_proto::{Availability, MAX_DISPLAY_NAME, MAX_STATUS_MESSAGE, Status, Target};
 use wxdragon::prelude::*;
-use wxdragon::widgets::SimpleBook;
 
 use crate::{App, GAP, Item, Shared, action};
 
@@ -30,11 +28,11 @@ const AVAILABILITIES: [Availability; 4] = [
     Availability::Invisible,
 ];
 
-/// A dialog of pages: the category list, the book of pages, and a panel
-/// for each category.
+/// A dialog of pages: a tab for each category, Ctrl+Tab and
+/// Ctrl+Shift+Tab to move between them.
 struct Paged {
     dialog: Dialog,
-    categories: ListBox,
+    tabs: Notebook,
     pages: Vec<(Panel, BoxSizer)>,
     outer: BoxSizer,
 }
@@ -48,42 +46,18 @@ impl Paged {
             .build();
         let gap = dialog.from_dip_int(GAP);
         let outer = BoxSizer::builder(Orientation::Vertical).build();
-        let row = BoxSizer::builder(Orientation::Horizontal).build();
-        let left = BoxSizer::builder(Orientation::Vertical).build();
-        let label = StaticText::builder(&dialog)
-            .with_label("&Categories")
-            .build();
-        left.add(
-            &label,
-            0,
-            SizerFlag::Left | SizerFlag::Right | SizerFlag::Top,
-            gap,
-        );
-        let categories = ListBox::builder(&dialog)
-            .with_choices(names.iter().map(|n| n.to_string()).collect())
-            .with_size(dialog.from_dip(Size::new(160, 260)))
-            .build();
-        left.add(&categories, 1, SizerFlag::Expand | SizerFlag::All, gap);
-        row.add_sizer(&left, 0, SizerFlag::Expand, 0);
-        let book = SimpleBook::builder(&dialog).build();
+        let tabs = Notebook::builder(&dialog).build();
         let mut pages = Vec::new();
         for name in names {
-            let panel = Panel::builder(&book).build();
+            let panel = Panel::builder(&tabs).build();
             let sizer = BoxSizer::builder(Orientation::Vertical).build();
-            book.add_page(&panel, name, pages.is_empty(), None);
+            tabs.add_page(&panel, name, pages.is_empty(), None);
             pages.push((panel, sizer));
         }
-        row.add(&book, 1, SizerFlag::Expand | SizerFlag::All, gap);
-        outer.add_sizer(&row, 1, SizerFlag::Expand, 0);
-        categories.set_selection(0, true);
-        categories.on_selection_changed(move |_| {
-            if let Some(i) = categories.get_selection() {
-                book.change_selection(i as usize);
-            }
-        });
+        outer.add(&tabs, 1, SizerFlag::Expand | SizerFlag::All, gap);
         Paged {
             dialog,
-            categories,
+            tabs,
             pages,
             outer,
         }
@@ -182,7 +156,7 @@ impl Paged {
 
     /// Lays it out with OK, Cancel and Apply, runs it, and calls `apply`
     /// on OK and on Apply; OK closes it only if `apply` says all was
-    /// taken. The category list starts with the focus.
+    /// taken. The tabs start with the focus.
     fn run(self, apply: impl Fn() -> bool + 'static) {
         let gap = self.dialog.from_dip_int(GAP);
         for (panel, sizer) in self.pages {
@@ -224,7 +198,7 @@ impl Paged {
                 apply();
             });
         }
-        self.categories.set_focus();
+        self.tabs.set_focus();
         self.dialog.show_modal();
         self.dialog.destroy();
     }
@@ -367,7 +341,7 @@ pub(crate) fn availability_name(a: Availability) -> &'static str {
 
 /// File, Settings: what this computer does.
 pub(crate) fn settings_dialog(app: &Shared) {
-    let (frame, speak, read, say_listeners, control_socket, limits) = {
+    let (frame, speak, read, say_listeners, control_socket, limits, talk_mode) = {
         let a = app.borrow();
         (
             a.w.frame,
@@ -376,6 +350,7 @@ pub(crate) fn settings_dialog(app: &Shared) {
             a.say_listeners,
             a.control_socket,
             a.history_limits,
+            a.talk_mode,
         )
     };
     let paged = Paged::new(
@@ -391,6 +366,16 @@ pub(crate) fn settings_dialog(app: &Shared) {
         ],
     );
     paged.command(0, "&Talk key...", app, crate::ID_TALK_KEY);
+    let modes = [
+        "Hold it to talk; tap it twice quickly to keep talking until the next press",
+        "Press it to start talking, and again to stop",
+    ];
+    let mode = paged.choice(
+        0,
+        "&When the talk key is pressed",
+        &modes,
+        usize::from(talk_mode == crate::talk_key::Mode::Toggle),
+    );
     let listeners = paged.check(
         0,
         "Say &who can hear when I talk, as in To Testers, 4 can hear",
@@ -466,6 +451,14 @@ pub(crate) fn settings_dialog(app: &Shared) {
     let app = app.clone();
     paged.run(move || {
         let mut a = app.borrow_mut();
+        let wanted_mode = if mode.get_selection() == Some(1) {
+            crate::talk_key::Mode::Toggle
+        } else {
+            crate::talk_key::Mode::Hold
+        };
+        if wanted_mode != a.talk_mode {
+            a.set_talk_mode(wanted_mode);
+        }
         if listeners.get_value() != a.say_listeners {
             a.set_say_listeners(listeners.get_value());
         }

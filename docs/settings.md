@@ -12,8 +12,8 @@ Heimdall keeps two kinds of settings:
 ## In the desktop app
 
 File, Account and File, Settings (Ctrl+comma) are laid out like NVDA's
-own settings: a list of categories on the left, the chosen category's
-controls on the right, then OK, Cancel and Apply. Tab moves from the list
+own settings: a tab for each category, then OK, Cancel and Apply.
+Ctrl+Tab and Ctrl+Shift+Tab move between the tabs, and Tab from the tabs
 to the controls and on to the buttons; each control has its label just
 before it.
 
@@ -30,7 +30,7 @@ Settings:
 
 | Category | What is in it |
 |----------|---------------|
-| Talking | The talk key; say who can hear when you start talking (on by default). |
+| Talking | The talk key; whether you hold it to talk (tap twice quickly to keep talking) or press it to start and stop; say who can hear when you start talking (on by default). |
 | Speech | Speak announcements (also Ctrl+Shift+S); read messages out as they come. |
 | Sounds | The sound pack (see [sounds](sounds.md)). |
 | History | Most messages and voice turns kept per conversation, and most space in all (10,000, 1,000 and 200 MB unless you change them); clear all history. |

@@ -11,6 +11,7 @@
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 use std::sync::mpsc;
+use std::time::Instant;
 
 use heimdall_core::control;
 use heimdall_core::engine::{
@@ -171,7 +172,9 @@ fn with_app(app: &Shared, f: impl FnOnce(&mut App) + 'static) {
     }
 }
 
-/// Runs `f` with the app once it is no longer borrowed.
+/// Runs `f` with the app once it is no longer borrowed. `f` gets the app
+/// borrowed: work that borrows it itself, such as [`action`] or a menu,
+/// goes through [`account::soon`] instead.
 fn later(f: impl FnOnce(&mut App) + 'static) {
     LATER.with(|l| l.borrow_mut().push(Box::new(f)));
     wxdragon::app::call_after(Box::new(run_later));
@@ -368,6 +371,12 @@ struct App {
     key_held: bool,
     /// The key held to talk (a wxWidgets key code).
     talk_key: i32,
+    /// Hold to talk, or press to start and stop.
+    talk_mode: talk_key::Mode,
+    /// The talk key's taps and lock.
+    latch: talk_key::Latch,
+    /// Ends a quick tap's turn if no second tap locks it.
+    tap_timer: Timer<Frame>,
     /// Our address while logged in.
     address: String,
     /// The WebSocket we are connected to, for the account web page.
@@ -560,6 +569,8 @@ impl App {
 
     /// Stops whatever turn is on.
     fn talk_stop(&mut self) {
+        self.latch.reset();
+        self.tap_timer.stop();
         if self.any_talking() {
             self.talking = false;
             self.send(Command::TalkStop);
@@ -571,8 +582,46 @@ impl App {
     fn release_held(&mut self) {
         if self.key_held {
             self.key_held = false;
+            match self.latch.up(self.talk_mode, Instant::now()) {
+                talk_key::Do::Stop => self.talk_stop(),
+                talk_key::Do::Wait => {
+                    self.tap_timer
+                        .start(talk_key::DOUBLE_TAP.as_millis() as i32, true);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The talk key went down: start, stop or lock the turn.
+    fn talk_key_down(&mut self) {
+        self.key_held = true;
+        match self
+            .latch
+            .down(self.talk_mode, self.talking, Instant::now())
+        {
+            talk_key::Do::Start => self.talk_start(),
+            talk_key::Do::Stop => self.talk_stop(),
+            talk_key::Do::Lock => {
+                self.tap_timer.stop();
+                let name = talk_key_name(self.talk_key);
+                self.say(&format!("Talking stays on. Press {name} to stop."));
+            }
+            _ => {}
+        }
+    }
+
+    /// The wait after a quick tap ended with no second tap.
+    fn tap_over(&mut self) {
+        if self.latch.wait_over() == talk_key::Do::Stop {
             self.talk_stop();
         }
+    }
+
+    fn set_talk_mode(&mut self, mode: talk_key::Mode) {
+        self.talk_mode = mode;
+        self.config.write_string("talk_mode", mode.saved());
+        self.config.flush(false);
     }
 
     /// Ends any turn, held or started with Ctrl+T, and says why, so the
@@ -581,6 +630,8 @@ impl App {
     /// Ctrl+T still stops it.
     fn stop_talking_because(&mut self, why: &str) {
         self.key_held = false;
+        self.latch.reset();
+        self.tap_timer.stop();
         if self.any_talking() && !self.talk_scripted {
             self.talk_stop();
             self.say(&format!("Stopped talking: {why}"));
@@ -3395,6 +3446,8 @@ fn main() {
         frame.set_status_text("Not logged in", 0);
         let read_messages = config.read_bool("read_messages", true);
         let say_listeners = config.read_bool("say_listeners", true);
+        let talk_mode = talk_key::Mode::from_saved(&config.read_string("talk_mode", ""));
+        let tap_timer = Timer::new(&frame);
         let history_limits = saved_limits(&config);
         let control_socket = config.read_bool("control_socket", true);
         build_menus(
@@ -3591,6 +3644,9 @@ fn main() {
             solo: false,
             key_held: false,
             talk_key,
+            talk_mode,
+            latch: talk_key::Latch::default(),
+            tap_timer,
             address: String::new(),
             server_url: String::new(),
             web: true,
@@ -3627,6 +3683,13 @@ fn main() {
             invites_view: None,
         }));
         APP.with(|a| *a.borrow_mut() = Rc::downgrade(&app));
+        {
+            let app = app.clone();
+            app.clone()
+                .borrow()
+                .tap_timer
+                .on_tick(move |_| with_app(&app, App::tap_over));
+        }
         for problem in sound_problems {
             app.borrow_mut().say(&problem);
         }
@@ -3705,27 +3768,9 @@ fn main() {
         // list is Enter, and a right-click on either list opens the menu
         // of what is selected in it (the list box cannot say which row
         // is under the pointer, so the click itself selects nothing).
-        {
-            let app = app.clone();
-            history.on_item_double_clicked(move |_| {
-                let app = app.clone();
-                later(move |_| action(&app, ID_H_PLAY));
-            });
-        }
-        {
-            let app = app.clone();
-            history.on_mouse_right_up(move |_| {
-                let app = app.clone();
-                later(move |_| history_menu(&app));
-            });
-        }
-        {
-            let app = app.clone();
-            list.on_mouse_right_up(move |_| {
-                let app = app.clone();
-                later(move |_| conversation_menu(&app));
-            });
-        }
+        history.on_item_double_clicked(|_| account::soon(|app| action(app, ID_H_PLAY)));
+        history.on_mouse_right_up(|_| account::soon(history_menu));
+        list.on_mouse_right_up(|_| account::soon(conversation_menu));
 
         // Logging in.
         let on_login = {
@@ -3799,8 +3844,7 @@ fn main() {
                     && a.logged_in()
                 {
                     if !a.key_held {
-                        a.key_held = true;
-                        a.talk_start();
+                        a.talk_key_down();
                     }
                     return; // swallow key repeat while held
                 }
@@ -3811,8 +3855,7 @@ fn main() {
                         || (code == Some(WXK_F10) && key.shift_down()))
                 {
                     drop(a);
-                    let app = app.clone();
-                    later(move |_| conversation_menu(&app));
+                    account::soon(conversation_menu);
                     return;
                 }
                 // The history list's own keys: Enter plays or replies,
@@ -3823,12 +3866,11 @@ fn main() {
                         || (code == Some(WXK_F10) && key.shift_down());
                     if menu_key || code == Some(WXK_RETURN) {
                         drop(a);
-                        let app = app.clone();
-                        later(move |_| {
+                        account::soon(move |app| {
                             if menu_key {
-                                history_menu(&app)
+                                history_menu(app)
                             } else {
-                                action(&app, ID_H_PLAY)
+                                action(app, ID_H_PLAY)
                             }
                         });
                         return;

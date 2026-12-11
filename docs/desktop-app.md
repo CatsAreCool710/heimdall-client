@@ -114,7 +114,11 @@ A right-click acts on the row that is selected, so select the row first.
 
 - **Hold the talk key** (the backtick, `` ` ``, left of 1, unless you
   changed it) anywhere in the main window to talk to the selected
-  conversation, and let go to stop.
+  conversation, and let go to stop. Tap it twice quickly (the first tap
+  let go and the second pressed within 200 milliseconds) to keep talking
+  after you let go; it says "Talking stays on", and the next press stops.
+  In File, Settings, Talking, "When the talk key is pressed" can instead
+  make it press to start and press again to stop.
 - **Ctrl+T**, the Talk button or Talk, Talk or stop talking starts
   talking; the same again stops.
 - While you talk, the right part of the status bar says "Talking to" and
@@ -333,8 +337,8 @@ is in the log folder." It has two buttons, "Open the log folder"
 ## The Account dialog
 
 File, Account holds what goes with your account to every device. It has
-a list of categories on the left, the chosen category's controls on the
-right, and OK, Cancel and Apply at the bottom. The dialog can be made
+a tab for each category, and OK, Cancel and Apply at the bottom.
+Ctrl+Tab and Ctrl+Shift+Tab move between the tabs. The dialog can be made
 larger by dragging its edge; the controls grow with it.
 
 | Category | What is in it |
@@ -375,7 +379,7 @@ the Account dialog.
 
 | Category | What is in it |
 |----------|---------------|
-| Talking | Talk key; "Say who can hear when I talk". |
+| Talking | Talk key; when the talk key is pressed: hold to talk with a double tap to keep talking, or press to start and stop; "Say who can hear when I talk". |
 | Speech | "Speak announcements through the screen reader"; "Read messages out as they come". |
 | Sounds | The sound pack. See [sounds](sounds.md). |
 | History | Most messages per conversation (10,000 at first), most voice turns per conversation (1,000), most space in all (200 megabytes); Clear all history. |
