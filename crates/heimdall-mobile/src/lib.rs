@@ -293,6 +293,58 @@ pub fn parse_login_link(link: String) -> Option<LoginLinkInfo> {
     })
 }
 
+/// What [`check_server_settings`] found about an owner's change.
+#[derive(uniffi::Record)]
+pub struct SettingsCheck {
+    /// Why the server would refuse it, as a sentence; null when it may be sent.
+    pub problem: Option<String>,
+    /// Whether it changes anything at all.
+    pub changes: bool,
+    /// Whether it keeps less history than now, which deletes the rest for
+    /// everyone: ask before sending it.
+    pub less_history: bool,
+}
+
+/// Checks a Server settings change, as JSON (`SettingsChange`), against
+/// the settings now (`ServerSettings`), as the server will check it.
+#[uniffi::export]
+pub fn check_server_settings(now: String, change: String) -> SettingsCheck {
+    let refused = |problem: String| SettingsCheck {
+        problem: Some(problem),
+        changes: false,
+        less_history: false,
+    };
+    let (now, change) = match (
+        serde_json::from_str::<heimdall_proto::ServerSettings>(&now),
+        serde_json::from_str::<heimdall_proto::SettingsChange>(&change),
+    ) {
+        (Ok(now), Ok(change)) => (now, change),
+        (Err(e), _) | (_, Err(e)) => {
+            return refused(format!("Those settings could not be read: {e}."));
+        }
+    };
+    match now.changed(&change) {
+        Ok(next) => {
+            let (was, will) = (now.history, next.history);
+            SettingsCheck {
+                problem: None,
+                changes: next != now,
+                less_history: will.text_days < was.text_days
+                    || will.text_count < was.text_count
+                    || will.voice_hours < was.voice_hours
+                    || will.voice_count < was.voice_count,
+            }
+        }
+        Err(problem) => {
+            let mut said = problem;
+            if let Some(first) = said.get(..1) {
+                said.replace_range(..1, &first.to_uppercase());
+            }
+            refused(format!("{said}."))
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Callbacks
 // ---------------------------------------------------------------------------
@@ -1028,5 +1080,25 @@ mod tests {
         assert!(tokens.filter(refused).is_some());
         assert!(!has_saved_login(address.into()));
         assert!(safe.0.lock().is_empty());
+    }
+
+    #[test]
+    fn server_settings_are_checked_as_the_server_checks_them() {
+        let now = r#"{"signups":"closed","talk_seconds":60,
+            "history":{"text_days":30,"text_count":1000,"voice_hours":24,"voice_count":100},
+            "invites":{"members":false,"days":7,"per_member":0},"announcement_days":7}"#;
+        let fine =
+            check_server_settings(now.into(), r#"{"talk_seconds":120,"name":"Lodge"}"#.into());
+        assert!(fine.problem.is_none() && fine.changes && !fine.less_history);
+        let long = check_server_settings(now.into(), r#"{"talk_seconds":601}"#.into());
+        assert!(
+            long.problem
+                .as_deref()
+                .is_some_and(|p| p.starts_with("The longest turn"))
+        );
+        let less = check_server_settings(now.into(), r#"{"voice_hours":12}"#.into());
+        assert!(less.problem.is_none() && less.less_history);
+        let same = check_server_settings(now.into(), "{}".into());
+        assert!(same.problem.is_none() && !same.changes);
     }
 }
