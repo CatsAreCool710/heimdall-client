@@ -45,11 +45,15 @@ each other in person or on a phone call, then mark the contact verified.
 | What | Command | Desktop app |
 |------|---------|-------------|
 | Show the safety words | `contact words [NAME]` | Ctrl+Shift+V on the selected contact |
-| Mark verified | `contact verify [NAME]` | |
-| Take the mark away | `contact unverify [NAME]` | |
-| Accept a contact's new keys | `contact accept [NAME]` | |
+| Mark verified | `contact verify [NAME]` | Yes when Ctrl+Shift+V asks whether the words match |
+| Take the mark away | `contact unverify [NAME]` | No when Ctrl+Shift+V asks |
+| Accept a contact's new keys | `contact accept [NAME]` | Yes when Ctrl+Shift+V asks, after their keys changed |
 
 Each command acts on the chosen conversation unless you name one.
+Marking verified and accepting new keys are done in the program running
+Heimdall, not through the control socket, so a script cannot vouch for
+anyone. With Heimdall running in the background, stop it, run
+`heimdall-cli` on its own for these, then start it again.
 
 Verifying is optional. If a contact's keys change later, perhaps because
 they started over:

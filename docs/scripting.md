@@ -69,13 +69,15 @@ Heimdall develops: do not rely on them staying the same between versions.
 Everyday commands are taken: talking, contacts and channels, invitations
 to channels, channel links, solo, nudges, messages, history and playing
 missed turns, stored-history settings, status, display name, who can
-hear, mute and read aloud, saying who can hear, safety words and
-verifying, channel moderation, server administration, server invitations,
+hear, mute and read aloud, saying who can hear, safety words, channel
+moderation, server administration, server invitations,
 and listing your devices.
 
 Not taken: linking a device, new keys, recovery, changing the password,
 logging out a device, logging out, second factors, and any other account
-request. These are done in the program running Heimdall, which alone shows
+request. Marking a contact verified and accepting a contact's new keys are
+not taken either: trusting someone's keys is for you to decide, after
+comparing safety words, not for a script. These are done in the program running Heimdall, which alone shows
 the codes and recovery words they involve. A refused command gets this
 back:
 

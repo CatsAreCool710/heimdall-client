@@ -61,9 +61,11 @@ pub const LINK_WHERE_RUNNING: &str = "This device is not linked to your account 
 
 /// Whether a program connected through the socket may have the engine do
 /// `command`. Talking, messages, history, lists, moderation, server
-/// administration, server invitations and listing devices are allowed; linking devices, new keys, recovery,
-/// logging out and other raw account requests are not. Commands added
-/// later are refused until listed here.
+/// administration, server invitations and listing devices are allowed;
+/// linking devices, new keys, recovery, logging out, other raw account
+/// requests, and marking contacts verified or accepting their new keys
+/// are not: trusting someone's keys is a person's choice, not a
+/// script's. Commands added later are refused until listed here.
 pub fn allowed(command: &Command) -> bool {
     matches!(
         command,
@@ -103,8 +105,6 @@ pub fn allowed(command: &Command) -> bool {
             | Command::SetMuted(..)
             | Command::SetReadAloud(..)
             | Command::SafetyWords(_)
-            | Command::SetVerified(..)
-            | Command::AcceptKeys(_)
             | Command::Send(ClientMessage::Admin(_))
             // Server invitations (the server decides who may make them) and
             // the list of devices. Changing the password, forgetting a
@@ -1042,6 +1042,9 @@ mod tests {
             Command::GiveBackLogin,
             Command::Quit,
             Command::Send(ClientMessage::ForgetDevice { device: None }),
+            // Trusting someone's keys is a person's choice.
+            Command::SetVerified("sam".into(), true),
+            Command::AcceptKeys("sam".into()),
             // A program cannot pass as the one running Heimdall.
             Command::Scripted(Box::new(Command::TalkStop)),
         ] {
