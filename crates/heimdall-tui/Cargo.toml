@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "Heimdall push-to-talk as a full-screen terminal app, for Linux and its screen readers"
 
 [[bin]]

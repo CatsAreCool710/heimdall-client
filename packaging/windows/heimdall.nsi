@@ -6,6 +6,7 @@
 ;   /DNUMBER=0.1.1.57         the same as four numbers: the version, then
 ;                             the build number; what versions compare by
 ;   /DSOURCE=<folder>         where heimdall.exe and its DLLs are
+;   /DLICENSE=<file>          Heimdall's own licence (LICENSE)
 ;   /DLICENSES=<folder>       where the DLLs' licences are
 ;                             (crates\heimdall-gui\windows)
 ;   /DOUTFILE=<file>          the installer to write
@@ -33,6 +34,9 @@ SetCompressor /SOLID lzma
 !endif
 !ifndef SOURCE
   !error "Pass /DSOURCE=<folder with heimdall.exe>"
+!endif
+!ifndef LICENSE
+  !error "Pass /DLICENSE=<Heimdall's LICENSE file>"
 !endif
 !ifndef LICENSES
   !error "Pass /DLICENSES=<folder with LICENSE-NVDA.txt and LICENSE-Tolk.txt>"
@@ -180,6 +184,8 @@ Section "${APP} (required)" SecMain
   File "${SOURCE}\SAAPI64.dll"
   ; Their licences: NVDA's controller client is LGPL 2.1, Tolk LGPL 3.
   SetOutPath "$INSTDIR\licenses"
+  ; Heimdall's own licence, AGPL-3.0-only.
+  File /oname=LICENSE-Heimdall.txt "${LICENSE}"
   File "${LICENSES}\LICENSE-NVDA.txt"
   File "${LICENSES}\LICENSE-Tolk.txt"
   SetOutPath "$INSTDIR"
@@ -257,6 +263,7 @@ Section "Uninstall"
   Delete "$INSTDIR\${EXE}"
   Delete "$INSTDIR\nvdaControllerClient64.dll"
   Delete "$INSTDIR\SAAPI64.dll"
+  Delete "$INSTDIR\licenses\LICENSE-Heimdall.txt"
   Delete "$INSTDIR\licenses\LICENSE-NVDA.txt"
   Delete "$INSTDIR\licenses\LICENSE-Tolk.txt"
   RMDir "$INSTDIR\licenses"

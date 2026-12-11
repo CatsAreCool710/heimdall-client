@@ -35,6 +35,12 @@ Log in as `kim@heimdall.test` with the password from
 `../heimdall-server/scripts/dev.sh accounts`. Each run rebuilds the
 program and copies it in, keeping the data folder.
 
+## Licence
+
+Contributions are under the licence of what they change: the Apache
+License, version 2.0, in `crates/heimdall-core`, and the GNU Affero
+General Public License, version 3 only, everywhere else. See the README.
+
 ## Branches
 
 - `dev` is where work happens. Branch from it, and open pull requests into

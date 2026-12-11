@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+# The engine is permissive, so other apps can build on it (LICENSE here).
+license = "Apache-2.0"
 description = "The Heimdall client engine, shared by the desktop app and the terminal client"
 
 [build-dependencies]

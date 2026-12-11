@@ -22,7 +22,7 @@ root=$stage/$name
 mkdir -p "$root"
 install -m 755 "$target/release/heimdall" "$target/release/heimdall-cli" "$target/release/heimdall-tui" "$root/"
 install -m 644 packaging/linux/heimdall.desktop packaging/linux/README-linux.txt "$root/"
-cp README.md CHANGELOG.md "$root/"
+cp README.md CHANGELOG.md LICENSE "$root/"
 
 mkdir -p dist
 tar -C "$stage" --owner=0 --group=0 -czf "dist/$name.tar.gz" "$name"

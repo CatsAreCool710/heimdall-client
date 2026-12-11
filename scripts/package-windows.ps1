@@ -76,7 +76,7 @@ New-Item -ItemType Directory -Force $dist | Out-Null
 
 # The installer.
 $setup = Join-Path $dist "heimdall-$version-windows-setup.exe"
-& $makensis /V2 /INPUTCHARSET UTF8 "/DVERSION=$version" "/DNUMBER=$number" "/DSOURCE=$source" "/DLICENSES=$licenses" "/DOUTFILE=$setup" `
+& $makensis /V2 /INPUTCHARSET UTF8 "/DVERSION=$version" "/DNUMBER=$number" "/DSOURCE=$source" "/DLICENSE=$(Join-Path $root 'LICENSE')" "/DLICENSES=$licenses" "/DOUTFILE=$setup" `
     (Join-Path $root 'packaging\windows\heimdall.nsi')
 if ($LASTEXITCODE) { throw "makensis failed ($LASTEXITCODE)" }
 
@@ -90,6 +90,7 @@ foreach ($f in $files) { Copy-Item (Join-Path $source $f) $folder }
 $licenseFolder = Join-Path $folder 'licenses'
 New-Item -ItemType Directory -Force $licenseFolder | Out-Null
 foreach ($f in $licenseFiles) { Copy-Item (Join-Path $licenses $f) $licenseFolder }
+Copy-Item (Join-Path $root 'LICENSE') (Join-Path $licenseFolder 'LICENSE-Heimdall.txt')
 New-Item -ItemType Directory -Force (Join-Path $folder 'data') | Out-Null
 $zip = Join-Path $dist "heimdall-$version-windows-portable.zip"
 if (Test-Path $zip) { Remove-Item -Force $zip }

@@ -10,6 +10,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.91"
 publish = false
+license = "AGPL-3.0-only"
 
 # Password logins run Argon2 (inside OPAQUE) in the app: unoptimised it
 # takes seconds even in a debug build, so it is always optimised.

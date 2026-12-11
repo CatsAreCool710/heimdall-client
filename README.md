@@ -108,6 +108,20 @@ reader, please report it.
 If software made with AI isn't for you, that's completely fine, and no hard
 feelings.
 
+## Licence
+
+The desktop app, terminal client and terminal UI are free software under
+the GNU Affero General Public License, version 3 only
+([LICENSE](LICENSE)). You may use, change and share them. If you share a
+changed version, or let people use a changed one over a network, you
+must offer them its source code under the same licence.
+
+The engine, `crates/heimdall-core`, and the protocol crates are under
+the Apache License, version 2.0
+([crates/heimdall-core/LICENSE](crates/heimdall-core/LICENSE)), so
+anyone may build their own app on them, keeping the copyright and
+licence notices.
+
 ## Contributing
 
 See `CONTRIBUTING.md`: setting up (`scripts/setup-dev.sh`), the `dev` and
