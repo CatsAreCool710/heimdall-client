@@ -1178,6 +1178,9 @@ pub struct StreamDecoder {
     decoder: VoiceDecoder,
     resampler: Resampler,
     next_seq: u32,
+    /// Packets that came before one sent ahead of them, by number: held
+    /// a moment for the one missing, as the network can reorder them.
+    early: std::collections::BTreeMap<u32, Vec<u8>>,
     /// How long the last packet was, in samples: what a lost one is
     /// taken to have been.
     last: usize,
@@ -1201,7 +1204,55 @@ impl StreamDecoder {
             decoder,
             resampler: Resampler::new(rate, output_rate),
             next_seq: 0,
+            early: std::collections::BTreeMap::new(),
             last: FRAME_SAMPLES,
+        }
+    }
+
+    /// Packets held for one missing before they are played without it:
+    /// 40 ms at 20 ms packets, well inside the wait before a voice plays.
+    const REORDER_HOLD: usize = 2;
+
+    /// Takes a packet as it came. One in its place is decoded at once,
+    /// with any held after it; one ahead of a missing one is held, up to
+    /// [`Self::REORDER_HOLD`], then played with what is missing filled in.
+    pub fn decode(&mut self, seq: u32, packet: &[u8]) -> Vec<f32> {
+        if seq < self.next_seq || self.early.contains_key(&seq) {
+            return Vec::new(); // too late, or twice; dropped
+        }
+        let mut out = Vec::new();
+        if seq == self.next_seq || seq - self.next_seq > 500 {
+            out = self.decode_now(seq, packet);
+        } else {
+            self.early.insert(seq, packet.to_vec());
+            if self.early.len() <= Self::REORDER_HOLD {
+                return out;
+            }
+            self.release(&mut out, true);
+        }
+        self.release(&mut out, false);
+        out
+    }
+
+    /// The end of the turn: every packet held, played.
+    pub fn flush(&mut self) -> Vec<f32> {
+        let mut out = Vec::new();
+        while !self.early.is_empty() {
+            self.release(&mut out, true);
+        }
+        out
+    }
+
+    /// Plays the held packets now in their place; with `give_up`, the
+    /// first one held even though one before it is missing.
+    fn release(&mut self, out: &mut Vec<f32>, mut give_up: bool) {
+        while let Some(entry) = self.early.first_entry() {
+            if *entry.key() != self.next_seq && !give_up {
+                break;
+            }
+            give_up = false;
+            let (seq, packet) = entry.remove_entry();
+            out.extend(self.decode_now(seq, &packet));
         }
     }
 
@@ -1209,7 +1260,7 @@ impl StreamDecoder {
     /// the one just before from the copy this one carries (Opus's in-band
     /// FEC, or Codec2's packet before), any others by Opus's loss
     /// concealment, or silence for Codec2.
-    pub fn decode(&mut self, seq: u32, packet: &[u8]) -> Vec<f32> {
+    fn decode_now(&mut self, seq: u32, packet: &[u8]) -> Vec<f32> {
         if seq < self.next_seq {
             return Vec::new(); // duplicate or out of order; drop it
         }
@@ -1800,6 +1851,18 @@ pub struct Speakers {
 }
 
 impl Speakers {
+    /// Plays a stream's decoded sound, stretched if it plays faster.
+    fn play(&mut self, stream: u32, pcm: &[f32]) {
+        match self.stretched.get_mut(&stream) {
+            Some(stretch) => {
+                stretch.push(pcm);
+                let out = stretched(stretch);
+                self.playback.push_voice(stream, &out);
+            }
+            None => self.playback.push_voice(stream, pcm),
+        }
+    }
+
     pub fn start() -> anyhow::Result<Self> {
         Ok(Speakers {
             playback: Playback::start()?,
@@ -1823,19 +1886,17 @@ impl crate::engine::Speaker for Speakers {
     fn voice_frame(&mut self, stream: u32, seq: u32, payload: &[u8]) {
         if let Some(dec) = self.decoders.get_mut(&stream) {
             let pcm = dec.decode(seq, payload);
-            match self.stretched.get_mut(&stream) {
-                Some(stretch) => {
-                    stretch.push(&pcm);
-                    let out = stretched(stretch);
-                    self.playback.push_voice(stream, &out);
-                }
-                None => self.playback.push_voice(stream, &pcm),
-            }
+            self.play(stream, &pcm);
         }
     }
 
     fn voice_ended(&mut self, stream: u32) {
-        self.decoders.remove(&stream);
+        if let Some(mut dec) = self.decoders.remove(&stream) {
+            let pcm = dec.flush();
+            if !pcm.is_empty() {
+                self.play(stream, &pcm);
+            }
+        }
         if let Some(mut stretch) = self.stretched.remove(&stream) {
             stretch.set_draining();
             let out = stretched(&mut stretch);
@@ -2270,9 +2331,47 @@ mod tests {
         enc.encode_float_to_vec(&silence, &mut packet).unwrap();
         assert_eq!(dec.decode(0, &packet).len(), FRAME_SAMPLES);
         // Frames 1 and 2 never arrived.
-        assert_eq!(dec.decode(3, &packet).len(), FRAME_SAMPLES * 3);
+        assert_eq!(dec.decode_now(3, &packet).len(), FRAME_SAMPLES * 3);
         // A late duplicate is ignored.
         assert!(dec.decode(2, &packet).is_empty());
+    }
+
+    #[test]
+    fn packets_out_of_order_are_put_back_in_order_and_lost_ones_filled() {
+        let mut enc = new_opus_encoder(Quality::Standard);
+        let tone: Vec<f32> = (0..FRAME_SAMPLES * 12)
+            .map(|i| (i as f32 / 48_000.0 * 440.0 * std::f32::consts::TAU).sin() * 0.5)
+            .collect();
+        let packets: Vec<Vec<u8>> = tone
+            .chunks(FRAME_SAMPLES)
+            .map(|f| {
+                let mut p = Vec::with_capacity(1275);
+                enc.encode_float_to_vec(f, &mut p).unwrap();
+                p
+            })
+            .collect();
+        let mut dec = StreamDecoder::new(48_000, Codec::Opus);
+        let mut heard = 0;
+        let mut take = |dec: &mut StreamDecoder, seq: usize| {
+            heard += dec.decode(seq as u32, &packets[seq]).len();
+            heard
+        };
+        assert_eq!(take(&mut dec, 0), FRAME_SAMPLES);
+        // 2 before 1: held, then both, in order, none lost.
+        assert_eq!(take(&mut dec, 2), FRAME_SAMPLES);
+        assert_eq!(take(&mut dec, 1), FRAME_SAMPLES * 3);
+        // 4 never comes: 5 and 6 are held for it, then 7 gives up on it.
+        take(&mut dec, 3);
+        assert_eq!(take(&mut dec, 5), FRAME_SAMPLES * 4);
+        assert_eq!(take(&mut dec, 6), FRAME_SAMPLES * 4);
+        assert_eq!(take(&mut dec, 7), FRAME_SAMPLES * 8);
+        // 4 late, after all: too late, dropped.
+        assert_eq!(take(&mut dec, 4), FRAME_SAMPLES * 8);
+        // The turn ends with 9 and 10 held for 8: played as it ends.
+        take(&mut dec, 9);
+        take(&mut dec, 10);
+        assert_eq!(heard, FRAME_SAMPLES * 8);
+        assert_eq!(dec.flush().len(), FRAME_SAMPLES * 3);
     }
 
     #[test]
@@ -2347,7 +2446,7 @@ mod tests {
         // They play at their length, and a lost one is filled in.
         let mut dec = StreamDecoder::new(SAMPLE_RATE, Codec::Opus);
         assert_eq!(dec.decode(0, &low[0]).len(), FRAME_SAMPLES * 3);
-        assert_eq!(dec.decode(2, &low[2]).len(), FRAME_SAMPLES * 3 * 2);
+        assert_eq!(dec.decode_now(2, &low[2]).len(), FRAME_SAMPLES * 3 * 2);
     }
 
     #[test]
@@ -2390,7 +2489,7 @@ mod tests {
         for (seq, p) in packets.iter().enumerate().take(7) {
             heard.push(whole.decode(seq as u32, p));
             if seq != 5 {
-                let got = lossy.decode(seq as u32, p);
+                let got = lossy.decode_now(seq as u32, p);
                 let want = if seq == 6 { PACKET * 2 } else { PACKET };
                 assert_eq!(got.len(), want);
                 if seq == 6 {
@@ -2509,7 +2608,7 @@ mod tests {
         for (seq, p) in packets.iter().enumerate().take(30) {
             dec.decode(seq as u32, p);
         }
-        let both = dec.decode(31, &packets[31]);
+        let both = dec.decode_now(31, &packets[31]);
         assert_eq!(both.len(), FRAME_SAMPLES * 2);
         let rebuilt = loudness(&both[..FRAME_SAMPLES]);
         let whole = loudness(&tone[..]);
