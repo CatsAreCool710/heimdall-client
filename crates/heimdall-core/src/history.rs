@@ -549,6 +549,8 @@ pub struct History {
     conn: SqliteConnection,
     cipher: XChaCha20Poly1305,
     limits: Limits,
+    /// Its file, for the copy made before an update; `None` in memory.
+    file: Option<PathBuf>,
 }
 
 impl History {
@@ -576,6 +578,9 @@ impl History {
                 options = options.pragma("key", heimdall_e2ee::cipher_pragma(file_key).to_string());
             }
             let options = options
+                // The key is a statement too: never into the log, slow or not.
+                .log_statements(tracing::log::LevelFilter::Off)
+                .log_slow_statements(tracing::log::LevelFilter::Off, std::time::Duration::MAX)
                 .journal_mode(SqliteJournalMode::Wal)
                 // What is deleted is overwritten, not left in free pages.
                 .pragma("secure_delete", "ON");
@@ -614,6 +619,7 @@ impl History {
                 conn,
                 cipher: XChaCha20Poly1305::new((&*key).into()),
                 limits: Limits::default(),
+                file,
             })
         }
     }
@@ -1143,6 +1149,14 @@ impl History {
             )?,
             None => block(sqlx::query("DELETE FROM items").execute(&mut self.conn))?,
         };
+        // What was cleared must not live on in the copy made before an
+        // update.
+        if let Some(file) = &self.file {
+            for copy in copies(file) {
+                std::fs::remove_file(&copy)
+                    .with_context(|| format!("deleting {}", copy.display()))?;
+            }
+        }
         Ok(())
     }
 
@@ -1400,6 +1414,19 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn clearing_the_history_deletes_the_copy_made_before_an_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_for(&dir.path().join("kim.db"));
+        let mut h = History::open(Some(path.clone()), [7; 32], None)
+            .await
+            .unwrap();
+        std::fs::write(copy_path(&path, 3), "what was there").unwrap();
+        h.clear(Some("room-a")).unwrap();
+        assert!(copies(&path).is_empty());
+        h.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_copy_is_kept_before_an_update_changes_the_layout() {
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("kim.db");
@@ -1452,7 +1479,10 @@ mod tests {
         }
         std::fs::rename(&copy, &path).unwrap();
         let mut conn = {
-            let mut options = SqliteConnectOptions::new().filename(&path);
+            let mut options = SqliteConnectOptions::new()
+                .filename(&path)
+                .log_statements(tracing::log::LevelFilter::Off)
+                .log_slow_statements(tracing::log::LevelFilter::Off, std::time::Duration::MAX);
             if let Some(file_key) = &file_key {
                 options = options.pragma("key", heimdall_e2ee::cipher_pragma(file_key).to_string());
             }

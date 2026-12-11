@@ -412,12 +412,18 @@ impl State {
 }
 
 /// What of an engine event goes out on the socket. The login token, a
-/// login link for another device, the code for linking this device and a
-/// new recovery key stay with the program running Heimdall, which shows
-/// them.
+/// login link for another device, the code for linking this device, a
+/// new recovery key, an authenticator app's secret and backup codes, and
+/// a new server invitation's code stay with the program running
+/// Heimdall, which shows them: account commands are its alone, and none
+/// of them is for scripts.
 fn for_socket(event: &Event) -> Option<Event> {
     match event {
-        Event::DeviceToken(_) | Event::RecoveryKey { .. } | Event::LoginLink { .. } => None,
+        Event::DeviceToken(_)
+        | Event::RecoveryKey { .. }
+        | Event::LoginLink { .. }
+        | Event::Security(_)
+        | Event::InviteCreated { .. } => None,
         Event::NeedsLink { .. } => Some(Event::Say(LINK_WHERE_RUNNING.into())),
         other => Some(other.clone()),
     }
@@ -827,13 +833,16 @@ impl Drop for DropSignal {
 /// Who runs a process, on Windows: the user's security id (SID) from the
 /// process's access token.
 #[cfg(windows)]
-mod win {
+pub(crate) mod win {
     use std::io;
     use std::os::windows::io::RawHandle;
     use std::ptr::null_mut;
 
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
-    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
     use windows_sys::Win32::Security::{
         EqualSid, GetTokenInformation, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
     };
@@ -893,7 +902,7 @@ mod win {
     }
 
     /// This user's security id as text, such as `S-1-5-21-...`.
-    pub fn own_sid() -> io::Result<String> {
+    pub(crate) fn own_sid() -> io::Result<String> {
         let user = own_user()?;
         let mut text = null_mut();
         // SAFETY: the SID is valid while `user` lives; `text` gets a
@@ -906,6 +915,52 @@ mod win {
         // SAFETY: allocated by ConvertSidToStringSidW.
         unsafe { LocalFree(text.cast()) };
         Ok(sid)
+    }
+
+    /// Makes `dir` this user's alone, and the system's: a protected list,
+    /// so nothing is inherited from the folder it is in, as for a
+    /// portable copy beside the program or on a shared drive.
+    pub(crate) fn make_private(dir: &std::path::Path) -> io::Result<()> {
+        use windows_sys::Win32::Security::{
+            DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+            SetFileSecurityW,
+        };
+        // Full access for this user and the system, for the folder and
+        // everything made in it.
+        let sddl = format!("D:P(A;OICI;FA;;;{})(A;OICI;FA;;;SY)", own_sid()?);
+        let sddl = widestring::U16CString::from_str(sddl).map_err(io::Error::other)?;
+        let path =
+            widestring::U16CString::from_os_str(dir.as_os_str()).map_err(io::Error::other)?;
+        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: `sddl` is NUL-ended; `sd` gets a descriptor to free
+        // with LocalFree.
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `path` is NUL-ended and `sd` a valid descriptor.
+        let ok = unsafe {
+            SetFileSecurityW(
+                path.as_ptr(),
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                sd,
+            )
+        };
+        let result = if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        };
+        // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+        unsafe { LocalFree(sd) };
+        result
     }
 
     /// Whether process `pid` runs as this user.

@@ -317,7 +317,15 @@ pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
         // One made earlier, or by hand, may be open to others.
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        std::fs::create_dir_all(dir)?;
+        // A folder under the user's profile is theirs already; a portable
+        // copy's, beside the program, takes what its folder allows, which
+        // may be every user of the computer.
+        crate::control::win::make_private(dir)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         std::fs::create_dir_all(dir)
     }
