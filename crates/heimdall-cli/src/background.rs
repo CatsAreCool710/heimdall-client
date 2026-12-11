@@ -134,6 +134,8 @@ pub(crate) fn one_shot(args: &Args) -> ExitCode {
                         | Event::History { .. }
                         | Event::SafetyWords { .. }
                         | Event::OwnStatus(_)
+                        | Event::Audience { .. }
+                        | Event::Warning(_)
                         | Event::Admin { .. }
                         | Event::Devices(_)
                         | Event::Invites(_)
@@ -265,6 +267,17 @@ pub(crate) fn one_shot(args: &Args) -> ExitCode {
                 }
                 Err(text) => out!("{}", printable(&text)),
             }
+        }
+        Input::Settings(ask) => {
+            let sent = AtomicBool::new(false);
+            let text = crate::app::settings(ask, &state, |c| {
+                sent.store(true, Ordering::Relaxed);
+                remote.send(c);
+            });
+            if !text.is_empty() {
+                out!("{}", printable(&text));
+            }
+            wait = sent.load(Ordering::Relaxed);
         }
         Input::Say(text) => fail(&mut code, &text),
         Input::Engine(command) | Input::Confirm(command, _) if !control::allowed(&command) => fail(
@@ -522,6 +535,10 @@ pub(crate) fn daemon(args: &Args) -> ExitCode {
                 }
             })
         };
+        // This computer's settings the engine uses.
+        for command in Saved::load().engine_settings() {
+            handle.send(command);
+        }
         *sender.lock() = Some(handle.sender());
 
         let note = notes.recv().unwrap_or(Note::Stop);

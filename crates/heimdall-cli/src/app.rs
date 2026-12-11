@@ -220,6 +220,74 @@ pub(crate) struct State {
     pub(crate) show_invites: bool,
     /// The account just signed up for waits for an admin's approval.
     pub(crate) signup_pending: bool,
+    /// The account's own display name and status, as the engine last said.
+    pub(crate) display_name: String,
+    pub(crate) status: heimdall_proto::Status,
+}
+
+/// Answers a `settings` line: lists, reads or changes a setting. The
+/// account's settings go to the engine, which says what changed; this
+/// computer's are kept here, and those the engine uses are sent to it
+/// too. Gives what to print.
+pub(crate) fn settings(
+    ask: heimdall_core::settings::Ask,
+    state: &Mutex<State>,
+    send: impl Fn(Command),
+) -> String {
+    use heimdall_core::settings::{Ask, Change, Values};
+    let mut values = {
+        let s = state.lock();
+        Values {
+            display_name: s.display_name.clone(),
+            status: s.status.clone(),
+            auto_join: s.auto_join,
+            ..Saved::load().settings()
+        }
+    };
+    match ask {
+        Ask::List => values.list(),
+        Ask::Get(name) => match values.get(&name) {
+            Ok(value) => format!("{} = {value}.", name.trim().to_lowercase()),
+            Err(e) => e,
+        },
+        Ask::Set(name, value) => match values.set(&name, &value) {
+            Err(e) => e,
+            // The engine says what it did.
+            Ok(Change::Engine(command)) => {
+                send(command);
+                String::new()
+            }
+            Ok(Change::Local(command)) => {
+                Saved::update(|s| s.keep_settings(&values));
+                if let Some(command) = command {
+                    send(command);
+                }
+                format!(
+                    "{} = {}.",
+                    name.trim().to_lowercase(),
+                    values.get(&name).unwrap_or_default()
+                )
+            }
+            Ok(Change::Sounds(pack)) => sounds::command(&pack),
+            Ok(Change::Log(level)) => {
+                logs::set_level(level);
+                Saved::update(|s| s.log = level.name().to_string());
+                format!("Diagnostic log {}.", level.name())
+            }
+        },
+    }
+}
+
+/// Whether a live message in `conversation` is printed: not when it is
+/// muted or set not to be read aloud.
+fn shows_live(s: &State, conversation: &Target) -> bool {
+    s.items
+        .iter()
+        .find(|i| &i.target() == conversation)
+        .is_none_or(|i| match i {
+            Item::Channel(c) => !c.muted && c.read_aloud != Some(false),
+            Item::Contact(c) => !c.muted && c.read_aloud != Some(false),
+        })
 }
 
 /// Notes what a command sent from here will answer, so the answer is
@@ -964,6 +1032,10 @@ fn hosted(
                 }
             })
         };
+        // This computer's settings the engine uses.
+        for command in Saved::load().engine_settings() {
+            handle.send(command);
+        }
         *sender.lock() = Some(handle.sender());
         *engine.lock() = Some(Backend::Here(handle));
 
@@ -1279,6 +1351,12 @@ fn input_loop(
                 out!("{}", commands::help(s.admin, channel_admin));
             }
             Input::Sounds(arg) => out!("{}", printable(&sounds::command(&arg))),
+            Input::Settings(ask) => {
+                let text = settings(ask, &state, |c| send(&engine, c));
+                if !text.is_empty() {
+                    out!("{}", printable(&text));
+                }
+            }
             Input::Invitations(arg) => {
                 let s = state.lock();
                 match commands::invitations(&arg, &s.invitations, s.auto_join) {
@@ -1777,7 +1855,23 @@ pub(crate) fn on_event(
                 say("You are an admin of this server: type admin.".into());
             }
         }
-        Event::OwnStatus(status) => say(format!("Your status: {}.", describe_status(&status))),
+        Event::OwnStatus(status) => {
+            state.lock().status = status.clone();
+            say(format!("Your status: {}.", describe_status(&status)));
+        }
+        Event::OwnProfile { display_name } => state.lock().display_name = display_name,
+        Event::Audience {
+            conversation,
+            hearers,
+            online,
+            strangers,
+        } => say(commands::audience_lines(
+            &conversation,
+            &hearers,
+            online,
+            &strangers,
+        )),
+        Event::Warning(text) => say(format!("Warning: {text}")),
         // The engine has said it; help lists the commands from now on.
         Event::AdminChanged(admin) => {
             state.lock().admin = admin;
@@ -1885,7 +1979,7 @@ pub(crate) fn on_event(
             conversation,
             item,
             live: true,
-        } if !item.own => {
+        } if !item.own && shows_live(&state.lock(), &conversation) => {
             if let heimdall_core::history::ItemKind::Text { text } = &item.kind {
                 say(format!(
                     "{} in {}: {text}",

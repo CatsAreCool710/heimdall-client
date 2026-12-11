@@ -50,7 +50,7 @@ pub(crate) fn pasted_link(text: &str) -> bool {
 /// Says `text` in answer to what the user just did, even with spoken
 /// announcements off; `moved` when the focus was just moved, so the screen
 /// reader announcing it does not cut it off.
-fn tell(app: &Shared, text: impl Into<String>, moved: bool) {
+pub(crate) fn tell(app: &Shared, text: impl Into<String>, moved: bool) {
     let text = text.into();
     with_app(app, move |a| a.answer(&text, moved));
 }

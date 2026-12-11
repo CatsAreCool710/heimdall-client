@@ -12,7 +12,7 @@ use crate::links;
 /// The last address used, the server each address got in at, and the
 /// diagnostic log's level. Shared by both terminal clients, so one picks up
 /// where the other left off.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Saved {
     #[serde(default)]
     pub address: String,
@@ -21,6 +21,58 @@ pub struct Saved {
     pub servers: BTreeMap<String, String>,
     #[serde(default)]
     pub log: String,
+    /// Say how many can hear as a turn starts.
+    #[serde(default = "yes")]
+    pub say_listeners: bool,
+    /// How much this computer keeps of its conversations' history.
+    #[serde(default)]
+    pub history: crate::history::Limits,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for Saved {
+    fn default() -> Saved {
+        Saved {
+            address: String::new(),
+            servers: BTreeMap::new(),
+            log: String::new(),
+            say_listeners: true,
+            history: crate::history::Limits::default(),
+        }
+    }
+}
+
+impl Saved {
+    /// What the settings are, as far as this computer keeps them; the
+    /// account's own come from the engine.
+    pub fn settings(&self) -> crate::settings::Values {
+        crate::settings::Values {
+            say_listeners: self.say_listeners,
+            history: self.history,
+            log: crate::logs::Level::from_name(&self.log),
+            sounds: crate::sounds::current(),
+            ..crate::settings::Values::default()
+        }
+    }
+
+    /// Keeps this computer's settings from `values`.
+    pub fn keep_settings(&mut self, values: &crate::settings::Values) {
+        self.say_listeners = values.say_listeners;
+        self.history = values.history;
+        self.log = values.log.name().to_string();
+    }
+
+    /// The commands that give the engine this computer's settings, for a
+    /// session's start.
+    pub fn engine_settings(&self) -> Vec<crate::engine::Command> {
+        vec![
+            crate::engine::Command::SayListeners(self.say_listeners),
+            crate::engine::Command::HistoryLimits(self.history),
+        ]
+    }
 }
 
 impl Saved {

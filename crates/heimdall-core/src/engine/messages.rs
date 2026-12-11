@@ -234,7 +234,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             .solo
             .as_ref()
             .is_some_and(|s| self.conversation_of(id).as_ref() != Some(s));
-        !solo_elsewhere && self.vault.status.availability != Availability::Busy
+        !solo_elsewhere && self.vault.status.availability != Availability::Busy && !self.muted(id)
     }
 
     /// The token that deletes an item this device sent from the server's
@@ -863,7 +863,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             return;
         }
         self.nudges.insert(member.address.clone(), now);
-        if self.solo.as_ref().is_some_and(|s| *s != conversation) {
+        // Solo on another conversation, or this one muted: kept quiet.
+        if self.solo.as_ref().is_some_and(|s| *s != conversation) || self.muted(&id) {
             return;
         }
         let from = self.display(&member.address);

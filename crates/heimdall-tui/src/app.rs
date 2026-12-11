@@ -211,6 +211,7 @@ pub fn main() -> ExitCode {
         browser: None,
         done: false,
     };
+    app.model.settings = Saved::load().settings();
     app.start();
     for problem in problems {
         app.model.say(problem);
@@ -353,6 +354,10 @@ impl App {
         self.session += 1;
         let (tx, session) = (self.tx.clone(), self.session);
         let handle = engine::start(login, move |e| drop(tx.send(Msg::Engine(session, e))));
+        // This computer's settings the engine uses.
+        for command in Saved::load().engine_settings() {
+            handle.send(command);
+        }
         *self.engine.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.sender());
         self.link = Link::Hosted(Hosted {
             handle,
@@ -712,6 +717,7 @@ impl App {
             }
             Action::Log(level) => {
                 logs::set_level(level);
+                self.model.settings.log = level;
                 Saved::update(|s| s.log = level.name().to_string());
                 if matches!(self.link, Link::Attached(_)) {
                     self.model.say(format!(
@@ -725,6 +731,10 @@ impl App {
             Action::Sounds(arg) => {
                 let said = sounds::command(&arg);
                 self.model.say(said);
+                self.model.settings.sounds = sounds::current();
+            }
+            Action::KeepSettings(values) => {
+                Saved::update(|s| s.keep_settings(&values));
             }
             Action::Quit => self.done = true,
         }

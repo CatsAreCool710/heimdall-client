@@ -179,7 +179,14 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             return Vec::new();
         };
         let room_key = self.channel_room(channel).to_bytes();
-        match secret.invite(&self.address, &address, &identity, &room_key, Some(channel)) {
+        match secret.invite(
+            &self.address,
+            &address,
+            &identity,
+            &room_key,
+            Some(channel),
+            self.vault.profile.share.as_ref(),
+        ) {
             Ok(data) => {
                 self.say(if trust == Trust::Stranger {
                     format!(

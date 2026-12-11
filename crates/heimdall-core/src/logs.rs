@@ -4,7 +4,7 @@
 //! It never holds keys, passwords, audio or what was said; at the detailed
 //! level it does name conversations and contacts, so it stays on this
 //! computer unless you send it to someone. The level is picked in the app
-//! (Options menu) and can change while it runs; the `HEIMDALL_LOG`
+//! (Settings, Diagnostics) and can change while it runs; the `HEIMDALL_LOG`
 //! environment variable, a filter such as `debug`, wins over it.
 
 use std::path::PathBuf;

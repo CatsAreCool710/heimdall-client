@@ -40,7 +40,9 @@ use crate::transport::{self, Frame, QuicDoc};
 mod channels;
 mod messages;
 mod moderation;
+mod people;
 pub use moderation::Moderate;
+pub use people::{Hearer, describe_audience};
 
 /// How to log in.
 #[derive(Debug, Clone)]
@@ -333,7 +335,7 @@ impl From<&str> for Hidden {
 }
 
 /// From the UI to the engine.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub enum Command {
     /// Start talking to a conversation (key or button pressed).
     TalkStart(Target),
@@ -369,6 +371,21 @@ pub enum Command {
     Remove(Target),
     /// Say who is online in a channel.
     Who(String),
+    /// Say who can hear a conversation, from its encrypted group
+    /// ([`Event::Audience`]).
+    WhoCanHear(Target),
+    /// The name to show instead of the address: sealed in the account's
+    /// profile, shared with contacts and fellow members. Empty for none.
+    SetDisplayName(String),
+    /// Say "To Testers, 4 can hear" when a turn starts (this device's
+    /// setting; on unless told otherwise).
+    SayListeners(bool),
+    /// Mute a conversation, or not: its messages and nudges are kept but
+    /// make no sound and are not spoken.
+    SetMuted(Target, bool),
+    /// Read a conversation's messages aloud, or not; `None` follows the
+    /// app's own setting.
+    SetReadAloud(Target, Option<bool>),
     /// A channel admin's command, or [`Moderate::Show`] for anyone.
     Moderate {
         channel: String,
@@ -505,6 +522,22 @@ pub enum Event {
     DeviceToken(String),
     /// Our own status, as set from this or another of our devices.
     OwnStatus(Status),
+    /// Our own display name, as set from this or another of our devices.
+    OwnProfile { display_name: String },
+    /// Who can hear a conversation, from its encrypted group: each account
+    /// with a device in it that checks out, you left out; `online`, how
+    /// many others are online there now; `strangers`, in a contact's
+    /// conversation, anyone in its group besides the two of you.
+    Audience {
+        conversation: Target,
+        hearers: Vec<Hearer>,
+        online: u32,
+        strangers: Vec<String>,
+    },
+    /// Something important enough to stop and tell the user, as in a
+    /// message box: someone who should not be is in a conversation, or
+    /// someone new and unverified joined one before talking there.
+    Warning(String),
     /// Server admin rights were given or taken while logged in.
     AdminChanged(bool),
     /// For admins: sign-up setting, waiting sign-ups and accounts.
@@ -943,13 +976,16 @@ impl SafetyRow {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Note {
-    /// Here, with this status. `hello` asks the others to say they are
-    /// here too.
+    /// Here, this available. `hello` asks the others to say they are
+    /// here too. `profile` is our profile key and version: the status
+    /// message and display name are in the profile.
     Presence {
         #[serde(default)]
-        status: Status,
+        availability: Availability,
         #[serde(default)]
         hello: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<heimdall_e2ee::ProfileShare>,
     },
     /// Sent with a request to talk, so listeners know who it is. `turn`
     /// is the turn's random id: its audio opens only with it.
@@ -1048,6 +1084,12 @@ struct Vault {
     /// so a ban is never left half done by a lost connection.
     #[serde(default)]
     pending_moves: std::collections::BTreeMap<String, bool>,
+    /// The display name and the profile key.
+    #[serde(default)]
+    profile: people::OwnProfile,
+    /// Conversations' mute and read-aloud switches, where set.
+    #[serde(default)]
+    conversations: std::collections::BTreeMap<String, people::ConversationPrefs>,
 }
 
 /// What is kept of a contact taken off the list.
@@ -1447,6 +1489,26 @@ struct Session<'a, M: Mic, S: Speaker> {
     own_started: Instant,
     /// A password change waiting for the server's answer.
     changing: Option<PasswordChange>,
+    /// Others' profiles as this device knows them, by address.
+    profiles: HashMap<String, people::KnownProfile>,
+    /// For each invite-only conversation, who was in it when this account
+    /// last spoke there.
+    spoke: HashMap<String, std::collections::BTreeSet<String>>,
+    /// `profiles` or `spoke` changed and are to be kept.
+    people_changed: bool,
+    /// Who had devices in each group when last looked, by room: joins and
+    /// leaves are told from it.
+    group_accounts: HashMap<String, std::collections::BTreeSet<String>>,
+    /// Strangers in contacts' rooms the user was warned of, by room.
+    strangers_told: HashMap<String, std::collections::BTreeSet<String>>,
+    /// Our profile key and version as last sent this session.
+    profile_sent: Option<heimdall_e2ee::ProfileShare>,
+    /// Our display name as last told the UI.
+    own_shown: Option<String>,
+    /// Whether the server was told to hide this connection.
+    hidden_sent: bool,
+    /// Say who can hear as a turn starts.
+    say_listeners: bool,
 }
 
 /// A password change from this device, between its two steps: the OPAQUE
@@ -1492,6 +1554,8 @@ const FLOOR_WAIT: Duration = Duration::from_secs(5);
 const TIME_WARNING: Duration = Duration::from_secs(5);
 /// What a session ended by quitting says.
 const LOGGED_OUT: &str = "Logged out.";
+/// How long quitting waits for changes to the vault to be saved.
+const QUIT_SAVING: Duration = Duration::from_secs(3);
 /// What a login given up while it asked for a code says.
 const LOGIN_CANCELLED: &str = "Login cancelled.";
 /// How long audio may wait for its turn's start message.
@@ -1875,10 +1939,24 @@ async fn session<M: Mic, S: Speaker>(
         own_at: 0,
         own_started: Instant::now(),
         changing: None,
+        profiles: HashMap::new(),
+        spoke: HashMap::new(),
+        people_changed: false,
+        group_accounts: HashMap::new(),
+        strangers_told: HashMap::new(),
+        profile_sent: None,
+        own_shown: None,
+        hidden_sent: false,
+        say_listeners: true,
     };
+    s.load_people().await?;
 
     // However the session ends (the server closing it after a log out, a
     // broken connection, an error), a log out still deletes the keys.
+    // Asked to quit while changes to the vault were on their way: they
+    // are given until then to be saved, so a setting changed just before
+    // quitting is not lost.
+    let mut quit_by: Option<tokio::time::Instant> = None;
     let ended: anyhow::Result<String> = async {
     loop {
         let floor_deadline = s.floor_deadline();
@@ -1903,6 +1981,8 @@ async fn session<M: Mic, S: Speaker>(
             _ = sleep_until(Some(renew_at)) => s.renew_keys().await?,
 
             _ = sleep_until(recheck_at) => s.recheck_due(),
+
+            _ = sleep_until(quit_by) => return Ok(LOGGED_OUT.into()),
 
             msg = next_frame(&mut pending, &mut link) => {
                 let msg = match msg {
@@ -1937,13 +2017,20 @@ async fn session<M: Mic, S: Speaker>(
                 s.mic_packet(packet)
             }
 
-            command = commands.recv() => {
+            command = commands.recv(), if quit_by.is_none() => {
                 match command {
-                    None | Some(Command::Quit) => return Ok(LOGGED_OUT.into()),
+                    None | Some(Command::Quit) if s.edits.is_empty() || !s.vault_loaded => {
+                        return Ok(LOGGED_OUT.into());
+                    }
+                    None | Some(Command::Quit) => {
+                        quit_by = Some(tokio::time::Instant::now() + QUIT_SAVING);
+                        Vec::new()
+                    }
                     Some(command) => s.command(command).await?,
                 }
             }
         };
+        s.save_people().await?;
         if s.challenge.is_some() {
             for m in room_queue.drain(..) {
                 link.send(m).await?;
@@ -1958,6 +2045,9 @@ async fn session<M: Mic, S: Speaker>(
         }
         if let Some(reason) = s.end.take() {
             return Ok(reason);
+        }
+        if quit_by.is_some() && s.edits.is_empty() {
+            return Ok(LOGGED_OUT.into());
         }
     }
     }
@@ -2054,10 +2144,13 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         address_key(local, domain.unwrap_or(&self.domain))
     }
 
-    /// How to call someone: their contact name, the directory's spelling,
-    /// or the start of their address.
+    /// How to call someone: the display name they shared, their contact
+    /// name, the directory's spelling, or the start of their address.
     fn display(&self, address: &str) -> String {
         let address = self.contact_address(address);
+        if let Some(name) = self.display_name_of(&address) {
+            return name;
+        }
         if let Some(c) = self
             .vault
             .contacts
@@ -2091,47 +2184,59 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     }
 
     fn lists_changed(&mut self) {
-        let channels = self
-            .vault
-            .channels
-            .iter()
-            .map(|name| {
-                let id = self.channel_room(name).id();
-                let others = self
-                    .here(&id)
-                    .iter()
-                    .filter(|a| **a != self.address)
-                    .count();
-                ChannelInfo {
-                    name: name.clone(),
-                    online: others as u32 + 1,
-                    admin: self.is_admin_of(name),
-                    private: self.is_private(name),
-                }
-            })
-            .collect();
+        let mut channels = Vec::new();
+        for name in self.vault.channels.clone() {
+            let id = self.channel_room(&name).id();
+            let prefs = self.prefs(&Target::Channel(name.clone()));
+            channels.push(ChannelInfo {
+                online: self.online_in(&id),
+                can_hear: self.listeners(&id).len() as u32,
+                admin: self.is_admin_of(&name),
+                private: self.is_private(&name),
+                muted: prefs.muted,
+                read_aloud: prefs.read_aloud,
+                name,
+            });
+        }
         let mut contacts = vec![ContactInfo {
             name: ECHO.into(),
+            display_name: None,
             online: true,
             mutual: true,
             status: Status::default(),
             verified: false,
+            can_hear: false,
+            strangers: Vec::new(),
+            muted: false,
+            read_aloud: None,
         }];
         for c in self.vault.contacts.clone().into_iter().filter(|c| c.added) {
             let address = self.contact_address(&c.name);
-            let online = c
-                .room_key()
-                .is_some_and(|k| self.here(&k.id()).contains(&address));
+            let id = c.room_key().map(|k| k.id()).unwrap_or_default();
+            let online = self.here(&id).contains(&address);
+            let prefs = self.prefs(&Target::Contact(c.name.clone()));
             contacts.push(ContactInfo {
                 name: c.name.clone(),
+                display_name: self.display_name_of(&address),
                 online,
                 mutual: self.mutual(&c),
                 status: if online {
-                    self.statuses.get(&address).cloned().unwrap_or_default()
+                    Status {
+                        availability: self
+                            .statuses
+                            .get(&address)
+                            .map(|s| s.availability)
+                            .unwrap_or_default(),
+                        message: self.status_message_of(&address),
+                    }
                 } else {
                     Status::default()
                 },
                 verified: c.verified,
+                can_hear: self.listeners(&id).iter().any(|l| l.address == address),
+                strangers: self.strangers(&id),
+                muted: prefs.muted,
+                read_aloud: prefs.read_aloud,
             });
         }
         self.emit(Event::Lists { channels, contacts });
@@ -2149,17 +2254,25 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             let online = c
                 .room_key()
                 .is_some_and(|k| self.here(&k.id()).contains(&address));
+            let who = self.display(&address);
             if online && self.online.insert(address.clone()) {
                 came = true;
-                let status = self.statuses.get(&address).cloned().unwrap_or_default();
+                let status = Status {
+                    availability: self
+                        .statuses
+                        .get(&address)
+                        .map(|s| s.availability)
+                        .unwrap_or_default(),
+                    message: self.status_message_of(&address),
+                };
                 if status.availability == Availability::Available && status.message.is_empty() {
-                    self.say(format!("{} is online.", c.name));
+                    self.say(format!("{who} is online."));
                 } else {
-                    self.say(format!("{} is {}.", c.name, describe_status(&status)));
+                    self.say(format!("{who} is {}.", describe_status(&status)));
                 }
             } else if !online && self.online.remove(&address) {
                 went = true;
-                self.say(format!("{} is offline.", c.name));
+                self.say(format!("{who} is offline."));
             }
         }
         // One sound for all who came or went at once (on logging in, say).
@@ -2259,11 +2372,14 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         if overwrite {
             self.edits.push(Box::new(|_| {}));
         }
-        let mut out = self.save_vault();
+        // Hidden, if invisible, before any room is opened.
+        let mut out: Vec<Out> = self.visibility().into_iter().collect();
+        out.extend(self.save_vault());
         out.extend(self.vault_changed());
         if status_changed {
             let status = self.vault.status.clone();
             self.emit(Event::OwnStatus(status));
+            out.extend(self.visibility());
             out.extend(self.announce_all(false));
         }
         if first {
@@ -2277,8 +2393,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
 
     /// The vault changed: follow its rooms and show its lists.
     fn vault_changed(&mut self) -> Vec<Out> {
-        let out = self.sync_rooms();
+        let mut out = self.sync_rooms();
         self.presence_changed();
+        out.extend(self.profile_changed());
         out
     }
 
@@ -2546,6 +2663,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             self.emit(Event::Secured(conversation));
             self.lists_changed();
             out.extend(self.catch_up(id));
+        }
+        // Who joined or left, from the group itself.
+        if ready {
+            self.audience_changed(id, newly);
         }
         let members = self.keys.members(id);
         let unknown: HashSet<String> = members
@@ -2973,14 +3094,23 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             }
             return None;
         }
+        // Invisible: nothing says we are here. When that ends, the rooms
+        // are greeted again.
+        if self.invisible() {
+            if let Some(r) = self.rooms.get_mut(id) {
+                r.announced = false;
+            }
+            return None;
+        }
         if to.is_none()
             && let Some(r) = self.rooms.get_mut(id)
         {
             r.announced = true;
         }
         let note = Note::Presence {
-            status: self.vault.status.clone(),
+            availability: self.vault.status.availability,
             hello,
+            profile: self.own_share(),
         };
         let data = self.seal(id, &note)?;
         Some(room(RoomRequest::Post {
@@ -3002,17 +3132,32 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             return Vec::new();
         };
         let mut out = Vec::new();
-        if let Note::Presence { status, hello } = note {
+        if let Note::Presence {
+            availability,
+            hello,
+            profile,
+        } = note
+        {
             let Some(r) = self.rooms.get_mut(&id) else {
                 return out;
             };
             r.subs.insert(from, Some(member.address.clone()));
             if member.address != self.address {
-                let status = Status {
-                    message: one_line(&status.message, MAX_STATUS_MESSAGE),
-                    ..status
+                // Nobody says they are invisible: they would not post.
+                let availability = match availability {
+                    Availability::Invisible => Availability::Available,
+                    other => other,
                 };
-                self.statuses.insert(member.address.clone(), status);
+                self.statuses.insert(
+                    member.address.clone(),
+                    Status {
+                        availability,
+                        message: String::new(),
+                    },
+                );
+            }
+            if let Some(share) = profile {
+                out.extend(self.profile_shared(&member.address, share));
             }
             if hello {
                 out.extend(self.announce(&id, Some(from), false));
@@ -3089,6 +3234,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         identity: Option<IdentityInfo>,
         devices: Vec<DeviceCert>,
         device_list: Option<heimdall_proto::SignedDeviceList>,
+        profile: Option<Vec<u8>>,
     ) -> Vec<Out> {
         let address = self.contact_address(&name);
         self.refreshing.remove(&address);
@@ -3112,6 +3258,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             .collect();
         self.directory
             .insert(address.clone(), Listing { devices, ..listing });
+        if let (Some(key), Some(sealed)) = (&key, &profile) {
+            self.profile_listed(&address, key, sealed);
+        }
 
         if self.adding.remove(&address) {
             out.extend(self.finish_add(&address));
@@ -3457,6 +3606,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             &identity,
             &room_key.to_bytes(),
             None,
+            self.vault.profile.share.as_ref(),
         ) {
             Ok(sealed) => sealed,
             Err(e) => {
@@ -3535,6 +3685,11 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 "An invitation from {name} did not match their published keys, so it was ignored."
             ));
             return out;
+        }
+        // Their profile key: it opens only a profile their identity key
+        // signed, so taking it from the invitation is safe.
+        if let Some(share) = invite.profile.clone() {
+            out.extend(self.profile_shared(&address, share));
         }
         if invite.channel.is_some() {
             out.extend(self.channel_invitation(&name, &invite));
@@ -3869,6 +4024,30 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                         ),
                     );
                 }
+                let newcomers = self.unverified_newcomers(&id);
+                if !newcomers.is_empty() {
+                    let names: Vec<String> = newcomers
+                        .iter()
+                        .map(|a| format!("{} ({a})", self.display(a)))
+                        .collect();
+                    let (who, have) = if names.len() == 1 {
+                        (names[0].clone(), "has")
+                    } else {
+                        (names.join(", "), "have")
+                    };
+                    let text = format!(
+                        "Before you talk in {name}: {who} {have} joined since you last spoke there, and {} not verified. They will hear what you say. Talk again to go ahead.",
+                        if names.len() == 1 { "is" } else { "are" }
+                    );
+                    self.speaker.tone(Tone::Busy);
+                    self.emit(Event::Talking {
+                        on: false,
+                        to: Some(to.clone()),
+                        scripted,
+                    });
+                    self.emit(Event::Warning(text));
+                    return Vec::new();
+                }
                 let note = Note::Talk {
                     turn: heimdall_proto::to_b64(&turn),
                 };
@@ -3965,6 +4144,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         self.talk = match was {
             Talk::Requesting => {
                 self.speaker.tone(Tone::Granted);
+                if let Source::Room(id) = &source {
+                    self.spoke_in(id);
+                    self.say_listeners(id);
+                }
                 self.warn_at = self
                     .turn_limit(&source)
                     .map(|limit| tokio::time::Instant::now() + limit.saturating_sub(TIME_WARNING));
@@ -4581,7 +4764,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     }
                 }
                 self.say(format!("Removed {name}."));
+                let gone = name.clone();
                 out.extend(self.edit(move |v| v.remove_contact(&name)));
+                // They had our profile key: those who remain get a new one.
+                out.extend(self.rotate_profile_key(&gone));
                 out
             }
             Command::Moderate { channel, what } => self.moderate(&channel, what),
@@ -4646,11 +4832,36 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 Vec::new()
             }
             Command::SetStatus(status) => {
+                let status = Status {
+                    message: one_line(&status.message, MAX_STATUS_MESSAGE),
+                    ..status
+                };
                 self.emit(Event::OwnStatus(status.clone()));
-                let mut out = self.edit(move |v| v.status = status.clone());
+                if status.availability == Availability::Invisible {
+                    self.say("You are invisible: your contacts see you as offline. The server still knows you are connected, and the members of your conversations can still see that you are in them and count you among those who can hear.");
+                }
+                // Hidden or shown first, then the profile's new version.
+                let mut out = Vec::new();
+                let mut edited = self.edit(move |v| {
+                    let before = std::mem::replace(&mut v.status, status.clone());
+                    people::status_bump(v, &before);
+                });
+                out.extend(self.visibility());
+                out.append(&mut edited);
                 out.extend(self.announce_all(false));
                 out
             }
+            Command::WhoCanHear(to) => {
+                self.who_can_hear(&to);
+                Vec::new()
+            }
+            Command::SetDisplayName(name) => self.set_display_name(name),
+            Command::SayListeners(on) => {
+                self.say_listeners = on;
+                Vec::new()
+            }
+            Command::SetMuted(to, muted) => self.set_prefs(to, move |p| p.muted = muted),
+            Command::SetReadAloud(to, read) => self.set_prefs(to, move |p| p.read_aloud = read),
             Command::SafetyWords(name) => {
                 let Some(c) = self.contact(&name).cloned() else {
                     return Ok(Vec::new());
@@ -4932,6 +5143,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             | ServerMessage::VaultConflict { version, data } => {
                 out.extend(self.got_vault(version, data).await?);
             }
+            // Our sealed profile is kept; nothing to tell.
+            ServerMessage::ProfileSaved => {}
             ServerMessage::VaultSaved { version } => {
                 self.vault_version = version;
                 if let Some(sent) = self.sent_vault.take() {
@@ -5119,6 +5332,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     return out;
                 }
                 self.challenge = Some(challenge);
+                out.extend(self.visibility());
                 let ids: Vec<String> = self.rooms.keys().cloned().collect();
                 out.extend(ids.iter().filter_map(|id| self.open_room(id)));
                 out.extend(self.process_inbox());
@@ -5129,7 +5343,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 identity,
                 devices,
                 device_list,
-            } => out.extend(self.directory_entry(name, identity, devices, device_list)),
+                profile,
+            } => out.extend(self.directory_entry(name, identity, devices, device_list, profile)),
             RoomEvent::Channel {
                 query,
                 name,
@@ -5259,7 +5474,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     // On the server's word alone: the keys trusted for them
                     // are kept, so they cannot come back with others
                     // unnoticed.
+                    let gone = name.clone();
                     out.extend(self.edit(move |v| v.remove_contact(&name)));
+                    out.extend(self.rotate_profile_key(&gone));
                 }
             }
             RoomEvent::State {

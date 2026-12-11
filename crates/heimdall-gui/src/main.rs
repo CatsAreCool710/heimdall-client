@@ -23,6 +23,7 @@ use heimdall_core::logs;
 use heimdall_core::sounds;
 mod account;
 mod scripting;
+mod settings;
 mod speech;
 mod talk_key;
 
@@ -83,7 +84,6 @@ const ID_READ_UNREAD: i32 = 1047;
 const ID_KEEP: i32 = 1048;
 const ID_CLEAR_HISTORY: i32 = 1049;
 const ID_CLEAR_ALL_HISTORY: i32 = 1050;
-const ID_READ_MESSAGES: i32 = 1051;
 const ID_CH_KEEP: i32 = 1052;
 const ID_CH_WELCOME: i32 = 1053;
 const ID_ADMIN_ANNOUNCE: i32 = 1054;
@@ -99,17 +99,18 @@ const ID_CH_LINK: i32 = 1063;
 const ID_CH_PRIVATE: i32 = 1064;
 const ID_CH_PUBLIC: i32 = 1065;
 const ID_INVITATIONS: i32 = 1066;
-const ID_AUTO_JOIN: i32 = 1067;
-const ID_CONTROL_SOCKET: i32 = 1068;
 const ID_CHANGE_PASSWORD: i32 = 1069;
 const ID_DEVICES: i32 = 1070;
 const ID_SERVER_INVITE: i32 = 1071;
 const ID_PASTE_LINK: i32 = 1072;
 const ID_SECURITY: i32 = 1073;
-const ID_LOG_OFF: i32 = 1025;
-const ID_LOG_NORMAL: i32 = 1026;
-const ID_LOG_DETAILED: i32 = 1027;
 const ID_LOG_FOLDER: i32 = 1028;
+const ID_ACCOUNT: i32 = 1074;
+const ID_SETTINGS: i32 = 1075;
+const ID_INVISIBLE: i32 = 1076;
+const ID_WHO_HEARS: i32 = 1077;
+const ID_CONVERSATION_SWITCHES: i32 = 1078;
+const ID_MUTE: i32 = 1079;
 
 /// The space between controls, in device-independent pixels.
 const GAP: i32 = 8;
@@ -130,14 +131,15 @@ const IPC_SHOW: &str = "show";
 const KEYS_HELP: &str = "Ctrl+T starts talking, and Ctrl+T again stops, from anywhere in the window.\n\
 Ctrl+E selects Echo, the test contact that plays back what you say.\n\
 Ctrl+N makes a new channel, public or invite-only. Ctrl+Shift+A adds an existing channel. Ctrl+K adds a contact. Ctrl+Shift+I invites a contact to the selected channel. Ctrl+Shift+J shows invitations waiting.\n\
-Ctrl+D removes the selected conversation. Ctrl+W says who is online in the selected channel.\n\
+Ctrl+D removes the selected conversation. Ctrl+W says who is online in the selected channel. Ctrl+Shift+W lists who can hear the selected conversation, from its encryption, and whether each is verified. Ctrl+Shift+U mutes or unmutes it; Conversations, Mute and read aloud also sets whether its messages are read out. The Applications key or Shift+F10 on the conversation list opens its menu.\n\
 Ctrl+Shift+V shows the safety words to compare with the selected contact, to verify them.\n\
 Ctrl+M writes a message to the selected conversation. Ctrl+G nudges the selected contact, or the selected channel for its admins.\n\
 Ctrl+P plays the missed turns of the selected conversation; Ctrl+Shift+P plays the last one again; Ctrl+Shift+X stops playing. Ctrl+Shift+R reads the newest unread message.\n\
 The history list below the conversations shows what this computer kept of the selected one. Enter plays a turn or replies to a message, Escape stops playing, and the Applications key or Shift+F10 opens its menu.\n\
 Ctrl+Shift+L links a new device to your account, with the code it shows.\n\
 Ctrl+Shift+K opens the Heimdall link on the clipboard: a channel link adds the channel, a login link logs in after asking, and an invitation is for creating a new account.\n\
-Ctrl+1, Ctrl+2 and Ctrl+3 set your status to available, away or busy. Ctrl+Shift+M sets a status message.\n\
+Ctrl+1, Ctrl+2, Ctrl+3 and Ctrl+4 set your status to available, away, busy or invisible. Ctrl+Shift+M sets a status message.\n\
+Ctrl+comma opens Settings, for this computer. File, Account holds your display name, status and security.\n\
 Ctrl+Shift+S turns spoken announcements on or off. Ctrl+L logs out. Ctrl+Q quits.\n\
 Talking stops by itself when the window loses focus, such as when you switch to another window or a dialog opens.\n\
 The activity log below the buttons keeps everything that was announced.";
@@ -264,17 +266,17 @@ impl Item {
     fn label(&self) -> String {
         match self {
             Item::Channel(c) => {
-                let online = match c.online {
-                    0 => "nobody online".to_string(),
-                    1 => "1 online".to_string(),
-                    n => format!("{n} online"),
-                };
                 let kind = if c.private {
                     "invite-only channel"
                 } else {
                     "channel"
                 };
-                format!("{}: {kind}, {online}", c.name)
+                let muted = if c.muted { ", muted" } else { "" };
+                format!(
+                    "{}: {kind}, {}{muted}",
+                    c.name,
+                    engine::describe_audience(c.can_hear, c.online)
+                )
             }
             Item::Contact(c) if is_echo(&c.name) => {
                 format!("{}: test contact, plays back what you say", c.name)
@@ -290,7 +292,17 @@ impl Item {
                     format!("online, {}", describe_status(&c.status))
                 };
                 let verified = if c.verified { ", verified" } else { "" };
-                format!("{}: contact, {state}{verified}", c.name)
+                let muted = if c.muted { ", muted" } else { "" };
+                let strangers = if c.strangers.is_empty() {
+                    ""
+                } else {
+                    ", someone else is in this conversation"
+                };
+                let name = match &c.display_name {
+                    Some(shown) => format!("{shown} ({})", c.name),
+                    None => c.name.clone(),
+                };
+                format!("{name}: contact, {state}{verified}{muted}{strangers}")
             }
         }
     }
@@ -386,8 +398,15 @@ struct App {
     last_unread: Option<String>,
     /// The conversation heard alone, while solo is on.
     solo_on: Option<Target>,
-    /// Incoming messages are read out.
+    /// Incoming messages are read out, unless a conversation says
+    /// otherwise.
     read_messages: bool,
+    /// Say who can hear as a turn starts.
+    say_listeners: bool,
+    /// How much this computer keeps of its history.
+    history_limits: heimdall_core::history::Limits,
+    /// Our display name, as the engine last said.
+    display_name: String,
     /// Scripts and other programs may control the app through the control
     /// socket (an option).
     control_socket: bool,
@@ -444,15 +463,22 @@ impl App {
             &self.w.frame,
             Menus {
                 speak: self.speech.enabled,
-                read_messages: self.read_messages,
-                control_socket: self.control_socket,
                 admin: self.admin.is_some(),
                 channel_admin: self.channel_admin,
                 channel_private: self.channel_private,
-                auto_join: self.auto_join,
+                muted: self.selected_muted(),
                 status: &self.status,
             },
         );
+    }
+
+    /// The selected conversation is muted.
+    fn selected_muted(&self) -> bool {
+        match self.selected() {
+            Some(Item::Channel(c)) => c.muted,
+            Some(Item::Contact(c)) => c.muted,
+            None => false,
+        }
     }
 
     fn selected_channel_admin(&self) -> bool {
@@ -470,6 +496,9 @@ impl App {
             || self.selected_channel_private() != self.channel_private
         {
             self.refresh_menus();
+        }
+        if let Some(bar) = self.w.frame.get_menu_bar() {
+            bar.check_item(ID_MUTE, self.selected_muted());
         }
         if self.logged_in() {
             self.show_history_of_selection();
@@ -685,13 +714,17 @@ impl App {
         self.stop_control();
         self.control = control::Hub::new();
         let control = self.control.clone();
-        self.engine = Some(engine::start(login, move |event| {
+        let handle = engine::start(login, move |event| {
             // Scripts get every event, as it happens, from this thread;
             // the hub keeps the state for serving later too.
             control.publish(&event);
             let _ = tx.send((session, event));
             wake_pump();
-        }));
+        });
+        // This computer's settings the engine uses.
+        handle.send(Command::SayListeners(self.say_listeners));
+        handle.send(Command::HistoryLimits(self.history_limits));
+        self.engine = Some(handle);
         self.show_state();
         self.update_control();
     }
@@ -850,6 +883,16 @@ impl App {
                 let text = format!("Your status: {}.", describe_status(&self.status));
                 self.say(&text);
             }
+            Event::OwnProfile { display_name } => self.display_name = display_name,
+            Event::Audience {
+                conversation,
+                hearers,
+                online,
+                strangers,
+            } => account::soon(move |app| {
+                settings::audience_dialog(app, conversation, hearers, online, strangers)
+            }),
+            Event::Warning(text) => account::soon(move |app| settings::warning_box(app, &text)),
             Event::Admin {
                 signups,
                 pending,
@@ -874,12 +917,7 @@ impl App {
             Event::Say(text) => self.say(&text),
             Event::Invitations { waiting, auto_join } => {
                 self.invitations = waiting;
-                if self.auto_join != auto_join {
-                    self.auto_join = auto_join;
-                    if let Some(bar) = self.w.frame.get_menu_bar() {
-                        bar.check_item(ID_AUTO_JOIN, auto_join);
-                    }
-                }
+                self.auto_join = auto_join;
             }
             Event::ChannelLink {
                 channel,
@@ -1041,6 +1079,7 @@ impl App {
         self.items.clear();
         self.w.list.clear();
         self.status = Status::default();
+        self.display_name.clear();
         self.refresh_menus();
         self.w.frame.set_title("Heimdall");
         self.w.book.set_selection(0);
@@ -1131,7 +1170,7 @@ impl App {
             .solo_on
             .as_ref()
             .is_some_and(|solo| solo != conversation);
-        if quiet || !self.read_messages {
+        if quiet || !self.reads_aloud(conversation) {
             self.w.activity.append_text(&format!("{line}\n"));
             self.last_unread = Some(line);
         } else {
@@ -1211,6 +1250,96 @@ impl App {
         self.send(Command::SetStatus(status));
     }
 
+    // --- this computer's settings, from Settings or their shortcuts --------
+
+    fn keep_bool(&mut self, key: &str, on: bool) {
+        self.config.write_bool(key, on);
+        self.config.flush(false);
+    }
+
+    fn set_speak(&mut self, on: bool) {
+        self.speech.enabled = on;
+        self.keep_bool("speak", on);
+        if let Some(bar) = self.w.frame.get_menu_bar() {
+            bar.check_item(ID_SPEAK, on);
+        }
+        // Say it even when turning speech off, so the change is heard.
+        let text = if on {
+            "Spoken announcements on."
+        } else {
+            "Spoken announcements off."
+        };
+        self.w.activity.append_text(&format!("{text}\n"));
+        self.speech.enabled = true;
+        self.speech.say(text);
+        self.speech.enabled = on;
+    }
+
+    fn set_read_messages(&mut self, on: bool) {
+        self.read_messages = on;
+        self.keep_bool("read_messages", on);
+        self.say(if on {
+            "Messages are read out."
+        } else {
+            "Messages are not read out; Ctrl+Shift+R reads the newest."
+        });
+    }
+
+    fn set_say_listeners(&mut self, on: bool) {
+        self.say_listeners = on;
+        self.keep_bool("say_listeners", on);
+        self.send(Command::SayListeners(on));
+        self.say(if on {
+            "Who can hear is said as you start talking."
+        } else {
+            "Who can hear is not said as you start talking."
+        });
+    }
+
+    fn set_history_limits(&mut self, limits: heimdall_core::history::Limits) {
+        self.history_limits = limits;
+        self.config
+            .write_long("history_messages", i64::from(limits.texts));
+        self.config
+            .write_long("history_turns", i64::from(limits.turns));
+        self.config
+            .write_long("history_megabytes", (limits.total_bytes >> 20) as i64);
+        self.config.flush(false);
+        self.send(Command::HistoryLimits(limits));
+        self.say(&format!(
+            "This computer keeps at most {} messages and {} voice turns per conversation, and {} megabytes in all.",
+            limits.texts,
+            limits.turns,
+            limits.total_bytes >> 20
+        ));
+    }
+
+    fn set_control_socket(&mut self, on: bool) {
+        self.control_socket = on;
+        self.keep_bool("control_socket", on);
+        // Asked for again: say again if it cannot be served.
+        self.control_busy_said = false;
+        self.update_control();
+        self.say(if on {
+            "Scripts and other programs can control Heimdall while you are logged in."
+        } else {
+            "Scripts and other programs cannot control Heimdall."
+        });
+    }
+
+    fn set_log_level(&mut self, level: logs::Level) {
+        logs::set_level(level);
+        self.config.write_string("log_level", level.name());
+        self.config.flush(false);
+        self.say(match level {
+            logs::Level::Off => "Diagnostic log off.",
+            logs::Level::Normal => "Diagnostic log normal.",
+            logs::Level::Detailed => {
+                "Detailed diagnostic log on. It names your conversations, so share it only with someone you trust."
+            }
+        });
+    }
+
     /// Opens a page of the server's web site in the browser.
     fn open_web(&mut self, page: &str) {
         let Some(account) = engine::account_page(&self.server_url) else {
@@ -1218,7 +1347,7 @@ impl App {
             return;
         };
         if !self.web {
-            self.say("This server has no web pages. Manage your account from the File menu here: Change password, Devices and Invite someone; admins use the Admin menu.");
+            self.say("This server has no web pages. Manage your account from File, Account here: password, security, devices and invitations; admins use the Admin menu.");
             return;
         }
         let url = account.trim_end_matches("/account").to_string() + page;
@@ -1497,10 +1626,6 @@ fn action(app: &Shared, id: i32) {
                 None => {}
             }
         }
-        ID_AUTO_JOIN => {
-            let on = !app.borrow().auto_join;
-            app.borrow().send(Command::SetAutoJoin(on));
-        }
         ID_CH_LINK => {
             let selected = app.borrow().selected().cloned();
             match selected {
@@ -1648,25 +1773,6 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
         ID_QUIT => {
             frame.close(false);
         }
-        ID_LOG_OFF | ID_LOG_NORMAL | ID_LOG_DETAILED => {
-            let level = match id {
-                ID_LOG_OFF => logs::Level::Off,
-                ID_LOG_DETAILED => logs::Level::Detailed,
-                _ => logs::Level::Normal,
-            };
-            logs::set_level(level);
-            check_log_level(&frame);
-            let mut a = app.borrow_mut();
-            a.config.write_string("log_level", level.name());
-            a.config.flush(false);
-            a.say(match level {
-                logs::Level::Off => "Diagnostic log off.",
-                logs::Level::Normal => "Diagnostic log normal.",
-                logs::Level::Detailed => {
-                    "Detailed diagnostic log on. It names your conversations, so share it only with someone you trust."
-                }
-            });
-        }
         ID_LOG_FOLDER => match logs::dir() {
             Some(dir) => {
                 let _ = std::fs::create_dir_all(&dir);
@@ -1681,24 +1787,26 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
         },
         ID_SPEAK => {
             let mut a = app.borrow_mut();
-            a.speech.enabled = !a.speech.enabled;
-            let on = a.speech.enabled;
-            a.config.write_bool("speak", on);
-            a.config.flush(false);
-            if let Some(bar) = frame.get_menu_bar() {
-                bar.check_item(ID_SPEAK, on);
-            }
-            // Say it even when turning speech off, so the change is heard.
-            let text = if on {
-                "Spoken announcements on."
-            } else {
-                "Spoken announcements off."
-            };
-            a.w.activity.append_text(&format!("{text}\n"));
-            a.speech.enabled = true;
-            a.speech.say(text);
-            a.speech.enabled = on;
+            let on = !a.speech.enabled;
+            a.set_speak(on);
         }
+        ID_ACCOUNT => settings::account_dialog(app),
+        ID_SETTINGS => settings::settings_dialog(app),
+        ID_CONVERSATION_SWITCHES => settings::conversation_dialog(app),
+        ID_WHO_HEARS | ID_MUTE => {
+            let selected = app.borrow().selected().map(Item::target);
+            let Some(target) = selected else {
+                app.borrow_mut().say("Select a conversation first.");
+                return;
+            };
+            if id == ID_WHO_HEARS {
+                app.borrow().send(Command::WhoCanHear(target));
+            } else {
+                let muted = app.borrow().selected_muted();
+                app.borrow().send(Command::SetMuted(target, !muted));
+            }
+        }
+        ID_INVISIBLE => app.borrow().set_availability(Availability::Invisible),
         ID_MESSAGE | ID_H_REPLY => {
             let selected = app.borrow().selected().map(Item::target);
             let Some(to) = selected else {
@@ -1765,39 +1873,6 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
                 app.borrow().send(Command::ClearHistory(None));
             }
         }
-        ID_READ_MESSAGES => {
-            let mut a = app.borrow_mut();
-            a.read_messages = !a.read_messages;
-            let on = a.read_messages;
-            a.config.write_bool("read_messages", on);
-            a.config.flush(false);
-            if let Some(bar) = frame.get_menu_bar() {
-                bar.check_item(ID_READ_MESSAGES, on);
-            }
-            a.say(if on {
-                "Messages are read out."
-            } else {
-                "Messages are not read out; Ctrl+Shift+R reads the newest."
-            });
-        }
-        ID_CONTROL_SOCKET => {
-            let mut a = app.borrow_mut();
-            a.control_socket = !a.control_socket;
-            let on = a.control_socket;
-            a.config.write_bool("control_socket", on);
-            a.config.flush(false);
-            if let Some(bar) = frame.get_menu_bar() {
-                bar.check_item(ID_CONTROL_SOCKET, on);
-            }
-            // Asked for again: say again if it cannot be served.
-            a.control_busy_said = false;
-            a.update_control();
-            a.say(if on {
-                "Scripts and other programs can control Heimdall while you are logged in."
-            } else {
-                "Scripts and other programs cannot control Heimdall."
-            });
-        }
         ID_H_PLAY | ID_H_COPY | ID_H_HEARD | ID_H_DELETE | ID_H_DELETE_ALL => {
             history_command(app, &frame, id)
         }
@@ -1805,7 +1880,7 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
         ID_SOUNDS => choose_sounds(app),
         ID_KEYS => {
             let help = format!(
-                "Hold {}, to talk to the selected conversation, and let go to stop. Options, Talk key changes it.\n{KEYS_HELP}",
+                "Hold {}, to talk to the selected conversation, and let go to stop. File, Settings, Talking changes it.\n{KEYS_HELP}",
                 talk_key_name(app.borrow().talk_key)
             );
             MessageDialog::builder(&frame, &help, "Keys")
@@ -2010,6 +2085,69 @@ fn history_command(app: &Shared, frame: &Frame, id: i32) {
         }
         _ => {}
     }
+}
+
+/// The selected conversation's menu.
+fn conversation_menu(app: &Shared) {
+    let (frame, item) = {
+        let a = app.borrow();
+        (a.w.frame, a.selected().cloned())
+    };
+    let Some(item) = item else {
+        return;
+    };
+    let muted = match &item {
+        Item::Channel(c) => c.muted,
+        Item::Contact(c) => c.muted,
+    };
+    let mut menu = Menu::builder()
+        .append_item(ID_TALK, "&Talk\tCtrl+T", "Talk to this conversation")
+        .append_item(
+            ID_MESSAGE,
+            "Write a &message...\tCtrl+M",
+            "Send a text message",
+        )
+        .append_item(
+            ID_PLAY_MISSED,
+            "&Play missed turns\tCtrl+P",
+            "Play what you missed",
+        )
+        .append_separator()
+        .append_item(
+            ID_WHO_HEARS,
+            "Who can &hear\tCtrl+Shift+W",
+            "Everyone who can hear this conversation, verified or not",
+        )
+        .append_item(
+            ID_MUTE,
+            if muted {
+                "Unmut&e\tCtrl+Shift+U"
+            } else {
+                "Mut&e\tCtrl+Shift+U"
+            },
+            "Its messages and nudges make no sound and are not spoken",
+        )
+        .append_item(
+            ID_CONVERSATION_SWITCHES,
+            "M&ute and read aloud...",
+            "Whether it is muted, and whether its messages are read out",
+        );
+    if let Item::Contact(c) = &item
+        && !is_echo(&c.name)
+    {
+        menu = menu.append_item(
+            ID_VERIFY,
+            "&Verify...\tCtrl+Shift+V",
+            "Compare safety words",
+        );
+    }
+    menu = menu.append_separator().append_item(
+        ID_REMOVE,
+        "&Remove...\tCtrl+D",
+        "Remove it from your list",
+    );
+    let mut menu = menu.build();
+    frame.popup_menu(&mut menu, None);
 }
 
 /// The history list's menu, for the item selected in it.
@@ -2328,7 +2466,7 @@ fn choose_talk_key(app: &Shared) {
     a.say(&format!("The talk key is now {name}."));
 }
 
-/// Options, Sounds: choose a sound pack, play the sounds, make a pack.
+/// Settings, Sounds: choose a sound pack, play the sounds, make a pack.
 fn choose_sounds(app: &Shared) {
     let frame = app.borrow().w.frame;
     let packs = sounds::packs();
@@ -2396,13 +2534,19 @@ fn choose_sounds(app: &Shared) {
     app.borrow_mut().say(&said);
 }
 
-/// Ticks the diagnostic log level in the Options menu.
-fn check_log_level(frame: &Frame) {
-    if let Some(bar) = frame.get_menu_bar() {
-        let level = logs::level();
-        bar.check_item(ID_LOG_OFF, level == logs::Level::Off);
-        bar.check_item(ID_LOG_NORMAL, level == logs::Level::Normal);
-        bar.check_item(ID_LOG_DETAILED, level == logs::Level::Detailed);
+/// The history limits kept in the settings, or the usual ones.
+fn saved_limits(config: &Config) -> heimdall_core::history::Limits {
+    let usual = heimdall_core::history::Limits::default();
+    let read = |key: &str, usual: u64| {
+        u64::try_from(config.read_long(key, usual as i64))
+            .ok()
+            .filter(|n| *n > 0)
+            .unwrap_or(usual)
+    };
+    heimdall_core::history::Limits {
+        texts: read("history_messages", u64::from(usual.texts)) as u32,
+        turns: read("history_turns", u64::from(usual.turns)) as u32,
+        total_bytes: read("history_megabytes", usual.total_bytes >> 20) << 20,
     }
 }
 
@@ -2410,15 +2554,14 @@ fn check_log_level(frame: &Frame) {
 /// account may do.
 struct Menus<'a> {
     speak: bool,
-    read_messages: bool,
-    control_socket: bool,
     /// A server admin: the Admin menu.
     admin: bool,
     /// The selected channel is one this device administers.
     channel_admin: bool,
     /// The selected channel is invite-only.
     channel_private: bool,
-    auto_join: bool,
+    /// The selected conversation is muted.
+    muted: bool,
     status: &'a Status,
 }
 
@@ -2429,65 +2572,38 @@ struct Menus<'a> {
 fn build_menus(frame: &Frame, menus: Menus<'_>) {
     let Menus {
         speak,
-        read_messages,
-        control_socket,
         admin,
         channel_admin,
         channel_private,
-        auto_join,
+        muted,
         status,
     } = menus;
     let file = Menu::builder()
         .append_item(
-            ID_ACCOUNT_PAGE,
-            "Open my &account page",
-            "Devices, password and login links, in the browser",
+            ID_ACCOUNT,
+            "&Account...",
+            "Your display name and status, invitations, password, security and devices: on every device",
         )
         .append_item(
-            ID_CHANGE_PASSWORD,
-            "Change pass&word...",
-            "Change your password; your other devices are logged out",
+            ID_SETTINGS,
+            "&Settings...\tCtrl+,",
+            "Talk key, speech, sounds, history, scripting and the log: on this computer",
         )
-        .append_item(
-            ID_DEVICES,
-            "De&vices...",
-            "The devices that stay logged in as you, and logging one out",
+        .append_check_item(
+            ID_SPEAK,
+            "Spea&k announcements\tCtrl+Shift+S",
+            "Speak events through the screen reader",
         )
-        .append_item(
-            ID_SECURITY,
-            "Login sec&urity...",
-            "Authenticator app, backup codes and passkeys; approving a browser's login",
-        )
-        .append_item(
-            ID_SERVER_INVITE,
-            "&Invite someone to this server...",
-            "Make an invitation that lets someone create an account here",
-        )
+        .append_separator()
         .append_item(
             ID_PASTE_LINK,
             "&Paste a link\tCtrl+Shift+K",
             "Open the Heimdall link on the clipboard: a channel, a login or an invitation",
         )
-        .append_separator()
         .append_item(
             ID_LINK_DEVICE,
             "Link a &device...\tCtrl+Shift+L",
             "Give a new device your account's keys, with the code it shows",
-        )
-        .append_item(
-            ID_RECOVERY,
-            "Make a new &recovery key...",
-            "Twelve words that get you back in on a new device; the old ones stop working",
-        )
-        .append_item(
-            ID_CHANGE_KEYS,
-            "&Change keys and unlink other devices...",
-            "For a lost or stolen device: new keys, lists kept, other devices logged out",
-        )
-        .append_item(
-            ID_START_OVER,
-            "&Start over with new keys...",
-            "For a device that cannot be linked: new keys, other devices unlinked",
         )
         .append_separator()
         .append_item(
@@ -2667,6 +2783,21 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
             "&Who is online\tCtrl+W",
             "Who is online in the selected channel",
         )
+        .append_item(
+            ID_WHO_HEARS,
+            "Who can &hear\tCtrl+Shift+W",
+            "Everyone who can hear the selected conversation, from its encryption, verified or not",
+        )
+        .append_check_item(
+            ID_MUTE,
+            "&Mute\tCtrl+Shift+U",
+            "The selected conversation's messages and nudges make no sound and are not spoken",
+        )
+        .append_item(
+            ID_CONVERSATION_SWITCHES,
+            "M&ute and read aloud...",
+            "Whether the selected conversation is muted, and whether its messages are read out",
+        )
         .append_item(ID_CLEAR, "C&lear activity log", "Empty the activity log")
         .build();
     let status_menu = Menu::builder()
@@ -2681,65 +2812,16 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
             "&Busy, do not disturb\tCtrl+3",
             "Show your contacts you are busy",
         )
+        .append_check_item(
+            ID_INVISIBLE,
+            "&Invisible\tCtrl+4",
+            settings::INVISIBLE_HIDES,
+        )
         .append_separator()
         .append_item(
             ID_STATUS_MESSAGE,
             "Status &message...\tCtrl+Shift+M",
             "A short message for your contacts",
-        )
-        .build();
-    let options = Menu::builder()
-        .append_check_item(
-            ID_SPEAK,
-            "&Speak announcements\tCtrl+Shift+S",
-            "Speak events through the screen reader",
-        )
-        .append_item(
-            ID_TALK_KEY,
-            "&Talk key...",
-            "Choose the key you hold to talk",
-        )
-        .append_item(
-            ID_SOUNDS,
-            "S&ounds...",
-            "Choose a sound pack, play the sounds or make your own pack",
-        )
-        .append_check_item(
-            ID_READ_MESSAGES,
-            "&Read messages out",
-            "Read incoming messages through the screen reader",
-        )
-        .append_check_item(
-            ID_AUTO_JOIN,
-            "&Join invitations from verified contacts at once",
-            "Otherwise every invitation waits in Invitations for you to join or decline",
-        )
-        .append_check_item(
-            ID_CONTROL_SOCKET,
-            "Let s&cripts and other programs control Heimdall",
-            "Scripts and other programs of yours can talk, send messages and follow events while you are logged in",
-        )
-        .append_item(
-            ID_CLEAR_ALL_HISTORY,
-            "Clear &all history...",
-            "Delete what this computer kept of every conversation",
-        )
-        .append_separator()
-        .append_check_item(ID_LOG_OFF, "Diagnostic log &off", "Keep no log")
-        .append_check_item(
-            ID_LOG_NORMAL,
-            "Diagnostic log &normal",
-            "Log connections and problems",
-        )
-        .append_check_item(
-            ID_LOG_DETAILED,
-            "Diagnostic log &detailed",
-            "Also log every talk turn and key change, for bug reports",
-        )
-        .append_item(
-            ID_LOG_FOLDER,
-            "Open the log &folder",
-            "Where the diagnostic logs are kept",
         )
         .build();
     let help = Menu::builder()
@@ -2750,8 +2832,7 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
         .append(talk, "&Talk")
         .append(lists, "&Conversations")
         .append(channel, "Cha&nnel")
-        .append(status_menu, "&Status")
-        .append(options, "&Options");
+        .append(status_menu, "&Status");
     if admin {
         let admin_menu = Menu::builder()
             .append_item(
@@ -2791,11 +2872,8 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
     frame.set_menu_bar(bar);
     if let Some(bar) = frame.get_menu_bar() {
         bar.check_item(ID_SPEAK, speak);
-        bar.check_item(ID_READ_MESSAGES, read_messages);
-        bar.check_item(ID_CONTROL_SOCKET, control_socket);
-        bar.check_item(ID_AUTO_JOIN, auto_join);
+        bar.check_item(ID_MUTE, muted);
     }
-    check_log_level(frame);
     check_status(frame, status);
 }
 
@@ -2804,6 +2882,7 @@ fn check_status(frame: &Frame, status: &Status) {
         bar.check_item(ID_AVAILABLE, status.availability == Availability::Available);
         bar.check_item(ID_AWAY, status.availability == Availability::Away);
         bar.check_item(ID_BUSY, status.availability == Availability::Busy);
+        bar.check_item(ID_INVISIBLE, status.availability == Availability::Invisible);
     }
 }
 
@@ -3038,17 +3117,17 @@ fn main() {
         status_bar.set_status_widths(&[-3, -2]);
         frame.set_status_text("Not logged in", 0);
         let read_messages = config.read_bool("read_messages", true);
+        let say_listeners = config.read_bool("say_listeners", true);
+        let history_limits = saved_limits(&config);
         let control_socket = config.read_bool("control_socket", true);
         build_menus(
             &frame,
             Menus {
                 speak,
-                read_messages,
-                control_socket,
                 admin: false,
                 channel_admin: false,
                 channel_private: false,
-                auto_join: false,
+                muted: false,
                 status: &Status::default(),
             },
         );
@@ -3255,6 +3334,9 @@ fn main() {
             last_unread: None,
             solo_on: None,
             read_messages,
+            say_listeners,
+            history_limits,
+            display_name: String::new(),
             control_socket,
             control: control::Hub::new(),
             control_busy_said: false,
@@ -3415,6 +3497,17 @@ fn main() {
                         a.talk_start();
                     }
                     return; // swallow key repeat while held
+                }
+                // The conversation list's menu: the Applications key or
+                // Shift+F10.
+                if a.w.list.has_focus()
+                    && (code == Some(WXK_WINDOWS_MENU)
+                        || (code == Some(WXK_F10) && key.shift_down()))
+                {
+                    drop(a);
+                    let app = app.clone();
+                    later(move |_| conversation_menu(&app));
+                    return;
                 }
                 // The history list's own keys: Enter plays or replies,
                 // Escape stops, the Applications key or Shift+F10 opens

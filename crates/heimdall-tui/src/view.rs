@@ -236,6 +236,20 @@ fn draw_main(frame: &mut Frame, model: &mut Model) {
             "",
         );
         model.help_pane = pane;
+    } else if model.focus == Focus::Settings {
+        let lines = model.settings_lines();
+        let mut pane = model.settings_pane;
+        cursor = draw_pane(
+            frame,
+            body,
+            model,
+            "Settings. Enter changes the one chosen; Escape or F9 closes them.",
+            &lines,
+            &mut pane,
+            true,
+            "",
+        );
+        model.settings_pane = pane;
     } else {
         let [list, history, log] = Layout::vertical([
             Constraint::Percentage(30),
@@ -485,8 +499,10 @@ mod tests {
             channels: vec![ChannelInfo {
                 name: "Lobby".into(),
                 online: 1,
+                can_hear: 1,
                 admin: false,
                 private: false,
+                ..Default::default()
             }],
             contacts: vec![heimdall_proto::ContactInfo {
                 name: "Echo".into(),
@@ -494,12 +510,13 @@ mod tests {
                 mutual: true,
                 status: Status::default(),
                 verified: false,
+                ..Default::default()
             }],
         });
         let (rows, cursor) = screen(&mut m);
         assert!(rows[0].starts_with("Connected as kim@example.org."));
         assert_eq!(rows[1], "Conversations, 2:");
-        assert_eq!(rows[2], "  Lobby: channel, 1 online");
+        assert_eq!(rows[2], "  Lobby: channel, 1 can hear, 1 online");
         assert!(rows[3].starts_with("> Echo: test contact"));
         assert!(rows[3].ends_with(", chosen"));
         assert_eq!(cursor, Position::new(0, 3));

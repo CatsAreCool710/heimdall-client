@@ -1,0 +1,408 @@
+//! The settings the terminal clients list, read and change by name
+//! (`settings list`, `settings get NAME`, `settings set NAME VALUE`).
+//!
+//! Some belong to the account and go to every device through its sealed
+//! vault (the display name, the status, joining invitations at once); the
+//! rest are this computer's, kept with the terminal clients' other state
+//! ([`crate::terminal::Saved`]). The desktop app shows the same ones in its
+//! Account and Settings dialogs.
+
+use heimdall_proto::{Availability, MAX_DISPLAY_NAME, MAX_STATUS_MESSAGE, Status};
+
+use crate::engine::Command;
+use crate::history::Limits;
+use crate::logs::Level;
+
+/// One setting, as listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Setting {
+    pub name: &'static str,
+    /// What it does, in one sentence.
+    pub about: &'static str,
+    /// What it takes.
+    pub values: &'static str,
+    /// It belongs to the account, on every device; otherwise to this
+    /// computer.
+    pub account: bool,
+}
+
+/// Every setting, in the order listed.
+pub const SETTINGS: &[Setting] = &[
+    Setting {
+        name: "display-name",
+        about: "The name people see instead of your address. Sealed: the server cannot read it.",
+        values: "a name of up to 64 characters, or none",
+        account: true,
+    },
+    Setting {
+        name: "status",
+        about: "How available you are. Invisible shows you offline to your contacts; the server still knows you are connected, and members of your conversations still see you in them and count you among those who can hear.",
+        values: "available, away, busy or invisible",
+        account: true,
+    },
+    Setting {
+        name: "status-message",
+        about: "A short message for your contacts, such as driving. Sealed like your display name.",
+        values: "up to 100 characters, or none",
+        account: true,
+    },
+    Setting {
+        name: "auto-join",
+        about: "Join invitations to channels from contacts you verified at once, rather than have them wait.",
+        values: "on or off",
+        account: true,
+    },
+    Setting {
+        name: "say-listeners",
+        about: "Say how many can hear when your turn starts, as in To Testers, 4 can hear.",
+        values: "on or off",
+        account: false,
+    },
+    Setting {
+        name: "sounds",
+        about: "The sound pack.",
+        values: "a pack's name, or built-in",
+        account: false,
+    },
+    Setting {
+        name: "history-messages",
+        about: "Most messages this computer keeps per conversation.",
+        values: "a number",
+        account: false,
+    },
+    Setting {
+        name: "history-turns",
+        about: "Most voice turns this computer keeps per conversation.",
+        values: "a number",
+        account: false,
+    },
+    Setting {
+        name: "history-megabytes",
+        about: "Most space this computer's history takes in all, in megabytes.",
+        values: "a number",
+        account: false,
+    },
+    Setting {
+        name: "log",
+        about: "The diagnostic log, kept on this computer only.",
+        values: "off, normal or detailed",
+        account: false,
+    },
+];
+
+/// What every setting is now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Values {
+    pub display_name: String,
+    pub status: Status,
+    pub auto_join: bool,
+    pub say_listeners: bool,
+    pub sounds: Option<String>,
+    pub history: Limits,
+    pub log: Level,
+}
+
+impl Default for Values {
+    fn default() -> Values {
+        Values {
+            display_name: String::new(),
+            status: Status::default(),
+            auto_join: false,
+            say_listeners: true,
+            sounds: None,
+            history: Limits::default(),
+            log: Level::Normal,
+        }
+    }
+}
+
+/// What changing a setting does.
+#[derive(Debug, PartialEq)]
+pub enum Change {
+    /// Tell the engine.
+    Engine(Command),
+    /// This computer's setting, kept with the terminal clients' state; for
+    /// some, the engine is told too.
+    Local(Option<Command>),
+    /// Choose a sound pack (`sounds NAME`).
+    Sounds(String),
+    /// Set the diagnostic log's level.
+    Log(Level),
+}
+
+fn find(name: &str) -> Result<&'static Setting, String> {
+    let name = name.trim().to_lowercase().replace('_', "-");
+    SETTINGS
+        .iter()
+        .find(|s| s.name == name)
+        .ok_or_else(|| format!("There is no setting {name}. Type settings list to see them."))
+}
+
+fn on_off(value: &str) -> Option<bool> {
+    match value.trim().to_lowercase().as_str() {
+        "on" | "yes" | "true" | "1" => Some(true),
+        "off" | "no" | "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn shown(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
+}
+
+/// Free text, where `none` (or nothing) clears it.
+fn text_or_none(value: &str) -> String {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("none") {
+        String::new()
+    } else {
+        value.to_string()
+    }
+}
+
+/// An availability by name.
+pub fn availability(word: &str) -> Option<Availability> {
+    Some(match word.trim().to_lowercase().as_str() {
+        "available" | "online" | "here" => Availability::Available,
+        "away" => Availability::Away,
+        "busy" | "dnd" => Availability::Busy,
+        "invisible" | "hidden" | "offline" => Availability::Invisible,
+        _ => return None,
+    })
+}
+
+/// What a `settings` line asks.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Ask {
+    List,
+    Get(String),
+    Set(String, String),
+}
+
+/// Reads what follows `settings`.
+pub fn parse(args: &str) -> Result<Ask, String> {
+    let args = args.trim();
+    let (word, rest) = match args.split_once(char::is_whitespace) {
+        Some((w, r)) => (w.to_lowercase(), r.trim()),
+        None => (args.to_lowercase(), ""),
+    };
+    match word.as_str() {
+        "" | "list" | "ls" | "show" => Ok(Ask::List),
+        "get" if !rest.is_empty() => Ok(Ask::Get(rest.to_string())),
+        "set" => match rest.split_once(char::is_whitespace) {
+            Some((name, value)) => Ok(Ask::Set(name.to_string(), value.trim().to_string())),
+            // A setting that takes free text may be cleared with none.
+            None if !rest.is_empty() => Err(format!(
+                "Type settings set {rest} followed by its value; settings list says what each takes."
+            )),
+            None => Err("Type settings set NAME VALUE.".into()),
+        },
+        _ => Err("Type settings list, settings get NAME, or settings set NAME VALUE.".into()),
+    }
+}
+
+impl Values {
+    /// A setting's value, as typed back.
+    pub fn get(&self, name: &str) -> Result<String, String> {
+        let setting = find(name)?;
+        let none = |s: &str| {
+            if s.is_empty() {
+                "none".to_string()
+            } else {
+                s.to_string()
+            }
+        };
+        Ok(match setting.name {
+            "display-name" => none(&self.display_name),
+            "status" => self.status.availability.label().to_string(),
+            "status-message" => none(&self.status.message),
+            "auto-join" => shown(self.auto_join).into(),
+            "say-listeners" => shown(self.say_listeners).into(),
+            "sounds" => self.sounds.clone().unwrap_or_else(|| "built-in".into()),
+            "history-messages" => self.history.texts.to_string(),
+            "history-turns" => self.history.turns.to_string(),
+            "history-megabytes" => (self.history.total_bytes >> 20).to_string(),
+            _ => self.log.name().to_string(),
+        })
+    }
+
+    /// Every setting, one a line: its name, value, whose it is and what
+    /// it does.
+    pub fn list(&self) -> String {
+        SETTINGS
+            .iter()
+            .map(|s| {
+                format!(
+                    "{} = {} ({}). {} Takes {}.",
+                    s.name,
+                    self.get(s.name).unwrap_or_default(),
+                    if s.account {
+                        "account, every device"
+                    } else {
+                        "this computer"
+                    },
+                    s.about,
+                    s.values
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Changes a setting here and says what else to do for it, or why it
+    /// cannot be set so.
+    pub fn set(&mut self, name: &str, value: &str) -> Result<Change, String> {
+        let setting = find(name)?;
+        let bad = || {
+            format!(
+                "{} takes {}. Type settings list to see them all.",
+                setting.name, setting.values
+            )
+        };
+        let number = || value.trim().parse::<u64>().map_err(|_| bad());
+        Ok(match setting.name {
+            "display-name" => {
+                let name = text_or_none(value);
+                if name.chars().count() > MAX_DISPLAY_NAME {
+                    return Err(bad());
+                }
+                self.display_name = name.clone();
+                Change::Engine(Command::SetDisplayName(name))
+            }
+            "status" => {
+                self.status.availability = availability(value).ok_or_else(bad)?;
+                Change::Engine(Command::SetStatus(self.status.clone()))
+            }
+            "status-message" => {
+                let message = text_or_none(value);
+                if message.chars().count() > MAX_STATUS_MESSAGE {
+                    return Err(bad());
+                }
+                self.status.message = message;
+                Change::Engine(Command::SetStatus(self.status.clone()))
+            }
+            "auto-join" => {
+                self.auto_join = on_off(value).ok_or_else(bad)?;
+                Change::Engine(Command::SetAutoJoin(self.auto_join))
+            }
+            "say-listeners" => {
+                self.say_listeners = on_off(value).ok_or_else(bad)?;
+                Change::Local(Some(Command::SayListeners(self.say_listeners)))
+            }
+            "sounds" => {
+                let pack = value.trim();
+                if pack.is_empty() {
+                    return Err(bad());
+                }
+                Change::Sounds(pack.to_string())
+            }
+            "history-messages" | "history-turns" | "history-megabytes" => {
+                let n = number()?;
+                let n32 = u32::try_from(n).map_err(|_| bad())?;
+                match setting.name {
+                    "history-messages" => self.history.texts = n32,
+                    "history-turns" => self.history.turns = n32,
+                    _ => self.history.total_bytes = n.checked_mul(1 << 20).ok_or_else(bad)?,
+                }
+                Change::Local(Some(Command::HistoryLimits(self.history)))
+            }
+            _ => {
+                let level = match value.trim().to_lowercase().as_str() {
+                    "off" => Level::Off,
+                    "normal" => Level::Normal,
+                    "detailed" => Level::Detailed,
+                    _ => return Err(bad()),
+                };
+                self.log = level;
+                Change::Log(level)
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_read_back_what_was_set() {
+        let mut v = Values::default();
+        assert_eq!(v.get("display-name").unwrap(), "none");
+        assert_eq!(
+            v.set("display-name", "Sam Jones").unwrap(),
+            Change::Engine(Command::SetDisplayName("Sam Jones".into()))
+        );
+        assert_eq!(v.get("Display_Name").unwrap(), "Sam Jones");
+        assert_eq!(
+            v.set("display-name", "none").unwrap(),
+            Change::Engine(Command::SetDisplayName(String::new()))
+        );
+
+        v.set("status-message", "driving").unwrap();
+        let Change::Engine(Command::SetStatus(status)) = v.set("status", "invisible").unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(status.availability, Availability::Invisible);
+        assert_eq!(status.message, "driving");
+        assert_eq!(v.get("status").unwrap(), "invisible");
+
+        assert_eq!(
+            v.set("say-listeners", "off").unwrap(),
+            Change::Local(Some(Command::SayListeners(false)))
+        );
+        assert_eq!(v.get("say-listeners").unwrap(), "off");
+        v.set("history-megabytes", "50").unwrap();
+        assert_eq!(v.history.total_bytes, 50 << 20);
+        assert_eq!(v.get("history-megabytes").unwrap(), "50");
+        assert_eq!(
+            v.set("history-messages", "20").unwrap(),
+            Change::Local(Some(Command::HistoryLimits(Limits {
+                texts: 20,
+                ..v.history
+            })))
+        );
+        assert_eq!(
+            v.set("log", "detailed").unwrap(),
+            Change::Log(Level::Detailed)
+        );
+        assert_eq!(v.get("log").unwrap(), "detailed");
+    }
+
+    #[test]
+    fn settings_lines_are_read() {
+        assert_eq!(parse("").unwrap(), Ask::List);
+        assert_eq!(parse("get log").unwrap(), Ask::Get("log".into()));
+        assert_eq!(
+            parse("set status-message out for lunch").unwrap(),
+            Ask::Set("status-message".into(), "out for lunch".into())
+        );
+        assert!(parse("set log").is_err());
+        assert!(parse("frob").is_err());
+    }
+
+    #[test]
+    fn bad_names_and_values_say_what_to_type() {
+        let mut v = Values::default();
+        assert!(
+            v.set("colour", "red")
+                .unwrap_err()
+                .contains("settings list")
+        );
+        assert!(
+            v.set("auto-join", "maybe")
+                .unwrap_err()
+                .contains("on or off")
+        );
+        assert!(
+            v.set("history-turns", "lots")
+                .unwrap_err()
+                .contains("number")
+        );
+        let long = "x".repeat(MAX_DISPLAY_NAME + 1);
+        assert!(v.set("display-name", &long).is_err());
+        let list = v.list();
+        assert_eq!(list.lines().count(), SETTINGS.len());
+        assert!(list.contains("status = available (account, every device)"));
+    }
+}

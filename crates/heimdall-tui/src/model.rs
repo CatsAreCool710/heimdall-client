@@ -35,7 +35,7 @@ Enter on a conversation chooses it: talking goes there, and its history is shown
 Enter on a voice turn in the history plays it; on a message, it starts a reply on the command line.
 F1 or Control+T starts talking to the chosen conversation; press again to stop. Terminals do not say when a key is let go, so it is a toggle.
 F2 goes to the command line. Up and Down there bring back commands typed before. Enter on an empty command line starts or stops talking, as F1 does.
-Escape stops playback, or closes this help. F12 shows or hides this help.
+Escape stops playback, or closes this help or the settings. F12 shows or hides this help. F9 shows or hides the settings: Up and Down move, and Enter on one puts settings set and its name on the command line, to type its new value.
 F10, Control+Q or Control+C quits.
 The status line at the top says whether you are connected, your status, whether you are talking, and invitations waiting.";
 
@@ -47,6 +47,7 @@ pub enum Focus {
     Log,
     Command,
     Help,
+    Settings,
 }
 
 impl Focus {
@@ -448,6 +449,8 @@ pub enum Action {
     Log(Level),
     /// The sounds command, with what followed it.
     Sounds(String),
+    /// Keep this computer's settings.
+    KeepSettings(heimdall_core::settings::Values),
     Quit,
 }
 
@@ -472,6 +475,10 @@ pub struct Model {
     pub log: Vec<String>,
     pub log_pane: Pane,
     pub help_pane: Pane,
+    pub settings_pane: Pane,
+    /// What the settings are: this computer's from where they are kept,
+    /// the account's as the engine last said.
+    pub settings: heimdall_core::settings::Values,
     pub input: Field,
     typed: Vec<String>,
     /// Which typed command Up brought back.
@@ -530,6 +537,8 @@ impl Model {
             log: Vec::new(),
             log_pane: Pane::default(),
             help_pane: Pane::default(),
+            settings_pane: Pane::default(),
+            settings: heimdall_core::settings::Values::default(),
             input: Field::default(),
             typed: Vec::new(),
             recall: None,
@@ -640,6 +649,85 @@ impl Model {
                     .map(|l| l.trim().to_string()),
             )
             .collect()
+    }
+
+    /// The settings pane's rows: each setting, its value, whose it is
+    /// and what it does.
+    pub fn settings_lines(&self) -> Vec<String> {
+        self.settings.list().lines().map(printable).collect()
+    }
+
+    fn toggle_settings(&mut self) {
+        if self.focus == Focus::Settings {
+            self.focus = self.before_help;
+        } else {
+            if self.focus != Focus::Help {
+                self.before_help = self.focus;
+            }
+            self.focus = Focus::Settings;
+        }
+    }
+
+    /// Enter on a setting: its `settings set` line, to finish typing.
+    fn settings_enter(&mut self) {
+        let Some(setting) = heimdall_core::settings::SETTINGS.get(self.settings_pane.selected)
+        else {
+            return;
+        };
+        self.input.set(&format!("settings set {} ", setting.name));
+        self.focus = Focus::Command;
+    }
+
+    /// A `settings` line.
+    fn settings_ask(&mut self, ask: heimdall_core::settings::Ask) -> Vec<Action> {
+        use heimdall_core::settings::{Ask, Change};
+        match ask {
+            Ask::List => {
+                if self.focus != Focus::Settings {
+                    self.toggle_settings();
+                }
+                Vec::new()
+            }
+            Ask::Get(name) => {
+                match self.settings.get(&name) {
+                    Ok(value) => self.say(format!("{} = {value}.", name.trim().to_lowercase())),
+                    Err(e) => self.say(e),
+                }
+                Vec::new()
+            }
+            Ask::Set(name, value) => match self.settings.set(&name, &value) {
+                Err(e) => {
+                    self.say(e);
+                    Vec::new()
+                }
+                Ok(Change::Engine(command)) => self.engine_command(command),
+                Ok(Change::Local(command)) => {
+                    let shown = self.settings.get(&name).unwrap_or_default();
+                    self.say(format!("{} = {shown}.", name.trim().to_lowercase()));
+                    let mut out = vec![Action::KeepSettings(self.settings.clone())];
+                    if let Some(command) = command
+                        && self.connected
+                    {
+                        out.push(Action::Engine(command));
+                    }
+                    out
+                }
+                Ok(Change::Sounds(pack)) => vec![Action::Sounds(pack)],
+                Ok(Change::Log(level)) => vec![Action::Log(level)],
+            },
+        }
+    }
+
+    /// Whether a live message in `conversation` is shown in the log: not
+    /// when it is muted or set not to be read aloud.
+    fn shows_live(&self, conversation: &Target) -> bool {
+        self.items
+            .iter()
+            .find(|i| &i.target() == conversation)
+            .is_none_or(|i| match i {
+                Item::Channel(c) => !c.muted && c.read_aloud != Some(false),
+                Item::Contact(c) => !c.muted && c.read_aloud != Some(false),
+            })
     }
 
     /// A row of the conversation list.
@@ -1028,6 +1116,10 @@ impl Model {
                 self.toggle_help();
                 return Vec::new();
             }
+            KeyCode::F(9) => {
+                self.toggle_settings();
+                return Vec::new();
+            }
             KeyCode::Esc => return self.escape(),
             KeyCode::Tab | KeyCode::BackTab => {
                 let back =
@@ -1051,12 +1143,21 @@ impl Model {
                 self.help_pane.navigate(&key, len);
                 Vec::new()
             }
+            Focus::Settings => {
+                if key.code == KeyCode::Enter {
+                    self.settings_enter();
+                } else {
+                    let len = self.settings_lines().len();
+                    self.settings_pane.navigate(&key, len);
+                }
+                Vec::new()
+            }
             Focus::Command => self.command_key(key),
         }
     }
 
     fn cycle(&mut self, back: bool) {
-        if self.focus == Focus::Help {
+        if matches!(self.focus, Focus::Help | Focus::Settings) {
             self.focus = self.before_help;
         }
         let order = Focus::ORDER;
@@ -1073,14 +1174,16 @@ impl Model {
         if self.focus == Focus::Help {
             self.focus = self.before_help;
         } else {
-            self.before_help = self.focus;
+            if self.focus != Focus::Settings {
+                self.before_help = self.focus;
+            }
             self.help_pane = Pane::default();
             self.focus = Focus::Help;
         }
     }
 
     fn escape(&mut self) -> Vec<Action> {
-        if self.focus == Focus::Help {
+        if matches!(self.focus, Focus::Help | Focus::Settings) {
             self.focus = self.before_help;
             return Vec::new();
         }
@@ -1443,6 +1546,7 @@ impl Model {
                 }
             }
             Input::Sounds(arg) => return vec![Action::Sounds(arg)],
+            Input::Settings(ask) => return self.settings_ask(ask),
             Input::Invitations(arg) => {
                 match commands::invitations(&arg, &self.invitations, self.auto_join) {
                     Ok(command) => return self.engine_command(command),
@@ -1563,8 +1667,22 @@ impl Model {
             }
             Event::OwnStatus(status) => {
                 self.say(format!("Your status: {}.", describe_status(&status)));
+                self.settings.status = status.clone();
                 self.own_status = Some(status);
             }
+            Event::OwnProfile { display_name } => self.settings.display_name = display_name,
+            Event::Audience {
+                conversation,
+                hearers,
+                online,
+                strangers,
+            } => self.say(commands::audience_lines(
+                &conversation,
+                &hearers,
+                online,
+                &strangers,
+            )),
+            Event::Warning(text) => self.say(format!("Warning: {text}")),
             Event::AdminChanged(admin) => {
                 self.admin = admin;
                 if admin {
@@ -1628,6 +1746,7 @@ impl Model {
             Event::Invitations { waiting, auto_join } => {
                 self.invitations = waiting;
                 self.auto_join = auto_join;
+                self.settings.auto_join = auto_join;
             }
             Event::ChannelLink {
                 channel,
@@ -1647,6 +1766,7 @@ impl Model {
             } => {
                 if live
                     && !item.own
+                    && self.shows_live(&conversation)
                     && let ItemKind::Text { text } = &item.kind
                 {
                     self.say(format!(
@@ -1955,6 +2075,7 @@ mod tests {
                 online: 2,
                 admin: false,
                 private: false,
+                ..Default::default()
             }],
             contacts: vec![
                 ContactInfo {
@@ -1963,6 +2084,7 @@ mod tests {
                     mutual: true,
                     status: Status::default(),
                     verified: false,
+                    ..Default::default()
                 },
                 ContactInfo {
                     name: "sam@example.org".into(),
@@ -1973,6 +2095,7 @@ mod tests {
                         message: String::new(),
                     },
                     verified: true,
+                    ..Default::default()
                 },
             ],
         }
@@ -2367,6 +2490,60 @@ mod tests {
 
     fn enter(m: &mut Model) -> Vec<Action> {
         m.key(key(KeyCode::Enter))
+    }
+
+    #[test]
+    fn the_settings_pane_lists_them_and_enter_starts_a_change() {
+        let mut m = connected();
+        m.event(Event::OwnProfile {
+            display_name: "Kim Lee".into(),
+        });
+        m.key(key(KeyCode::F(9)));
+        assert_eq!(m.focus, Focus::Settings);
+        let lines = m.settings_lines();
+        assert!(lines[0].starts_with("display-name = Kim Lee (account, every device)."));
+        m.key(key(KeyCode::Down));
+        enter(&mut m);
+        assert_eq!(m.focus, Focus::Command);
+        assert_eq!(m.input.text, "settings set status ");
+
+        // This computer's: kept, and the engine told.
+        let a = m.submit("settings set say-listeners off");
+        assert!(
+            matches!(&a[..], [Action::KeepSettings(v), Action::Engine(Command::SayListeners(false))] if !v.say_listeners),
+            "{a:?}"
+        );
+        // The account's: to the engine, which says what it did.
+        let a = m.submit("settings set display-name Kimberly");
+        assert!(
+            matches!(&a[..], [Action::Engine(Command::SetDisplayName(n))] if n == "Kimberly"),
+            "{a:?}"
+        );
+        // Escape closes the pane; settings with nothing after opens it.
+        m.submit("settings");
+        assert_eq!(m.focus, Focus::Settings);
+        m.key(key(KeyCode::Esc));
+        assert_ne!(m.focus, Focus::Settings);
+    }
+
+    #[test]
+    fn muted_conversations_are_not_read_into_the_log() {
+        let mut m = connected();
+        m.event(Event::Lists {
+            channels: vec![ChannelInfo {
+                name: "Lobby".into(),
+                muted: true,
+                ..Default::default()
+            }],
+            contacts: Vec::new(),
+        });
+        let before = m.log.len();
+        m.event(Event::Item {
+            conversation: Target::Channel("Lobby".into()),
+            item: text_item(7, "psst"),
+            live: true,
+        });
+        assert_eq!(m.log.len(), before);
     }
 
     #[test]

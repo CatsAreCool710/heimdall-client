@@ -217,6 +217,8 @@ struct Client {
     commands: UnboundedSender<Command>,
     events: UnboundedReceiver<Event>,
     played: FakeSpeaker,
+    /// The newest lists seen, whichever wait saw them.
+    lists: Option<Event>,
 }
 
 impl Client {
@@ -255,6 +257,7 @@ impl Client {
             commands,
             events,
             played,
+            lists: None,
         }
     }
 
@@ -272,7 +275,11 @@ impl Client {
     async fn wait(&mut self, want: impl Fn(&Event) -> bool) -> Event {
         let mut seen = Vec::new();
         loop {
-            match tokio::time::timeout(Duration::from_secs(5), self.events.recv()).await {
+            let got = tokio::time::timeout(Duration::from_secs(5), self.events.recv()).await;
+            if let Ok(Some(e @ Event::Lists { .. })) = &got {
+                self.lists = Some(e.clone());
+            }
+            match got {
                 Ok(Some(e)) if want(&e) => return e,
                 Ok(Some(e)) => seen.push(e),
                 other => panic!("did not get the event; got {other:?} after {seen:?}"),
@@ -288,13 +295,33 @@ impl Client {
             .await;
     }
 
-    /// Waits until the lists say `online` members are in `channel`.
+    /// Waits until the lists say `online` other members are in `channel`.
     async fn wait_online(&mut self, channel: &str, online: u32) {
         self.wait(|e| {
             matches!(e, Event::Lists { channels, .. }
                 if channels.iter().any(|c| c.name == channel && c.online >= online))
         })
         .await;
+    }
+
+    /// The lists once they match `want`: the newest seen already, or the
+    /// next that do.
+    async fn wait_lists(
+        &mut self,
+        want: impl Fn(&[heimdall_proto::ChannelInfo], &[heimdall_proto::ContactInfo]) -> bool,
+    ) -> (
+        Vec<heimdall_proto::ChannelInfo>,
+        Vec<heimdall_proto::ContactInfo>,
+    ) {
+        let matches = |e: &Event| matches!(e, Event::Lists { channels, contacts } if want(channels, contacts));
+        let found = match self.lists.clone() {
+            Some(e) if matches(&e) => e,
+            _ => self.wait(matches).await,
+        };
+        let Event::Lists { channels, contacts } = found else {
+            unreachable!()
+        };
+        (channels, contacts)
     }
 
     /// Waits until every one of `wants` has matched an event, in
@@ -709,7 +736,7 @@ async fn share_channel(kim: &mut Client, sam: &mut Client, channel: &str) -> Tar
     // checks out, which is also when it may talk and write: so once each
     // sees the other there, both are ready.
     for client in [&mut *kim, &mut *sam] {
-        client.wait_online(channel, 2).await;
+        client.wait_online(channel, 1).await;
     }
     target
 }
@@ -2171,4 +2198,277 @@ async fn signing_up_sets_the_password_with_opaque() {
     lee.wait(|e| matches!(e, Event::Connected { .. })).await;
     let mut back = Client::start(&server, "Lee", "lee's long password");
     back.wait(|e| matches!(e, Event::Connected { .. })).await;
+}
+
+// --- people: profiles, invisible, who can hear, settings -------------------
+
+/// A contact's row in the lists, once it matches `want`.
+async fn contact_row(
+    client: &mut Client,
+    name: &str,
+    want: impl Fn(&heimdall_proto::ContactInfo) -> bool,
+) -> heimdall_proto::ContactInfo {
+    let (_, contacts) = client
+        .wait_lists(|_, contacts| contacts.iter().any(|c| c.name == name && want(c)))
+        .await;
+    contacts.into_iter().find(|c| c.name == name).unwrap()
+}
+
+/// A channel's row in the lists, once it matches `want`.
+async fn channel_row(
+    client: &mut Client,
+    name: &str,
+    want: impl Fn(&heimdall_proto::ChannelInfo) -> bool,
+) -> heimdall_proto::ChannelInfo {
+    let (channels, _) = client
+        .wait_lists(|channels, _| channels.iter().any(|c| c.name == name && want(c)))
+        .await;
+    channels.into_iter().find(|c| c.name == name).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn display_names_and_status_messages_reach_contacts_sealed() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    kim.send(Command::SetDisplayName("Kim Lee".into()));
+    kim.wait(|e| {
+        *e == Event::OwnProfile {
+            display_name: "Kim Lee".into(),
+        }
+    })
+    .await;
+    befriend(&mut kim, &mut sam).await;
+
+    // The key came with Kim's invitation; the sealed profile from the
+    // directory.
+    let row = contact_row(&mut sam, "Kim", |c| c.display_name.is_some()).await;
+    assert_eq!(row.display_name.as_deref(), Some("Kim Lee"));
+
+    // A new status message is a new version of the profile: the presence
+    // note says so, and Sam fetches it.
+    kim.send(Command::SetStatus(Status {
+        availability: Availability::Away,
+        message: "at lunch".into(),
+    }));
+    let row = contact_row(&mut sam, "Kim", |c| c.status.message == "at lunch").await;
+    assert_eq!(row.status.availability, Availability::Away);
+
+    // So is a new name; and messages are signed with it.
+    kim.send(Command::SetDisplayName("Kimberly".into()));
+    contact_row(&mut sam, "Kim", |c| {
+        c.display_name.as_deref() == Some("Kimberly")
+    })
+    .await;
+    kim.send(Command::SendMessage {
+        to: Target::Contact("Sam".into()),
+        text: "hello".into(),
+    });
+    let got = sam
+        .wait(|e| matches!(e, Event::Item { live: true, .. }) && text_of(e).is_some())
+        .await;
+    let Event::Item { item, .. } = got else {
+        unreachable!()
+    };
+    assert_eq!(item.name, "Kimberly");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invisible_contact_looks_offline_but_can_still_hear() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    befriend(&mut kim, &mut sam).await;
+    share_channel(&mut kim, &mut sam, "Testers").await;
+    channel_row(&mut kim, "Testers", |c| c.can_hear == 1 && c.online == 1).await;
+
+    sam.send(Command::SetStatus(Status {
+        availability: Availability::Invisible,
+        message: "secret".into(),
+    }));
+    sam.wait_say("The server still knows you are connected")
+        .await;
+    kim.wait_say("Sam is offline").await;
+    let testers = channel_row(&mut kim, "Testers", |c| c.online == 0).await;
+    // Still in the group, so still counted among those who can hear.
+    assert_eq!(testers.can_hear, 1);
+    let row = contact_row(&mut kim, "Sam", |c| !c.online).await;
+    assert!(!row.online && row.can_hear);
+    assert_eq!(row.status, Status::default());
+
+    // Who can hear lists Sam all the same.
+    kim.send(Command::WhoCanHear(Target::Channel("Testers".into())));
+    let got = kim.wait(|e| matches!(e, Event::Audience { .. })).await;
+    let Event::Audience {
+        hearers, online, ..
+    } = got
+    else {
+        unreachable!()
+    };
+    assert_eq!(online, 0);
+    assert_eq!(hearers.len(), 1);
+    assert_eq!(hearers[0].address, "sam@example.org");
+    assert!(!hearers[0].online && !hearers[0].verified);
+
+    // Back again: shown online at once.
+    sam.send(Command::SetStatus(Status::default()));
+    kim.wait_say("Sam is online").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn joins_and_leaves_are_told_from_the_group() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    kim.send(Command::CreateChannel("Testers".into()));
+    kim.wait(|e| *e == Event::Secured(Target::Channel("Testers".into())))
+        .await;
+    sam.send(Command::AddChannel("testers".into()));
+    kim.wait_say("Sam joined Testers").await;
+    sam.wait(|e| *e == Event::Secured(Target::Channel("Testers".into())))
+        .await;
+    sam.wait_online("Testers", 1).await;
+
+    // Said as a turn starts.
+    kim.send(Command::TalkStart(Target::Channel("Testers".into())));
+    kim.wait_say("To Testers, 1 can hear").await;
+    kim.send(Command::TalkStop);
+    // And not, when the setting says not to.
+    kim.send(Command::SayListeners(false));
+    kim.send(Command::TalkStart(Target::Channel("Testers".into())));
+    kim.wait(|e| {
+        assert!(
+            !matches!(e, Event::Say(t) if t.starts_with("To Testers")),
+            "said who can hear with the setting off"
+        );
+        matches!(e, Event::Talking { on: true, .. })
+    })
+    .await;
+    kim.send(Command::TalkStop);
+
+    // A ban takes Sam's device out of the group: that is when he left.
+    kim.send(Command::Moderate {
+        channel: "Testers".into(),
+        what: Moderate::Ban("Sam".into()),
+    });
+    kim.wait_say("Sam left Testers").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn talking_after_someone_unverified_joined_an_invite_only_channel_warns_first() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    befriend(&mut kim, &mut sam).await;
+    let club = Target::Channel("Book club".into());
+    kim.send(Command::CreatePrivateChannel("Book club".into()));
+    kim.wait(|e| *e == Event::Secured(club.clone())).await;
+    kim.send(Command::InviteToChannel {
+        channel: "Book club".into(),
+        who: "Sam".into(),
+    });
+    accept_invitation(&mut sam, "Book club").await;
+    kim.wait_say("Sam joined Book club").await;
+    kim.wait_online("Book club", 1).await;
+
+    kim.send(Command::TalkStart(club.clone()));
+    let warning = kim.wait(|e| matches!(e, Event::Warning(_))).await;
+    let Event::Warning(text) = warning else {
+        unreachable!()
+    };
+    assert!(
+        text.contains("sam@example.org") && text.contains("not verified"),
+        "{text}"
+    );
+    // Told once: the next press talks.
+    kim.send(Command::TalkStart(club.clone()));
+    kim.wait(|e| *e == talking(true, &club)).await;
+    kim.send(Command::TalkStop);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_are_kept_in_the_vault_and_come_back() {
+    let server = start_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("kim.db");
+    let login = || Login {
+        server: server.to_string(),
+        username: "Kim".into(),
+        secret: Secret::Password(PASSWORD.into()),
+        remember_as: None,
+        key_store: Some(store.clone()),
+    };
+    let mut kim = Client::start_with(login());
+    kim.wait(|e| matches!(e, Event::Lists { .. })).await;
+    let lobby = Target::Channel("Lobby".into());
+    kim.send(Command::CreateChannel("Lobby".into()));
+    kim.wait(|e| *e == Event::Secured(lobby.clone())).await;
+    kim.send(Command::SetDisplayName("Kim Lee".into()));
+    kim.send(Command::SetMuted(lobby.clone(), true));
+    kim.send(Command::SetReadAloud(lobby.clone(), Some(false)));
+    channel_row(&mut kim, "Lobby", |c| {
+        c.muted && c.read_aloud == Some(false)
+    })
+    .await;
+    // Quitting waits for the vault to be saved.
+    kim.send(Command::Quit);
+    kim.wait(|e| matches!(e, Event::Closed(_))).await;
+
+    let mut kim = Client::start_with(login());
+    kim.wait_all(&[
+        &|e| *e == Event::OwnProfile {
+            display_name: "Kim Lee".into(),
+        },
+        &|e| {
+            matches!(e, Event::Lists { channels, .. }
+                if channels.iter().any(|c| c.name == "Lobby" && c.muted && c.read_aloud == Some(false)))
+        },
+    ])
+    .await;
+    // Back to following the app's setting.
+    kim.send(Command::SetReadAloud(lobby.clone(), None));
+    kim.send(Command::SetMuted(lobby, false));
+    channel_row(&mut kim, "Lobby", |c| !c.muted && c.read_aloud.is_none()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_muted_contact_makes_no_sound() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    befriend(&mut kim, &mut sam).await;
+    let to_kim = Target::Contact("Kim".into());
+    sam.send(Command::SetMuted(to_kim.clone(), true));
+    contact_row(&mut sam, "Kim", |c| c.muted).await;
+    kim.send(Command::SendMessage {
+        to: Target::Contact("Sam".into()),
+        text: "quiet please".into(),
+    });
+    sam.wait(|e| matches!(e, Event::Item { live: true, .. }) && text_of(e).is_some())
+        .await;
+    kim.send(Command::Nudge(Target::Contact("Sam".into())));
+    kim.send(Command::SendMessage {
+        to: Target::Contact("Sam".into()),
+        text: "after the nudge".into(),
+    });
+    // Kept, but no tone and nothing said.
+    sam.wait(|e| {
+        assert!(
+            !matches!(e, Event::Say(t) if t.contains("nudged you")),
+            "a muted nudge was spoken"
+        );
+        assert!(
+            !matches!(e, Event::Nudged { .. }),
+            "a muted nudge was shown"
+        );
+        text_of(e).as_deref() == Some("after the nudge")
+    })
+    .await;
+    let played = sam.played();
+    assert!(
+        !played
+            .iter()
+            .any(|p| p == "tone Message" || p == "tone Nudge"),
+        "{played:?}"
+    );
 }

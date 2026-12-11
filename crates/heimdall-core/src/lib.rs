@@ -12,6 +12,7 @@ pub mod history;
 pub mod links;
 pub mod logs;
 pub mod oauth;
+pub mod settings;
 pub mod sounds;
 pub mod terminal;
 pub mod transport;

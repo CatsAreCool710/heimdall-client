@@ -4,8 +4,8 @@
 use crate::engine::{Command, InvitationInfo, Moderate, describe_status};
 use heimdall_proto::moderation::Domains;
 use heimdall_proto::{
-    AdminRequest, Availability, ChannelInfo, ClientMessage, ContactInfo, DeviceInfo, InviteInfo,
-    InviteRequest, Retention, SecurityEvent, SecurityRequest, SignupMode, Status, Target, is_echo,
+    AdminRequest, ChannelInfo, ClientMessage, ContactInfo, DeviceInfo, InviteInfo, InviteRequest,
+    Retention, SecurityEvent, SecurityRequest, SignupMode, Status, Target, is_echo,
 };
 
 /// A row of the conversation list.
@@ -34,17 +34,17 @@ impl Item {
     pub fn label(&self) -> String {
         match self {
             Item::Channel(c) => {
-                let online = match c.online {
-                    0 => "nobody online".to_string(),
-                    1 => "1 online".to_string(),
-                    n => format!("{n} online"),
-                };
                 let kind = if c.private {
                     "invite-only channel"
                 } else {
                     "channel"
                 };
-                format!("{}: {kind}, {online}", c.name)
+                let muted = if c.muted { ", muted" } else { "" };
+                format!(
+                    "{}: {kind}, {}{muted}",
+                    c.name,
+                    crate::engine::describe_audience(c.can_hear, c.online)
+                )
             }
             Item::Contact(c) if is_echo(&c.name) => {
                 format!("{}: test contact, plays back what you say", c.name)
@@ -60,7 +60,17 @@ impl Item {
                     format!("online, {}", describe_status(&c.status))
                 };
                 let verified = if c.verified { ", verified" } else { "" };
-                format!("{}: contact, {state}{verified}", c.name)
+                let muted = if c.muted { ", muted" } else { "" };
+                let strangers = if c.strangers.is_empty() {
+                    ""
+                } else {
+                    ", someone else is in this conversation"
+                };
+                let name = match &c.display_name {
+                    Some(shown) => format!("{shown} ({})", c.name),
+                    None => c.name.clone(),
+                };
+                format!("{name}: contact, {state}{verified}{muted}{strangers}")
             }
         }
     }
@@ -90,6 +100,8 @@ pub enum Input {
     Sounds(String),
     /// The invitations command, with what followed it.
     Invitations(String),
+    /// The settings command (`settings list`, `get NAME`, `set NAME VALUE`).
+    Settings(crate::settings::Ask),
     /// Log out for good on this computer.
     Logout,
     /// Ask for the current and the new password, unseen, and change it.
@@ -229,18 +241,20 @@ pub struct Context<'a> {
 pub const HELP: &str = "\
 Talking: F1, or Enter on an empty line, starts talking to the chosen conversation; press again to stop. stop also stops.
 Everyday: list (or l) numbers the conversations; go NAME or go NUMBER chooses one, and a name can be shortened. msg TEXT writes to the chosen conversation, msg NAME: TEXT to another. nudge [NAME] gets a contact's attention, or a channel's admins'.
-  play [NAME] plays missed turns; play again repeats the last; play stop stops; missed says where turns wait. solo [NAME] hears only that conversation; solo off hears them all. status available, away or busy, and a message if you like.
-Commands come in groups: channel, contact, history, account, server, sounds. Each acts on the chosen conversation unless you name one.
+  play [NAME] plays missed turns; play again repeats the last; play stop stops; missed says where turns wait. solo [NAME] hears only that conversation; solo off hears them all. status available, away, busy or invisible, and a message if you like. Invisible shows you offline to your contacts; the server still knows you are connected, and members of your conversations still see you in them.
+Commands come in groups: channel, contact, history, account, server, sounds, settings. Each acts on the chosen conversation unless you name one.
 Channels: channel create NAME, or channel create private NAME for an invite-only one. channel join NAME or LINK. channel leave [CHANNEL].
-  channel who, channel info, channel share (a link to give out), channel invite NAME. End with in CHANNEL for another than the chosen one, as in channel who in Lobby. ch is short for channel.
+  channel who, channel hear (who can hear, from the encryption, verified or not), channel info, channel share (a link to give out), channel invite NAME. End with in CHANNEL for another than the chosen one, as in channel who in Lobby. ch is short for channel.
+  channel mute and channel unmute; channel read on, off or default reads its messages aloud or not, whatever the app's setting.
   channel invitations lists invitations waiting; channel invitations join N or decline N answers one; channel invitations auto on joins those from verified contacts at once, auto off has them wait.
-Contacts: contact add ADDRESS, contact remove [NAME], contact words [NAME] shows the safety words, contact verify [NAME], contact unverify [NAME], contact accept [NAME] takes their new keys.
+Contacts: contact add ADDRESS, contact remove [NAME], contact words [NAME] shows the safety words, contact verify [NAME], contact unverify [NAME], contact accept [NAME] takes their new keys. contact hear [NAME] says who can hear your conversation. contact mute [NAME], contact unmute [NAME], contact read on, off or default [NAME].
 History: history [NAME] shows what this device kept. history clear [NAME], or history clear all, deletes it from this device. history keep [NAME] DAYS HOURS sets how long the server keeps a conversation's messages and voice; history keep [NAME] off keeps none.
 Account: account devices lists the devices that stay logged in as you; account forget-device N logs out number N. account password changes your password and logs out your other devices. account paste asks for a Heimdall link (not shown) and opens it. account link CODE links a new device. account recovery makes a new recovery key. account recover WORDS restores keys on an unlinked device. account startover makes new keys on an unlinked device. account changekeys shuts out every other device. account login after a disconnect. account logout forgets this computer's login and keys, after asking.
   account security shows your second factors. account totp on sets up an authenticator app; account totp confirm CODE finishes; account totp off CODE turns it off. account backup-codes CODE makes new backup codes. account passkeys lists passkeys; account passkey remove N removes one. account code CODE answers a login that asks for a code. account approve CODE logs in a browser that shows that code.
 Channel admins: channel limit SECONDS, kick NAME, ban NAME, unban NAME, admin NAME, unadmin NAME, servers open, servers allow DOMAIN..., servers block DOMAIN..., keep DAYS HOURS or keep off, private makes it invite-only, public makes it public; each can end with in CHANNEL. channel welcome TEXT or welcome off sets the chosen channel's welcome message.
 Invitations: server invite create makes a code that lets one person sign up, even when sign-ups are closed; admins may add how many people and how many days, as in server invite create 5 30. server invite list lists those waiting; server invite revoke ID withdraws one. Members may make them only if the server allows it.
 Server admins: server shows sign-ups and accounts. server signups closed, approval or open. server approve NAME, reject NAME, disable NAME, enable NAME. server announce TEXT tells everyone. server motd TEXT sets the message of the day; server motd off clears it.
+Settings: settings list shows every setting, its value and what it does. settings get NAME; settings set NAME VALUE, as in settings set display-name Sam Jones or settings set say-listeners off.
 Sounds: sounds lists the sound packs. sounds NAME uses one; sounds built-in goes back to the built-in sounds. sounds new NAME makes a pack from the built-in sounds, to change. sounds play plays them all.
 Other: log off, normal or detailed. quit, or F10.";
 
@@ -286,6 +300,12 @@ pub fn parse(line: &str, ctx: &Context) -> Input {
             let (sub, args) = split_word(rest);
             ("server", sub, args)
         }
+        "settings" | "setting" | "set" => {
+            return match crate::settings::parse(rest) {
+                Ok(ask) => Input::Settings(ask),
+                Err(e) => Input::Say(e),
+            };
+        }
         "" | "talk" | "t" | "stop" | "s" | "list" | "l" | "ls" | "help" | "h" | "?" | "quit"
         | "exit" | "q" | "go" | "g" | "msg" | "m" | "nudge" | "play" | "missed" | "solo"
         | "status" | "back" | "sounds" | "sound" | "log" => {
@@ -295,7 +315,11 @@ pub fn parse(line: &str, ctx: &Context) -> Input {
     };
     // What each group's subcommands are, as commands below.
     let inner = match (group, sub.as_str()) {
-        ("contact", "add" | "remove" | "words" | "verify" | "unverify" | "accept") => sub.as_str(),
+        (
+            "contact",
+            "add" | "remove" | "words" | "verify" | "unverify" | "accept" | "hear" | "mute"
+            | "unmute" | "read",
+        ) => sub.as_str(),
         ("history", "show") => "history",
         ("history", "clear" | "keep") => sub.as_str(),
         (
@@ -376,6 +400,22 @@ fn command(group: &str, word: &str, rest: &str, ctx: &Context) -> Input {
             Err(e) => Input::Say(e),
         },
         "status" | "back" => status(if word == "back" { "available" } else { rest }),
+        "hear" => match chosen(rest, ctx) {
+            Ok(target) => Input::Engine(Command::WhoCanHear(target)),
+            Err(e) => Input::Say(e),
+        },
+        "mute" | "unmute" => match chosen(rest, ctx) {
+            Ok(target) => Input::Engine(Command::SetMuted(target, word == "mute")),
+            Err(e) => Input::Say(e),
+        },
+        "read" => {
+            let (how, name) = split_word(rest);
+            match (read_aloud(&how), chosen(name, ctx)) {
+                (Some(read), Ok(target)) => Input::Engine(Command::SetReadAloud(target, read)),
+                (None, _) => need("on, off or default"),
+                (_, Err(e)) => Input::Say(e),
+            }
+        }
         "admin" => Input::AdminShow,
         "words" | "verify" | "unverify" | "accept" => match contact(rest, ctx) {
             Ok(name) => Input::Engine(match word {
@@ -579,21 +619,52 @@ fn status(rest: &str) -> Input {
         Some((w, m)) => (w, m.trim()),
         None => (rest, ""),
     };
-    let availability = match word.to_lowercase().as_str() {
-        "available" | "online" | "here" => Availability::Available,
-        "away" => Availability::Away,
-        "busy" | "dnd" => Availability::Busy,
-        _ => {
-            return Input::Say(
-                "Type status followed by available, away or busy, and a message if you like."
-                    .into(),
-            );
-        }
+    let Some(availability) = crate::settings::availability(word) else {
+        return Input::Say(
+            "Type status followed by available, away, busy or invisible, and a message if you like."
+                .into(),
+        );
     };
     Input::Engine(Command::SetStatus(Status {
         availability,
         message: message.to_string(),
     }))
+}
+
+/// `on`, `off` or `default`, for reading a conversation's messages aloud.
+fn read_aloud(word: &str) -> Option<Option<bool>> {
+    match word {
+        "on" | "yes" => Some(Some(true)),
+        "off" | "no" => Some(Some(false)),
+        "default" | "app" | "auto" => Some(None),
+        _ => None,
+    }
+}
+
+/// Who can hear a conversation, one a line, as `channel hear` shows it.
+pub fn audience_lines(
+    conversation: &Target,
+    hearers: &[crate::engine::Hearer],
+    online: u32,
+    strangers: &[String],
+) -> String {
+    let name = crate::engine::target_name(conversation);
+    let mut lines = vec![format!(
+        "{name}: {}.",
+        crate::engine::describe_audience(hearers.len() as u32, online)
+    )];
+    lines.extend(
+        hearers
+            .iter()
+            .map(|h| format!("  {}.", crate::engine::printable(&h.line()))),
+    );
+    if !strangers.is_empty() {
+        lines.push(format!(
+            "Besides you and {name}, this conversation has {}: nothing is sent or played until they are taken out.",
+            strangers.join(", ")
+        ));
+    }
+    lines.join("\n")
 }
 
 /// `msg TEXT` for the chosen conversation, or `msg NAME: TEXT`. The name
@@ -668,7 +739,7 @@ fn channel_command(rest: &str, ctx: &Context) -> Input {
     let need = |what: &str| Input::Say(format!("Type channel {sub} followed by {what}."));
     match sub.as_str() {
         "" => Input::Say(
-            "Type channel followed by create, join, who, info, share, invite or invitations; admins have more. help lists them."
+            "Type channel followed by create, join, who, hear, info, share, invite, invitations, mute or read; admins have more. help lists them."
                 .into(),
         ),
         "create" | "new" => match args.split_once(char::is_whitespace) {
@@ -717,7 +788,8 @@ fn channel_command(rest: &str, ctx: &Context) -> Input {
             let (args, named) = match (named, sub.as_str()) {
                 (
                     None,
-                    "who" | "info" | "show" | "rules" | "share" | "link" | "private" | "public",
+                    "who" | "hear" | "info" | "show" | "rules" | "share" | "link" | "private"
+                    | "public" | "mute" | "unmute",
                 ) if !args.is_empty() => ("", Some(args)),
                 (named, _) => (args, named),
             };
@@ -727,6 +799,16 @@ fn channel_command(rest: &str, ctx: &Context) -> Input {
             };
             match sub.as_str() {
                 "who" => Input::Engine(Command::Who(channel)),
+                "hear" => Input::Engine(Command::WhoCanHear(Target::Channel(channel))),
+                "mute" | "unmute" => {
+                    Input::Engine(Command::SetMuted(Target::Channel(channel), sub == "mute"))
+                }
+                "read" => match read_aloud(&args.to_lowercase()) {
+                    Some(read) => {
+                        Input::Engine(Command::SetReadAloud(Target::Channel(channel), read))
+                    }
+                    None => need("on, off or default"),
+                },
                 "share" | "link" => Input::Engine(Command::ChannelLink(channel)),
                 "invite" if args.is_empty() => need("a contact's name"),
                 "invite" => Input::Engine(Command::InviteToChannel {
@@ -978,6 +1060,7 @@ pub fn invitations(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use heimdall_proto::Availability;
 
     #[test]
     fn help_shows_admin_commands_only_to_admins() {
@@ -994,24 +1077,24 @@ mod tests {
             Item::Channel(ChannelInfo {
                 name: "Lobby".into(),
                 online: 2,
-                admin: false,
-                private: false,
+                can_hear: 3,
+                ..Default::default()
             }),
             Item::Channel(ChannelInfo {
                 name: "Lab".into(),
-                online: 0,
-                admin: false,
                 private: true,
+                muted: true,
+                ..Default::default()
             }),
             Item::Contact(ContactInfo {
                 name: "Echo".into(),
                 online: true,
                 mutual: true,
-                status: Status::default(),
-                verified: false,
+                ..Default::default()
             }),
             Item::Contact(ContactInfo {
                 name: "Sam@example.org".into(),
+                display_name: Some("Sam Jones".into()),
                 online: true,
                 mutual: true,
                 status: Status {
@@ -1019,6 +1102,8 @@ mod tests {
                     message: "walking".into(),
                 },
                 verified: true,
+                can_hear: true,
+                ..Default::default()
             }),
         ]
     }
@@ -1412,8 +1497,11 @@ mod tests {
     #[test]
     fn labels_read_like_the_desktop_app() {
         let items = items();
-        assert_eq!(items[0].label(), "Lobby: channel, 2 online");
-        assert_eq!(items[1].label(), "Lab: invite-only channel, nobody online");
+        assert_eq!(items[0].label(), "Lobby: channel, 3 can hear, 2 online");
+        assert_eq!(
+            items[1].label(),
+            "Lab: invite-only channel, nobody else can hear, nobody online, muted"
+        );
         assert_eq!(
             items[2].label(),
             "Echo: test contact, plays back what you say"
@@ -1421,9 +1509,59 @@ mod tests {
         assert!(
             items[3]
                 .label()
-                .starts_with("Sam@example.org: contact, online, away")
+                .starts_with("Sam Jones (Sam@example.org): contact, online, away")
         );
         assert!(items[3].label().ends_with(", verified"));
+    }
+
+    #[test]
+    fn who_can_hear_mute_read_aloud_and_settings() {
+        let lobby = Target::Channel("Lobby".into());
+        let sam = Target::Contact("Sam@example.org".into());
+        assert!(matches!(
+            run("channel hear", Some(&lobby)),
+            Input::Engine(Command::WhoCanHear(t)) if t == lobby
+        ));
+        assert!(matches!(
+            run("ch hear Lobby", None),
+            Input::Engine(Command::WhoCanHear(t)) if t == lobby
+        ));
+        assert!(matches!(
+            run("contact hear sam", None),
+            Input::Engine(Command::WhoCanHear(t)) if t == sam
+        ));
+        assert!(matches!(
+            run("channel mute in Lobby", None),
+            Input::Engine(Command::SetMuted(t, true)) if t == lobby
+        ));
+        assert!(matches!(
+            run("contact unmute", Some(&sam)),
+            Input::Engine(Command::SetMuted(t, false)) if t == sam
+        ));
+        assert!(matches!(
+            run("channel read off in Lobby", None),
+            Input::Engine(Command::SetReadAloud(t, Some(false))) if t == lobby
+        ));
+        assert!(matches!(
+            run("contact read default sam", None),
+            Input::Engine(Command::SetReadAloud(t, None)) if t == sam
+        ));
+        assert!(matches!(
+            run("contact read loudly", Some(&sam)),
+            Input::Say(_)
+        ));
+        assert!(matches!(
+            run("status invisible", None),
+            Input::Engine(Command::SetStatus(s)) if s.availability == Availability::Invisible
+        ));
+        assert!(matches!(
+            run("settings set say-listeners off", None),
+            Input::Settings(crate::settings::Ask::Set(n, v)) if n == "say-listeners" && v == "off"
+        ));
+        assert!(matches!(
+            run("settings", None),
+            Input::Settings(crate::settings::Ask::List)
+        ));
     }
 
     #[test]
