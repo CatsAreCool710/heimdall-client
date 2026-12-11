@@ -46,7 +46,7 @@ pub fn write(file: &Path, program: &str, settings: &[(String, String)]) -> anyho
 fn summary(program: &str, settings: &[(String, String)], attached: &[String]) -> String {
     let mut text = format!(
         "Heimdall diagnostic report\n\n{program} {}\nOperating system: {} ({})\nLog level: {}\n\n",
-        env!("CARGO_PKG_VERSION"),
+        crate::BUILD_INFO,
         std::env::consts::OS,
         std::env::consts::ARCH,
         crate::logs::level().name(),
@@ -142,7 +142,8 @@ mod tests {
             .unwrap()
             .read_to_string(&mut text)
             .unwrap();
-        assert!(text.contains(&format!("heimdall-test {}", env!("CARGO_PKG_VERSION"))));
+        assert!(text.contains(&format!("heimdall-test {}", crate::BUILD_INFO)));
+        assert!(text.contains(", commit "), "{text}");
         assert!(text.contains("Operating system: "), "{text}");
         assert!(text.contains("say-listeners = on"), "{text}");
         assert!(text.contains("heimdall.2026-01-02.log"), "{text}");

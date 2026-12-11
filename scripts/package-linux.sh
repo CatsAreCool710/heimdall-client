@@ -9,11 +9,12 @@ set -eu
 cd "$(dirname "$0")/.."
 
 [ -f protocol/Cargo.toml ] || git submodule update --init
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-name=heimdall-$version-linux-$(uname -m)
 target=${CARGO_TARGET_DIR:-target}
 
 cargo build --locked --release -p heimdall-gui -p heimdall-cli -p heimdall-tui
+# The version the build was named, such as 0.1.1-dev.57 (heimdall-build).
+version=$("$target/release/heimdall-cli" -V | cut -d' ' -f2)
+name=heimdall-$version-linux-$(uname -m)
 
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT

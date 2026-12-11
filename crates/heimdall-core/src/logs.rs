@@ -177,7 +177,7 @@ pub fn init(level: Level) {
     if result.is_ok() {
         let _ = HANDLE.set(handle);
         tracing::info!(
-            version = env!("CARGO_PKG_VERSION"),
+            build = crate::BUILD_INFO,
             os = std::env::consts::OS,
             "Heimdall started"
         );

@@ -112,6 +112,7 @@ const ID_MUTE: i32 = 1079;
 const ID_H_ORIGINAL: i32 = 1080;
 const ID_MOTD: i32 = 1081;
 const ID_REPORT: i32 = 1082;
+const ID_ABOUT: i32 = 1083;
 
 /// The space between controls, in device-independent pixels.
 const GAP: i32 = 8;
@@ -2059,6 +2060,12 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
         }
         ID_TALK_KEY => choose_talk_key(app),
         ID_SOUNDS => choose_sounds(app),
+        ID_ABOUT => {
+            MessageDialog::builder(&frame, &about_text(), "About Heimdall")
+                .with_style(MessageDialogStyle::OK)
+                .build()
+                .show_modal();
+        }
         ID_KEYS => {
             let help = format!(
                 "Hold {}, to talk to the selected conversation, and let go to stop. File, Settings, Talking changes it.\n{KEYS_HELP}",
@@ -3063,6 +3070,12 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
             "Open the log &folder",
             "The folder with the diagnostic log and crash reports",
         )
+        .append_separator()
+        .append_item(
+            ID_ABOUT,
+            "&About Heimdall",
+            "Which version and build of Heimdall this is",
+        )
         .build();
     let mut bar = MenuBar::builder()
         .append(file, "&File")
@@ -3222,6 +3235,25 @@ fn link_in_args(mut args: impl Iterator<Item = String>) -> Option<String> {
     })
 }
 
+/// Help, About Heimdall: the version, and the build for bug reports.
+fn about_text() -> String {
+    format!(
+        "Heimdall {}\n\nPush-to-talk, end-to-end encrypted.\n\nBuild: {}\n\nA bug report should name this build; Help, Save a diagnostic report includes it.",
+        heimdall_core::VERSION,
+        heimdall_core::BUILD_INFO,
+    )
+}
+
+/// What `heimdall -V` or `heimdall --version` prints, as the terminal
+/// clients do: the version, or the build in full. `None` for anything else.
+fn version_argument(mut args: impl Iterator<Item = String>) -> Option<String> {
+    args.find_map(|a| match a.trim() {
+        "-V" => Some(format!("heimdall {}", heimdall_core::VERSION)),
+        "--version" => Some(format!("heimdall {}", heimdall_core::BUILD_INFO)),
+        _ => None,
+    })
+}
+
 /// Whether the app was started only to close the copy already running.
 fn wants_quit(mut args: impl Iterator<Item = String>) -> bool {
     args.any(|a| a.trim().eq_ignore_ascii_case(QUIT_ARGUMENT))
@@ -3315,6 +3347,11 @@ Say yes only if you just asked for this link on your own account page.",
 }
 
 fn main() {
+    // Printed for scripts and bug reports, without opening a window.
+    if let Some(version) = version_argument(std::env::args().skip(1)) {
+        println!("{version}");
+        return;
+    }
     SystemOptions::set_option_by_int("msw.no-manifest-check", 1);
     let _ = wxdragon::main(|_| {
         // One copy per user. A second copy (say, opened by a link)
@@ -3946,6 +3983,13 @@ mod tests {
 
     #[test]
     fn the_installer_can_ask_the_running_copy_to_close() {
+        let version = |list: &[&str]| version_argument(list.iter().map(|a| a.to_string()));
+        assert_eq!(
+            version(&["-V"]),
+            Some(format!("heimdall {}", heimdall_core::VERSION))
+        );
+        assert!(version(&["--version"]).unwrap().contains(", commit "));
+        assert_eq!(version(&["heimdall://x"]), None);
         let args = |list: &[&str]| wants_quit(list.iter().map(|a| a.to_string()));
         assert!(args(&["--quit"]));
         assert!(args(&["--QUIT "]));

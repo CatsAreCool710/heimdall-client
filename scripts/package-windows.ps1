@@ -23,13 +23,6 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 
-# The version, from the workspace's Cargo.toml.
-$manifest = Get-Content (Join-Path $root 'Cargo.toml') -Raw
-if ($manifest -notmatch '(?ms)^\[workspace\.package\].*?^version\s*=\s*"(\d+)\.(\d+)\.(\d+)') {
-    throw 'No numeric version under [workspace.package] in Cargo.toml.'
-}
-$version = "$($Matches[1]).$($Matches[2]).$($Matches[3])"
-
 if (-not $SkipBuild) {
     & (Join-Path $PSScriptRoot 'build-windows.ps1')
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -43,6 +36,20 @@ foreach ($f in $files) {
         throw "Missing $f in $source. Build first: scripts\build-windows.ps1"
     }
 }
+
+# The version the build was named (heimdall-build), such as 0.1.0 or
+# 0.1.1-dev.57, from the program itself. Piped, so PowerShell waits for it.
+$version = ((& (Join-Path $source 'heimdall.exe') -V | Out-String).Trim() -split ' ')[-1]
+if ($version -notmatch '^(\d+\.\d+\.\d+)(-dev\.(\d+))?$') {
+    throw "heimdall.exe -V gave no version: '$version'"
+}
+# Windows and the installer compare four numbers: the version, then the
+# build number, which rises with every commit, so a dev build sorts below
+# the release made from it and above the release before it.
+$build = if ($Matches[3]) { $Matches[3] }
+    elseif ($env:HEIMDALL_BUILD_NUMBER) { $env:HEIMDALL_BUILD_NUMBER }
+    else { (git -C $root rev-list --count HEAD).Trim() }
+$number = "$($Matches[1]).$build"
 # The licences of the screen reader DLLs, shipped with them.
 $licenses = Join-Path $root 'crates\heimdall-gui\windows'
 $licenseFiles = 'LICENSE-NVDA.txt', 'LICENSE-Tolk.txt'
@@ -69,7 +76,7 @@ New-Item -ItemType Directory -Force $dist | Out-Null
 
 # The installer.
 $setup = Join-Path $dist "heimdall-$version-windows-setup.exe"
-& $makensis /V2 /INPUTCHARSET UTF8 "/DVERSION=$version" "/DSOURCE=$source" "/DLICENSES=$licenses" "/DOUTFILE=$setup" `
+& $makensis /V2 /INPUTCHARSET UTF8 "/DVERSION=$version" "/DNUMBER=$number" "/DSOURCE=$source" "/DLICENSES=$licenses" "/DOUTFILE=$setup" `
     (Join-Path $root 'packaging\windows\heimdall.nsi')
 if ($LASTEXITCODE) { throw "makensis failed ($LASTEXITCODE)" }
 

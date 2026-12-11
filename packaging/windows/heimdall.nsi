@@ -2,7 +2,9 @@
 ; no administrator rights, into %LOCALAPPDATA%\Programs\Heimdall.
 ;
 ; Built by scripts\package-windows.ps1, which passes:
-;   /DVERSION=0.1.0           the app's version (numbers only)
+;   /DVERSION=0.1.1-dev.57    the app's version, as it names itself
+;   /DNUMBER=0.1.1.57         the same as four numbers: the version, then
+;                             the build number; what versions compare by
 ;   /DSOURCE=<folder>         where heimdall.exe and its DLLs are
 ;   /DLICENSES=<folder>       where the DLLs' licences are
 ;                             (crates\heimdall-gui\windows)
@@ -24,7 +26,10 @@ ManifestDPIAware true
 SetCompressor /SOLID lzma
 
 !ifndef VERSION
-  !error "Pass /DVERSION=x.y.z"
+  !error "Pass /DVERSION=x.y.z or x.y.z-dev.N"
+!endif
+!ifndef NUMBER
+  !error "Pass /DNUMBER=x.y.z.N"
 !endif
 !ifndef SOURCE
   !error "Pass /DSOURCE=<folder with heimdall.exe>"
@@ -48,10 +53,10 @@ InstallDir "$LOCALAPPDATA\Programs\${APP}"
 InstallDirRegKey HKCU "${APP_KEY}" "InstallDir"
 BrandingText "${APP} ${VERSION}"
 
-VIProductVersion "${VERSION}.0"
+VIProductVersion "${NUMBER}"
 VIAddVersionKey "ProductName" "${APP}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
-VIAddVersionKey "FileVersion" "${VERSION}"
+VIAddVersionKey "FileVersion" "${NUMBER}"
 VIAddVersionKey "FileDescription" "${APP} push-to-talk installer"
 VIAddVersionKey "LegalCopyright" "Heimdall contributors"
 
@@ -60,7 +65,9 @@ VIAddVersionKey "LegalCopyright" "Heimdall contributors"
 !include WordFunc.nsh
 
 ; The version installed already, if any: empty for a first install.
+; InstalledNumber is the same as four numbers, to compare.
 Var Installed
+Var InstalledNumber
 ; What the first page says: an install, or an update from one version to
 ; another.
 Var WelcomeTitle
@@ -193,6 +200,7 @@ Section "${APP} (required)" SecMain
   WriteRegStr HKCU "${APP_KEY}" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${APP}"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKCU "${UNINST_KEY}" "VersionNumber" "${NUMBER}"
   WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "Heimdall contributors"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\${EXE}"
   WriteRegStr HKCU "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
@@ -218,6 +226,7 @@ Function .onInit
   ; Is Heimdall installed already, and which version? The folder comes
   ; from the registry (InstallDirRegKey); the program has to be there.
   ReadRegStr $Installed HKCU "${UNINST_KEY}" "DisplayVersion"
+  ReadRegStr $InstalledNumber HKCU "${UNINST_KEY}" "VersionNumber"
   ${IfNot} ${FileExists} "$INSTDIR\${EXE}"
     StrCpy $Installed ""
   ${EndIf}
@@ -226,7 +235,7 @@ Function .onInit
   ${EndIf}
 
   ; 0: the same version, 1: the installed one is newer, 2: it is older.
-  ${VersionCompare} "$Installed" "${VERSION}" $0
+  ${VersionCompare} "$InstalledNumber" "${NUMBER}" $0
   ${If} $0 == 1
     MessageBox MB_YESNO|MB_ICONEXCLAMATION|MB_DEFBUTTON2 "${APP} $Installed is installed, which is newer than this Setup's version ${VERSION}.$\r$\n$\r$\nGoing back to an older version is not supported: it may not open the settings, keys and history the newer one has saved.$\r$\n$\r$\nReplace ${APP} $Installed with the older ${VERSION} anyway?" /SD IDNO IDYES older
     Abort

@@ -46,7 +46,7 @@ use rustyline::{
 /// another heimdall-cli) and ends. `heimdall-cli daemon` runs Heimdall in
 /// the background, without a terminal or a desktop.
 #[derive(Parser, Debug)]
-#[command(version, about, disable_help_subcommand = true)]
+#[command(version = heimdall_core::VERSION, long_version = heimdall_core::BUILD_INFO, about, disable_help_subcommand = true)]
 pub(crate) struct Args {
     /// Your address, name@domain. Without one, the last address used.
     #[arg(long, short, global = true)]

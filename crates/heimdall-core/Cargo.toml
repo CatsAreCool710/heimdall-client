@@ -6,6 +6,9 @@ rust-version.workspace = true
 publish.workspace = true
 description = "The Heimdall client engine, shared by the desktop app and the terminal client"
 
+[build-dependencies]
+heimdall-build = { path = "../../protocol/crates/heimdall-build" }
+
 [dependencies]
 heimdall-proto = { path = "../../protocol/crates/heimdall-proto" }
 heimdall-e2ee = { path = "../../protocol/crates/heimdall-e2ee" }

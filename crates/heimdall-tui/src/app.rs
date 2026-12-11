@@ -26,7 +26,7 @@ use crate::view;
 /// computer, if there is one; otherwise, or with an address, it logs in
 /// itself.
 #[derive(Parser, Debug)]
-#[command(version, about)]
+#[command(version = heimdall_core::VERSION, long_version = heimdall_core::BUILD_INFO, about)]
 struct Args {
     /// Your address, name@domain. Without one, the last address used.
     address: Option<String>,

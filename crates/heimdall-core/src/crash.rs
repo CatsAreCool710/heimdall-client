@@ -75,7 +75,7 @@ fn report(program: &str, info: &std::panic::PanicHookInfo<'_>) -> String {
     format!(
         "{message}\nat {place}\nthread: {}\n{program} {} on {} {}\n\nbacktrace:\n{}",
         thread.name().unwrap_or("unnamed"),
-        env!("CARGO_PKG_VERSION"),
+        crate::BUILD_INFO,
         std::env::consts::OS,
         std::env::consts::ARCH,
         Backtrace::force_capture()
