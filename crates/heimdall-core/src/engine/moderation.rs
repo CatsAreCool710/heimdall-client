@@ -157,6 +157,24 @@ pub enum Moderate {
     Show,
 }
 
+impl Moderate {
+    /// The least level on a channel's staff that may do this. Choosing
+    /// staff needs an admin, and an owner for anyone above a moderator.
+    pub fn needs(&self) -> Level {
+        match self {
+            Moderate::Show | Moderate::Kick(_) => Level::Moderator,
+            Moderate::TalkLimit(_)
+            | Moderate::Ban(_)
+            | Moderate::Unban(_)
+            | Moderate::History(_)
+            | Moderate::Quality(_)
+            | Moderate::Welcome(_)
+            | Moderate::Staff(..) => Level::Admin,
+            Moderate::MakePrivate | Moderate::MakePublic | Moderate::Close => Level::Owner,
+        }
+    }
+}
+
 impl<M: Mic, S: Speaker> Session<'_, M, S> {
     pub(super) fn channel_id(&self, channel: &str) -> String {
         self.channel_room(channel).id()
@@ -653,17 +671,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             self.say(format!("Only the staff of {channel} can do that."));
             return Vec::new();
         };
-        let needs = match &what {
-            Moderate::Show | Moderate::Kick(_) => Level::Moderator,
-            Moderate::TalkLimit(_)
-            | Moderate::Ban(_)
-            | Moderate::Unban(_)
-            | Moderate::History(_)
-            | Moderate::Quality(_)
-            | Moderate::Welcome(_)
-            | Moderate::Staff(..) => Level::Admin,
-            Moderate::MakePrivate | Moderate::MakePublic | Moderate::Close => Level::Owner,
-        };
+        let needs = what.needs();
         if mine < needs {
             self.say(format!(
                 "Only {} of {channel} can do that.",
@@ -920,6 +928,31 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     }
 
     fn show_rules(&mut self, channel: &str, id: &str) -> Vec<Out> {
+        let (_, summary) = self.rules_summary(channel, id);
+        self.say(summary);
+        Vec::new()
+    }
+
+    /// The staff of `channel`, as [`super::Event::ChannelStaff`], without saying
+    /// anything: for an app's channel settings.
+    pub(super) fn channel_staff(&mut self, channel: &str) -> Vec<Out> {
+        let id = self.channel_id(channel);
+        if !self.rooms.contains_key(&id) {
+            self.say(format!("{channel} is not in your channels."));
+            return Vec::new();
+        }
+        let (staff, summary) = self.rules_summary(channel, &id);
+        self.emit(super::Event::ChannelStaff {
+            channel: channel.to_string(),
+            staff,
+            summary,
+        });
+        Vec::new()
+    }
+
+    /// Who is on `channel`'s staff, at what level, and its rules in words,
+    /// as `channel info` says them.
+    fn rules_summary(&mut self, channel: &str, id: &str) -> (Vec<super::StaffMember>, String) {
         let info = self
             .rooms
             .get(id)
@@ -981,8 +1014,16 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             "Channels here keep at most {}.",
             super::describe_retention(&self.server_retention)
         ));
-        self.say(format!("{channel}: {}", parts.join(" ")));
-        Vec::new()
+        let mut staff: Vec<super::StaffMember> = admins
+            .iter()
+            .map(|a| super::StaffMember {
+                address: a.address.clone(),
+                name: self.display(&a.address),
+                level: a.level,
+            })
+            .collect();
+        staff.sort_by_key(|m| std::cmp::Reverse(m.level));
+        (staff, format!("{channel}: {}", parts.join(" ")))
     }
 }
 

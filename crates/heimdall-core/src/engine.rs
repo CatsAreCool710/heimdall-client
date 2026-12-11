@@ -428,6 +428,10 @@ pub enum Command {
     /// away (`None`). Only for programs built on the engine, such as
     /// bridges and voice models: the apps people use offer no way to ask.
     AskBot(Option<String>),
+    /// The staff of a channel and its rules, as
+    /// [`Event::ChannelStaff`], for an app's channel settings: nothing is
+    /// said.
+    ChannelStaff(String),
     /// As server staff, act on a channel named by its public name or by
     /// its room from [`Event::ServerChannels`].
     ServerChannel(ServerChannelAction, String),
@@ -664,7 +668,6 @@ impl ContactRequestInfo {
     }
 }
 
-/// From the engine to the UI.
 /// What server staff do to a channel ([`Command::ServerChannel`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServerChannelAction {
@@ -676,6 +679,16 @@ pub enum ServerChannelAction {
     Allow(String),
 }
 
+/// One of a channel's staff ([`Event::ChannelStaff`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaffMember {
+    pub address: String,
+    /// As the user knows them: a contact's name, or the address.
+    pub name: String,
+    pub level: heimdall_proto::moderation::Level,
+}
+
+/// From the engine to the UI.
 // A history item travels whole, as the apps keep it: boxing it would
 // change every app for a few bytes per event.
 #[allow(clippy::large_enum_variant)]
@@ -754,6 +767,13 @@ pub enum Event {
     },
     /// For server staff: the server's channels ([`AdminRequest::Channels`]).
     ServerChannels(Vec<heimdall_proto::ServerChannel>),
+    /// A channel's staff, owners first, and its rules in words as
+    /// `channel info` says them: answer to [`Command::ChannelStaff`].
+    ChannelStaff {
+        channel: String,
+        staff: Vec<StaffMember>,
+        summary: String,
+    },
     /// The server's name as its owners set it, if they did: at login and
     /// when it changes.
     ServerName(Option<String>),
@@ -6776,6 +6796,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             Command::PushUnsubscribe => self.push_unsubscribe(),
             Command::SetDisplayName(name) => self.set_display_name(name),
             Command::AskBot(about) => self.ask_bot(about),
+            Command::ChannelStaff(channel) => self.channel_staff(&channel),
             Command::ServerChannel(action, channel) => {
                 let channel = channel.trim();
                 let room = self
