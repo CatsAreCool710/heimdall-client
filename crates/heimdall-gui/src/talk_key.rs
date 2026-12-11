@@ -16,32 +16,33 @@ pub const DEFAULT: i32 = '`' as i32;
 pub fn check(code: i32) -> Result<String, &'static str> {
     let refuse = match code {
         WXK_INSERT | WXK_NUMPAD_INSERT | WXK_CAPITAL => {
-            Some("Insert and Caps Lock are kept for the screen reader.")
+            Some("Insert and Caps Lock are reserved for the screen reader.")
         }
         WXK_TAB | WXK_RETURN | WXK_NUMPAD_ENTER | WXK_SPACE | WXK_ESCAPE | WXK_LEFT | WXK_RIGHT
         | WXK_UP | WXK_DOWN | WXK_NUMPAD_LEFT | WXK_NUMPAD_RIGHT | WXK_NUMPAD_UP
         | WXK_NUMPAD_DOWN | WXK_NUMPAD_TAB | WXK_NUMPAD_SPACE => {
-            Some("That key moves around the app, so it cannot be the talk key.")
+            Some("That key moves around the app, so it cannot be the push-to-talk key.")
         }
         WXK_HOME | WXK_END | WXK_PAGEUP | WXK_PAGEDOWN | WXK_NUMPAD_HOME | WXK_NUMPAD_END
         | WXK_NUMPAD_PAGEUP | WXK_NUMPAD_PAGEDOWN => {
-            Some("That key moves around the list, so it cannot be the talk key.")
+            Some("That key moves around the list, so it cannot be the push-to-talk key.")
         }
         0x30..=0x39 | 0x41..=0x5A => Some(
-            "Letters and digits jump through the list as you type them, so they cannot be the talk key.",
+            "Letters and digits jump through the list as you type them, so they cannot be the push-to-talk key.",
         ),
-        WXK_F1 => Some("F1 is kept for the list of keys."),
-        WXK_F10 => Some("F10 is kept for the menu bar."),
+        WXK_F1 => Some("F1 is reserved for the list of keys."),
+        WXK_F10 => Some("F10 is reserved for the menu bar."),
         c if is_modifier(c) => {
-            Some("Shift, Control, Alt and Windows cannot be the talk key on their own.")
+            Some("Shift, Control, Alt and Windows cannot be the push-to-talk key on their own.")
         }
-        WXK_NUMLOCK | WXK_SCROLL => Some("Lock keys cannot be the talk key."),
+        WXK_NUMLOCK | WXK_SCROLL => Some("Lock keys cannot be the push-to-talk key."),
         _ => None,
     };
     if let Some(reason) = refuse {
         return Err(reason);
     }
-    name(code).ok_or("That key cannot be the talk key. Try another, such as a function key.")
+    name(code)
+        .ok_or("That key cannot be the push-to-talk key. Try another, such as a function key.")
 }
 
 /// What a key is called, for keys that can be the talk key.

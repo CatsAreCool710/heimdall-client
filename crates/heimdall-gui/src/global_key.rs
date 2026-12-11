@@ -89,7 +89,7 @@ fn key(code: i32) -> Option<(String, String)> {
 /// The global key for `code` pressed with `mods`, or why it cannot be.
 pub fn choose(code: i32, mods: Mods) -> Result<Chosen, &'static str> {
     if matches!(code, WXK_INSERT | WXK_NUMPAD_INSERT | WXK_CAPITAL) {
-        return Err("Insert and Caps Lock are kept for the screen reader.");
+        return Err("Insert and Caps Lock are reserved for the screen reader.");
     }
     if crate::talk_key::is_modifier(code) {
         return Err("Press a key with them, as in Control+Alt+T.");

@@ -8,12 +8,15 @@ use wxdragon::prelude::*;
 use crate::account::{button_row, cancel_button, field, finish};
 
 const SIGNUPS: [(SignupMode, &str); 3] = [
-    (SignupMode::Closed, "Closed: only admins make accounts"),
+    (
+        SignupMode::Closed,
+        "Closed: only admins create accounts (invites still work)",
+    ),
     (
         SignupMode::Approval,
-        "By approval: anyone may ask, an admin lets them in",
+        "By approval: anyone can ask, an admin approves",
     ),
-    (SignupMode::Open, "Open: anyone may sign up"),
+    (SignupMode::Open, "Open: anyone can sign up"),
 ];
 
 /// Who may make a kind of channel, as the choices read.
@@ -80,7 +83,7 @@ pub fn ask(parent: &Frame, now: &ServerSettings) -> Option<SettingsChange> {
         TextCtrlStyle::empty(),
     );
     name.set_value(now.name.as_deref().unwrap_or_default());
-    let signups = labelled(&dialog, &sizer, "Who may &sign up", |d| {
+    let signups = labelled(&dialog, &sizer, "Who can &sign up", |d| {
         Choice::builder(d)
             .with_choices(SIGNUPS.iter().map(|(_, l)| l.to_string()).collect())
             .with_selection(
@@ -99,7 +102,7 @@ pub fn ask(parent: &Frame, now: &ServerSettings) -> Option<SettingsChange> {
     let turn = labelled(
         &dialog,
         &sizer,
-        "&Longest turn anywhere on the server (channels may set shorter)",
+        "Talk time &limit (channels can set a shorter one)",
         |d| {
             Choice::builder(d)
                 .with_choices(
@@ -129,7 +132,7 @@ pub fn ask(parent: &Frame, now: &ServerSettings) -> Option<SettingsChange> {
     let text_count = number(
         &dialog,
         &sizer,
-        "Most text messages kept per &conversation",
+        "Maximum text messages per &conversation",
         h.text_count,
         0,
         heimdall_proto::MOST_TEXT_COUNT,
@@ -137,7 +140,7 @@ pub fn ask(parent: &Frame, now: &ServerSettings) -> Option<SettingsChange> {
     let voice_hours = number(
         &dialog,
         &sizer,
-        "Hours &voice turns are kept",
+        "Hours &voice messages are kept",
         h.voice_hours,
         0,
         heimdall_proto::MOST_VOICE_HOURS,
@@ -145,20 +148,20 @@ pub fn ask(parent: &Frame, now: &ServerSettings) -> Option<SettingsChange> {
     let voice_count = number(
         &dialog,
         &sizer,
-        "Most voice t&urns kept per conversation",
+        "Maximum voice messa&ges per conversation",
         h.voice_count,
         0,
         heimdall_proto::MOST_VOICE_COUNT,
     );
     let members = CheckBox::builder(&dialog)
-        .with_label("Every &member may invite people")
+        .with_label("Any &member can create invites")
         .build();
     members.set_value(now.invites.members);
     sizer.add(&members, 0, SizerFlag::All, gap);
     let invite_days = number(
         &dialog,
         &sizer,
-        "&Days an invitation lasts",
+        "&Days an invite lasts",
         now.invites.days,
         1,
         heimdall_proto::MAX_INVITE_DAYS,
@@ -166,7 +169,7 @@ pub fn ask(parent: &Frame, now: &ServerSettings) -> Option<SettingsChange> {
     let per_member = number(
         &dialog,
         &sizer,
-        "&Invitations waiting per member, at most",
+        "Unused &invites per member, at most",
         now.invites.per_member,
         0,
         1000,
@@ -174,7 +177,7 @@ pub fn ask(parent: &Frame, now: &ServerSettings) -> Option<SettingsChange> {
     let announcement_days = number(
         &dialog,
         &sizer,
-        "Days an &announcement waits for those away",
+        "Days &announcements are kept for offline people",
         now.announcement_days,
         1,
         365,
@@ -188,12 +191,12 @@ pub fn ask(parent: &Frame, now: &ServerSettings) -> Option<SettingsChange> {
                 .build()
         })
     };
-    let public = makers("Who may make &public channels", rules.public);
-    let private = makers("Who may make invite-&only channels", rules.private);
+    let public = makers("Who can create &public channels", rules.public);
+    let private = makers("Who can create invite-&only channels", rules.private);
     let per_account = number(
         &dialog,
         &sizer,
-        "Most c&hannels one account may make (0 for no limit; staff have none)",
+        "Most c&hannels one account can create (0 for no limit; staff have none)",
         rules.per_account,
         0,
         heimdall_proto::MOST_CHANNEL_LIMIT,
@@ -209,7 +212,7 @@ pub fn ask(parent: &Frame, now: &ServerSettings) -> Option<SettingsChange> {
     let auto_join = labelled(
         &dialog,
         &sizer,
-        "Channels everyone &joins, one a line (optional; each joins once and may leave)",
+        "Channels everyone &joins, one per line (optional; each joins once and can leave)",
         |d| {
             TextCtrl::builder(d)
                 .with_style(TextCtrlStyle::MultiLine)

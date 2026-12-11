@@ -46,18 +46,18 @@ pub fn ask(parent: &Frame, contacts: &[String]) -> Option<NewChannel> {
         "&Who can join",
         &[
             "Anyone on the server: they find it by its name",
-            "Only people its members invite: the server does not know its name",
+            "Only people with an invite: the server does not know its name",
         ],
     );
     let turns: Vec<&str> = TURNS.iter().map(|(l, _)| *l).collect();
-    let turn = choice(&dialog, &sizer, "&Longest turn", &turns);
+    let turn = choice(&dialog, &sizer, "&Talk time limit", &turns);
     let presets = crate::retention_presets();
     let mut kept: Vec<&str> = vec!["The server's default"];
     kept.extend(presets.iter().map(|(l, _)| *l));
     let history = choice(
         &dialog,
         &sizer,
-        "&History the server keeps for those who miss it",
+        "&History kept on the server for offline members",
         &kept,
     );
     let welcome = field(

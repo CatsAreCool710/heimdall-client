@@ -107,13 +107,10 @@ pub(crate) fn new_password_problem(new: &str, again: &str) -> Option<(bool, &'st
     } else if heimdall_core::check_new_password(new).is_err() {
         Some((
             false,
-            "A password needs 8 to 256 characters. A long phrase is best.",
+            "A password needs 8 to 256 characters. A long phrase works best.",
         ))
     } else if new != again {
-        Some((
-            true,
-            "The two passwords are not the same. Type the password again.",
-        ))
+        Some((true, "The passwords do not match. Type the password again."))
     } else {
         None
     }
@@ -150,7 +147,7 @@ pub(crate) fn check_signup(form: &SignupForm) -> Result<Signup, (SignupField, &'
             None => {
                 return Err((
                     SignupField::Invite,
-                    "That is not an invitation code. Paste the whole code or link you were given, or leave it empty.",
+                    "That is not an invite code. Paste the whole code or link you were given, or leave it empty.",
                 ));
             }
         }
@@ -164,7 +161,7 @@ pub(crate) fn signup_field(reason: &str) -> SignupField {
     let r = reason.to_lowercase();
     if r.contains("password") {
         SignupField::Password
-    } else if r.contains("invitation") || r.contains("sign-ups are closed") {
+    } else if r.contains("invit") || r.contains("sign-ups are closed") {
         SignupField::Invite
     } else {
         SignupField::Address
@@ -199,7 +196,7 @@ pub(crate) fn invite_counts(people: &str, days: &str) -> Result<Counts, (bool, &
     let days = number(days).map_err(|()| {
         (
             true,
-            "How many days is a number, such as 30, or empty for the server's usual time.",
+            "How many days is a number, such as 30, or empty for the server's default.",
         )
     })?;
     Ok((people, days))
@@ -214,7 +211,7 @@ pub(crate) fn invite_made_text(invite: &InviteInfo) -> String {
         format!("{} people", invite.uses_left)
     };
     format!(
-        "Made invitation {}: it lets {people} sign up, until {}. Give them the link, or the code with this server's address. They are in the boxes below, and are shown only now.",
+        "Created invite {}: {people} can sign up until {}. Give them the link, or the code with this server's address. They are in the boxes below, and are shown only now.",
         invite.id,
         heimdall_core::history::when(invite.expires_at)
     )
@@ -342,9 +339,9 @@ pub(crate) fn finish(dialog: &Dialog, sizer: BoxSizer) {
 pub(crate) fn open_link(app: &Shared, text: &str, from_system: bool) {
     let Some(link) = links::parse_link(text) else {
         let why = if links::holds_secret_link(text) {
-            "That Heimdall link is not whole, or this version does not know it; ignored it."
+            "That Heimdall link is incomplete or not supported by this version, so it was ignored."
         } else {
-            "That is not a Heimdall link; ignored it."
+            "That is not a Heimdall link, so it was ignored."
         };
         app.borrow_mut().say(why);
         return;
@@ -365,13 +362,13 @@ fn invite_link(app: &Shared, invite: InviteLink) {
     };
     if logged_in {
         let question = format!(
-            "This is an invitation to sign up on {}: it makes a new account, and is not needed for {address}.\n\n\
-Log out of {address} and create a new account with it? This computer keeps its login as {address}.",
+            "This is an invite to sign up on {}: it creates a new account, and is not needed for {address}.\n\n\
+Log out of {address} and create a new account with it? This computer keeps its saved login as {address}.",
             invite.domain
         );
-        if !confirm(&frame, &question, "Invitation") {
+        if !confirm(&frame, &question, "Invite") {
             app.borrow_mut().say(&format!(
-                "Did not use the invitation to sign up on {}. To pass it on, give the link to the person it is for.",
+                "Did not use the invite to sign up on {}. To pass it on, give the link to the person it is for.",
                 invite.domain
             ));
             return;
@@ -385,14 +382,14 @@ Log out of {address} and create a new account with it? This computer keeps its l
         ..SignupForm::default()
     };
     let opened = format!(
-        "An invitation to sign up on {}. Type the name you want, and a password.",
+        "An invite to sign up on {}. Type the name you want, and a password.",
         invite.domain
     );
     signup_dialog(app, form, Some((SignupField::Address, opened)));
 }
 
-/// A channel link: added at once if pasted while logged in, after asking
-/// if the system opened it, or kept until logged in.
+/// A channel link: joined at once if pasted while logged in, after asking
+/// if the system opened it, or saved until logged in.
 fn channel_link(app: &Shared, channel: &ChannelLink, from_system: bool) {
     let what = HeimdallLink::Channel(channel.clone()).describe();
     let (frame, logged_in) = {
@@ -403,7 +400,7 @@ fn channel_link(app: &Shared, channel: &ChannelLink, from_system: bool) {
         let mut a = app.borrow_mut();
         a.pending_link = Some(channel.to_string());
         a.status_line(&format!(
-            "Got {what}. The channel is added once you are logged in."
+            "Got {what}. You will join the channel once you are logged in."
         ));
         return;
     }
@@ -411,11 +408,11 @@ fn channel_link(app: &Shared, channel: &ChannelLink, from_system: bool) {
     if from_system
         && !confirm(
             &frame,
-            &format!("Add {}? You got {what}.", channel.name),
+            &format!("Join {}? From {what}.", channel.name),
             "Channel link",
         )
     {
-        app.borrow_mut().say("Did not add the channel.");
+        app.borrow_mut().say("Did not join the channel.");
         return;
     }
     app.borrow().send(Command::JoinLink(channel.to_string()));
@@ -455,7 +452,7 @@ pub(crate) fn signup_dialog(
     text(
         &dialog,
         &sizer,
-        "Make a new account on a Heimdall server. Some servers let anyone sign up, some have an admin approve each new account, and some need an invitation.",
+        "Create a new account on a Heimdall server. Some servers let anyone sign up, some have an admin approve each new account, and some need an invite.",
     );
     let address = field(
         &dialog,
@@ -464,17 +461,22 @@ pub(crate) fn signup_dialog(
         TextCtrlStyle::empty(),
     );
     let password = field(&dialog, &sizer, "&Password", TextCtrlStyle::Password);
-    let again = field(&dialog, &sizer, "Password a&gain", TextCtrlStyle::Password);
+    let again = field(
+        &dialog,
+        &sizer,
+        "Confirm pass&word",
+        TextCtrlStyle::Password,
+    );
     let invite = field(
         &dialog,
         &sizer,
-        "&Invitation code or link, if you have one",
+        "&Invite code or link (optional)",
         TextCtrlStyle::empty(),
     );
     let note = field(
         &dialog,
         &sizer,
-        "&Note to the server's admins, if they approve new accounts",
+        "&Note to the admins (if sign-ups need approval)",
         TextCtrlStyle::empty(),
     );
     let server = field(
@@ -543,7 +545,7 @@ pub(crate) fn signup_dialog(
                     tell(
                         &app,
                         format!(
-                            "Filled in the invitation to sign up on {}. Type the name you want; the address ends in @{}.",
+                            "Filled in the invite to sign up on {}. Type the name you want; the address ends in @{}.",
                             link.domain, link.domain
                         ),
                         true,
@@ -558,13 +560,13 @@ pub(crate) fn signup_dialog(
                     with_app(&app, move |a| a.pending_link = Some(channel.to_string()));
                     tell(
                         &app,
-                        format!("Got {what}. The channel is added once you are logged in."),
+                        format!("Got {what}. You will join the channel once you are logged in."),
                         false,
                     );
                 }
                 None => tell(
                     &app,
-                    "That Heimdall link is not whole, or this version does not know it; took it out.",
+                    "That Heimdall link is incomplete or not supported by this version, so it was removed.",
                     false,
                 ),
             }
@@ -778,7 +780,7 @@ fn choose_browser_way(frame: &Frame, address: &str) -> Option<bool> {
         &dialog,
         &sizer,
         &format!(
-            "Log in as {address} on the server's web page, with your password or a passkey. The browser on this computer comes back to Heimdall by itself. Or Heimdall shows a short code, to approve on another device, such as your phone."
+            "Log in as {address} on the server's web page, with your password or a passkey. The browser on this computer then returns you to Heimdall. Or Heimdall shows a short code, to approve on another device, such as your phone."
         ),
     );
     let row = button_row(&dialog, &sizer);
@@ -846,7 +848,7 @@ fn browser_waiting(
                 &dialog,
                 &sizer,
                 &format!(
-                    "{first} Log in there as {address} and allow Heimdall. The browser then comes back here, and Heimdall logs in by itself."
+                    "{first} Log in there as {address} and allow Heimdall. The browser then returns you here, and Heimdall logs in automatically."
                 ),
             );
             let (page, copy) = copy_field(&dialog, &sizer, "Login page &address", "&Copy address");
@@ -863,7 +865,7 @@ fn browser_waiting(
                 &dialog,
                 &sizer,
                 &format!(
-                    "On any device, such as your phone, open the address below. Log in there as {address}, with your password or a passkey, and type the code. Heimdall logs in by itself once it is approved. The code works for {minutes} minutes."
+                    "On any device, such as your phone, open the address below. Log in there as {address}, with your password or a passkey, and type the code. Heimdall logs in automatically once it is approved. The code works for {minutes} minutes."
                 ),
             );
             let (page, copy) = copy_field(&dialog, &sizer, "&Address to open", "Copy a&ddress");
@@ -931,7 +933,7 @@ fn browser_answered(app: &Shared, try_no: u64, token: anyhow::Result<Hidden>) {
             // Given up already, or not shown yet (it failed at once).
             if BROWSER_TRY.with(Cell::get) == try_no
                 && let Err(e) = token
-                && !e.to_string().contains("cancelled")
+                && !e.to_string().contains("cancel")
             {
                 browser_failed(app, &e);
             }
@@ -1021,11 +1023,11 @@ pub(crate) fn second_factor_dialog(app: &Shared, totp: bool, problem: Option<Str
     }
     let mut intro = problem.map(|p| format!("{p}\n\n")).unwrap_or_default();
     intro.push_str(if totp {
-        "Your account asks for a second factor. Type the 6-digit code your authenticator app shows now, or one of your backup codes."
+        "Two-step verification is on. Type the 6-digit code your authenticator app shows now, or one of your backup codes."
     } else {
-        "Your account asks for a second factor. Type one of your backup codes. To use a passkey instead, cancel and choose Log in with your browser."
+        "Two-step verification is on. Type one of your backup codes. To use a passkey instead, cancel and choose Log in with your browser."
     });
-    let code = ask_code(app, "Second factor", &intro, "&Code", "&Log in");
+    let code = ask_code(app, "Two-step verification", &intro, "&Code", "&Log in");
     let a = app.borrow();
     match code {
         Some(code) => a.send(Command::SecondFactor(code.into())),
@@ -1061,7 +1063,7 @@ pub(crate) fn describe_security(status: &SecurityStatus) -> String {
     if status.second_factor() {
         lines.push(format!("Backup codes left: {}.", status.backup_codes_left));
     } else {
-        lines.push("Your password alone logs you in.".into());
+        lines.push("Two-step verification is off: your password alone logs you in.".into());
     }
     lines.join("\n")
 }
@@ -1082,16 +1084,16 @@ pub(crate) fn security_dialog(app: &Shared) {
     text(
         &dialog,
         &sizer,
-        "A second factor makes logging in ask for more than your password: a code from an authenticator app, or a passkey. Backup codes get you in if you lose them.",
+        "Two-step verification asks for more than your password when you log in: a code from an authenticator app, or a passkey. Backup codes get you in if you lose them.",
     );
     let border = dialog.from_dip_int(crate::GAP);
     let summary = field(
         &dialog,
         &sizer,
-        "&What is on",
+        "&Status",
         TextCtrlStyle::MultiLine | TextCtrlStyle::ReadOnly,
     );
-    summary.change_value("Asking the server...");
+    summary.change_value("Loading...");
     let label = StaticText::builder(&dialog).with_label("&Passkeys").build();
     sizer.add(
         &label,
@@ -1159,7 +1161,7 @@ pub(crate) fn security_dialog(app: &Shared) {
         add.on_click(move |_| match engine::account_page(&server) {
             Some(page) if webbrowser::open(&page).is_ok() => tell(
                 &app,
-                "Your account page is open in the browser: add the passkey there, then choose Refresh here by opening this dialog again.",
+                "Your account page is open in the browser: add the passkey there, then open this dialog again to see it.",
                 false,
             ),
             _ => tell(&app, "The browser did not open.", false),
@@ -1189,9 +1191,9 @@ pub(crate) fn security_dialog(app: &Shared) {
             if let Some(code) = ask_code(
                 &app,
                 "New backup codes",
-                "New backup codes replace the old ones. Type a code from your authenticator app, or a backup code, to make them.",
+                "New backup codes replace the old ones. Type a code from your authenticator app, or a backup code, to create them.",
                 "&Code",
-                "&Make new codes",
+                "C&reate new codes",
             ) {
                 security(&app, SecurityRequest::NewBackupCodes { code });
             }
@@ -1203,7 +1205,7 @@ pub(crate) fn security_dialog(app: &Shared) {
             if let Some(code) = ask_code(
                 &app,
                 "Approve a browser's login",
-                "A browser logging in with \"Log in with the app\" shows a code. Type it here to log that browser in as you. Only do this for a browser you are using yourself.",
+                "A browser logging in with \"Log in with the app\" shows a code. Type it here to log that browser in to your account. Only do this for a browser you are using yourself.",
                 "&Code the browser shows",
                 "&Approve",
             ) {
@@ -1252,7 +1254,9 @@ pub(crate) fn security_came(app: &Shared, event: SecurityEvent) {
         }
         SecurityEvent::TotpSetup { secret, uri } => totp_setup_dialog(app, &secret, &uri),
         SecurityEvent::BackupCodes { codes } => backup_codes_dialog(app, &codes),
-        SecurityEvent::BrowserApproved => tell(app, "The browser is logged in as you.", false),
+        SecurityEvent::BrowserApproved => {
+            tell(app, "The browser is logged in to your account.", false)
+        }
     }
 }
 
@@ -1265,14 +1269,14 @@ fn totp_setup_dialog(app: &Shared, secret: &str, uri: &str) {
     text(
         &dialog,
         &sizer,
-        "In your authenticator app, add an account by typing in this secret (time-based, 6 digits, every 30 seconds), or by opening the link with it. Then type the code it shows. Nothing changes until you do.",
+        "In your authenticator app, add an account by entering this setup key (time-based, 6 digits, every 30 seconds), or by opening the setup link with it. Then type the code it shows. Nothing changes until you do.",
     );
-    let (secret_box, copy) = copy_field(&dialog, &sizer, "&Secret", "&Copy secret");
+    let (secret_box, copy) = copy_field(&dialog, &sizer, "Setup &key", "&Copy key");
     secret_box.change_value(secret);
-    copy_on_click(app, secret_box, copy, "secret");
-    let (link_box, copy) = copy_field(&dialog, &sizer, "&Link for the app", "Copy l&ink");
+    copy_on_click(app, secret_box, copy, "setup key");
+    let (link_box, copy) = copy_field(&dialog, &sizer, "Setup &link", "Copy l&ink");
     link_box.change_value(uri);
-    copy_on_click(app, link_box, copy, "link");
+    copy_on_click(app, link_box, copy, "setup link");
     let code = field(
         &dialog,
         &sizer,
@@ -1331,7 +1335,7 @@ pub(crate) fn recovery_key_dialog(app: &Shared, words: &Hidden) {
     text(
         &dialog,
         &sizer,
-        "They are not shown again. To make new ones, choose File, Make a new recovery key.",
+        "It is not shown again. To create a new one, choose File, Account, Keys and devices, Create a new recovery key.",
     );
     let row = button_row(&dialog, &sizer);
     let copy = button(&dialog, &row, "&Copy to clipboard");
@@ -1420,7 +1424,7 @@ pub(crate) fn change_password_dialog(app: &Shared) {
     let again = field(
         &dialog,
         &sizer,
-        "New password a&gain",
+        "Confirm new pass&word",
         TextCtrlStyle::Password,
     );
     let row = button_row(&dialog, &sizer);
@@ -1521,9 +1525,9 @@ impl App {
         let count = view.devices.len();
         if first {
             self.say(&match count {
-                0 => "No device stays logged in as you.".to_string(),
-                1 => "1 device stays logged in as you.".to_string(),
-                n => format!("{n} devices stay logged in as you."),
+                0 => "No devices are logged in.".to_string(),
+                1 => "1 device is logged in.".to_string(),
+                n => format!("{n} devices are logged in."),
             });
         }
     }
@@ -1545,7 +1549,7 @@ pub(crate) fn devices_dialog(app: &Shared) {
     text(
         &dialog,
         &sizer,
-        "The devices and browsers that stay logged in as you. Forgetting one logs it out: it has to log in, and be linked, again. To log this one out, use Log out.",
+        "Devices and browsers logged in to your account. Logging one out means it must log in and be linked again. To log this one out, use File, Log out.",
     );
     let border = dialog.from_dip_int(crate::GAP);
     let label = StaticText::builder(&dialog).with_label("&Devices").build();
@@ -1560,7 +1564,7 @@ pub(crate) fn devices_dialog(app: &Shared) {
         .build();
     sizer.add(&list, 1, SizerFlag::Expand | SizerFlag::All, border);
     let row = button_row(&dialog, &sizer);
-    let forget = button(&dialog, &row, "&Forget device...");
+    let forget = button(&dialog, &row, "&Log out device...");
     forget.enable(false);
     let refresh = button(&dialog, &row, "&Refresh");
     cancel_button(&dialog, &row, "Close");
@@ -1593,16 +1597,16 @@ pub(crate) fn devices_dialog(app: &Shared) {
             let Some(device) = device.filter(|d| !d.this_device) else {
                 tell(
                     &app,
-                    "Select another device to forget. To log this one out, use Log out.",
+                    "Select another device to log out. To log this one out, use File, Log out.",
                     false,
                 );
                 return;
             };
             let question = format!(
-                "Forget {}? It is logged out, and has to log in, and be linked, again to be used.",
+                "Log out {}? It must log in and be linked again to be used.",
                 device.name
             );
-            if confirm(&dialog, &question, "Forget device") {
+            if confirm(&dialog, &question, "Log out device") {
                 app.borrow().send_msg(ClientMessage::ForgetDevice {
                     device: Some(device.id),
                 });
@@ -1663,11 +1667,11 @@ impl App {
             }
             // Made some other way, such as by a script: the code and link
             // are its to pass on, and are not shown here.
-            None => self.say(&format!("Made invitation {}.", invite.id)),
+            None => self.say(&format!("Created invite {}.", invite.id)),
         }
     }
 
-    /// The invitations waiting, for the dialog if it is open.
+    /// The unused invites, for the dialog if it is open.
     pub(crate) fn invites_came(&mut self, invites: Vec<InviteInfo>) {
         let Some(view) = &mut self.invites_view else {
             return;
@@ -1675,7 +1679,7 @@ impl App {
         let keep = view.selected().map(|i| i.id);
         view.list.clear();
         if invites.is_empty() {
-            view.list.append("No invitations are waiting.");
+            view.list.append("No unused invites.");
         }
         for i in &invites {
             view.list.append(&engine::describe_invite(i));
@@ -1710,9 +1714,9 @@ pub(crate) fn invite_dialog(app: &Shared) {
         &dialog,
         &sizer,
         if admin {
-            "An invitation lets people make an account on this server, even when sign-ups are closed or need approval. Leave the boxes empty for one person and the server's usual time."
+            "An invite lets people create an account on this server, even when sign-ups are closed or need approval. Leave the boxes empty for one person and the server's default time."
         } else {
-            "An invitation lets one person make an account on this server, even when sign-ups are closed or need approval. The server decides whether members may make them."
+            "An invite lets one person create an account on this server, even when sign-ups are closed or need approval. The server decides whether members can create them."
         },
     );
     let counts = admin.then(|| {
@@ -1727,14 +1731,14 @@ pub(crate) fn invite_dialog(app: &Shared) {
         )
     });
     let row = button_row(&dialog, &sizer);
-    let make = button(&dialog, &row, "&Make an invitation");
+    let make = button(&dialog, &row, "&Create invite");
     make.set_default();
     let status = text(&dialog, &sizer, "");
-    let (link, copy_link) = copy_field(&dialog, &sizer, "Invitation &link", "Copy li&nk");
-    let (code, copy_code) = copy_field(&dialog, &sizer, "Invitation c&ode", "Cop&y code");
+    let (link, copy_link) = copy_field(&dialog, &sizer, "Invite &link", "Copy li&nk");
+    let (code, copy_code) = copy_field(&dialog, &sizer, "Invite c&ode", "Cop&y code");
     let border = dialog.from_dip_int(crate::GAP);
     let label = StaticText::builder(&dialog)
-        .with_label("&Waiting invitations")
+        .with_label("&Unused invites")
         .build();
     sizer.add(
         &label,
@@ -1747,11 +1751,11 @@ pub(crate) fn invite_dialog(app: &Shared) {
         .build();
     sizer.add(&list, 1, SizerFlag::Expand | SizerFlag::All, border);
     let row = button_row(&dialog, &sizer);
-    let withdraw = button(&dialog, &row, "W&ithdraw...");
+    let withdraw = button(&dialog, &row, "&Revoke...");
     cancel_button(&dialog, &row, "Close");
     finish(&dialog, sizer);
-    copy_on_click(app, link, copy_link, "invitation link");
-    copy_on_click(app, code, copy_code, "invitation code");
+    copy_on_click(app, link, copy_link, "invite link");
+    copy_on_click(app, code, copy_code, "invite code");
 
     app.borrow_mut().invites_view = Some(InvitesView {
         link,
@@ -1795,14 +1799,14 @@ pub(crate) fn invite_dialog(app: &Shared) {
                 .as_ref()
                 .and_then(|v| v.selected().cloned());
             let Some(invite) = invite else {
-                tell(&app, "Select an invitation to withdraw first.", false);
+                tell(&app, "Select an invite to revoke first.", false);
                 return;
             };
             let question = format!(
-                "Withdraw invitation {}? It stops working, and nobody else can sign up with it.",
+                "Revoke invite {}? It stops working, and nobody else can sign up with it.",
                 invite.id
             );
-            if confirm(&dialog, &question, "Withdraw invitation") {
+            if confirm(&dialog, &question, "Revoke invite") {
                 app.borrow().send_msg(ClientMessage::Invite {
                     request: InviteRequest::Revoke { id: invite.id },
                 });
@@ -1833,7 +1837,7 @@ pub(crate) fn phone_login(app: &Shared) {
     }
     app.borrow_mut().phone_login_asked = true;
     app.borrow().send_msg(ClientMessage::LoginLink);
-    tell(app, "Asking the server for a login link.", false);
+    tell(app, "Getting a login link.", false);
 }
 
 /// A QR code of `text`, as a bitmap, for a phone's camera.
@@ -1878,14 +1882,14 @@ pub(crate) fn phone_login_dialog(app: &Shared, link: Hidden, seconds: u32) {
             text(
                 &dialog,
                 &sizer,
-                "The QR code could not be made; copy the link instead.",
+                "The QR code could not be created; copy the link instead.",
             );
         }
     }
     let (boxed, copy) = copy_field(
         &dialog,
         &sizer,
-        "The &link, to send to your phone yourself",
+        "Login &link, to send to your phone",
         "&Copy link",
     );
     boxed.change_value(link.expose());
@@ -2027,6 +2031,14 @@ mod tests {
                 "sign-ups are closed on this server; ask an admin for an account or an invitation",
                 SignupField::Invite,
             ),
+            (
+                "That invite is not valid: it was used up, revoked or has expired.",
+                SignupField::Invite,
+            ),
+            (
+                "sign-ups are closed on this server; ask an admin for an account or an invite",
+                SignupField::Invite,
+            ),
             ("The username kim is taken", SignupField::Address),
             (
                 "too many attempts; wait a minute and try again",
@@ -2062,7 +2074,7 @@ mod tests {
         };
         let said = invite_made_text(&invite);
         assert!(
-            said.starts_with("Made invitation 3: it lets one person sign up"),
+            said.starts_with("Created invite 3: one person can sign up"),
             "{said}"
         );
         let five = InviteInfo {

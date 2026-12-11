@@ -236,7 +236,7 @@ pub(crate) fn account_dialog(app: &Shared) {
         "Account",
         &[
             "Profile",
-            "Invitations",
+            "Invites",
             "Security",
             "Keys and devices",
             "Lists",
@@ -244,7 +244,7 @@ pub(crate) fn account_dialog(app: &Shared) {
     );
     paged.text(
         0,
-        "Your display name and status message are sealed with your profile key, which only your contacts and the members of your conversations have: the server sees only your address.",
+        "Your display name and status message are encrypted with your profile key, which only your contacts and the members of your conversations have: the server sees only your address.",
     );
     let display = paged.field(0, "&Display name", &name);
     let status_names: Vec<&str> = AVAILABILITIES
@@ -261,14 +261,14 @@ pub(crate) fn account_dialog(app: &Shared) {
 
     let auto = paged.check(
         1,
-        "&Join invitations from verified contacts at once",
+        "&Auto-join channels when a verified contact invites you",
         auto_join,
     );
     paged.text(
         1,
-        "Otherwise every invitation waits in Conversations, Invitations, for you to join or decline it.",
+        "Otherwise each invite waits in Conversations, Invites and requests, for you to join or decline it.",
     );
-    paged.command(1, "Invitations &waiting...", app, crate::ID_INVITATIONS);
+    paged.command(1, "Invites &waiting...", app, crate::ID_INVITATIONS);
 
     paged.command(2, "Change pass&word...", app, crate::ID_CHANGE_PASSWORD);
     paged.command(
@@ -283,7 +283,7 @@ pub(crate) fn account_dialog(app: &Shared) {
 
     paged.command(3, "De&vices...", app, crate::ID_DEVICES);
     paged.command(3, "&Link a device...", app, crate::ID_LINK_DEVICE);
-    paged.command(3, "Make a new &recovery key...", app, crate::ID_RECOVERY);
+    paged.command(3, "Create a new &recovery key...", app, crate::ID_RECOVERY);
     paged.command(
         3,
         "C&hange keys and unlink other devices...",
@@ -297,7 +297,7 @@ pub(crate) fn account_dialog(app: &Shared) {
     let sort_names: Vec<&str> = sort_names.iter().map(String::as_str).collect();
     let sort = paged.choice(
         4,
-        "&Sort the conversation lists",
+        "&Sort conversations",
         &sort_names,
         SortOrder::ALL
             .iter()
@@ -406,28 +406,28 @@ pub(crate) fn settings_dialog(app: &Shared) {
             "Window",
         ],
     );
-    paged.command(0, "&Talk key...", app, crate::ID_TALK_KEY);
+    paged.command(0, "&Push-to-talk key...", app, crate::ID_TALK_KEY);
     let modes = [
-        "Hold it to talk; tap it twice quickly to keep talking until the next press",
-        "Press it to start talking, and again to stop",
+        "Hold to talk; double-tap to lock talking on until the next press",
+        "Press to start talking, press again to stop",
     ];
     let mode = paged.choice(
         0,
-        "&When the talk key is pressed",
+        "Push-to-talk key &mode",
         &modes,
         usize::from(talk_mode == crate::talk_key::Mode::Toggle),
     );
     paged.text(
         0,
         &match global {
-            Some(name) => format!("Global talk key: {name}. It talks from any app, with Heimdall in the background too."),
-            None => "No global talk key: the talk key works only in Heimdall's window.".to_string(),
+            Some(name) => format!("Global push-to-talk key: {name}. It talks from any app, with Heimdall in the background too."),
+            None => "No global push-to-talk key: the push-to-talk key works only in Heimdall's window.".to_string(),
         },
     );
-    paged.command(0, "&Global talk key...", app, crate::ID_GLOBAL_KEY);
+    paged.command(0, "&Global push-to-talk key...", app, crate::ID_GLOBAL_KEY);
     let listeners = paged.check(
         0,
-        "Say &who can hear when I talk, as in To Testers, 4 can hear",
+        "Announce &who can hear when I talk, as in To Testers, 4 can hear",
         say_listeners,
     );
 
@@ -436,7 +436,7 @@ pub(crate) fn settings_dialog(app: &Shared) {
         "&Speak announcements through the screen reader (Ctrl+Shift+S)",
         speak,
     );
-    let read = paged.check(4, "&Read messages out as they come", read);
+    let read = paged.check(4, "&Read messages aloud as they arrive", read);
     let notify_now = app.borrow().notifications;
     let notify = paged.check(
         5,
@@ -445,7 +445,7 @@ pub(crate) fn settings_dialog(app: &Shared) {
     );
     paged.text(
         5,
-        "They come for messages, reactions to your messages, nudges, contact requests and invitations: never for a muted conversation, nor while your status is busy.",
+        "For messages, reactions to your messages, nudges, contact requests and invites. Never for conversations with notifications muted, or while your status is Busy.",
     );
     paged.text(
         4,
@@ -457,7 +457,7 @@ pub(crate) fn settings_dialog(app: &Shared) {
 
     paged.text(
         6,
-        "How much this computer keeps of your conversations. Older items go first when a limit is reached.",
+        "How much this computer saves of your conversations. Older items go first when a limit is reached.",
     );
     let texts = paged.number(
         6,
@@ -467,7 +467,7 @@ pub(crate) fn settings_dialog(app: &Shared) {
     );
     let turns = paged.number(
         6,
-        "Most voice &turns per conversation",
+        "Most &voice messages per conversation",
         limits.turns,
         100_000,
     );
@@ -522,7 +522,7 @@ pub(crate) fn settings_dialog(app: &Shared) {
             ),
             paged.check(
                 10,
-                "&Minimising puts Heimdall in the notification area",
+                "&Minimizing puts Heimdall in the notification area",
                 tray.minimize,
             ),
             paged.check(
@@ -659,7 +659,7 @@ fn volume_choice(paged: &Paged, i: usize, label: &str, now: u16, most: u16) -> (
         .iter()
         .map(|v| {
             if *v == 100 {
-                "100% (as it comes)".to_string()
+                "100% (unchanged)".to_string()
             } else {
                 format!("{v}%")
             }
@@ -671,7 +671,7 @@ fn volume_choice(paged: &Paged, i: usize, label: &str, now: u16, most: u16) -> (
 }
 
 /// Settings, Input and Output: the microphone and what it goes through,
-/// hands-free and quality on `input`; the speakers, volume, deafening,
+/// voice activity and quality on `input`; the speakers, volume, deafening,
 /// duplex and other voices on `output`.
 fn audio_page(paged: &Paged, input: usize, output: usize) -> AudioChoices {
     let now = heimdall_core::audio_settings::get();
@@ -713,14 +713,10 @@ fn audio_page(paged: &Paged, input: usize, output: usize) -> AudioChoices {
         now.output_volume,
         heimdall_core::audio_settings::MAX_OUTPUT_VOLUME,
     );
-    let deafen = paged.check(
-        output,
-        "&Deafen: nobody's voice plays until this is off (Ctrl+Shift+D)",
-        now.deafened,
-    );
+    let deafen = paged.check(output, "&Deafen: hear no one (Ctrl+Shift+D)", now.deafened);
     let when_too_slow = paged.choice(
         input,
-        "When this device cannot &keep up with that processing",
+        "If this device is too slo&w for these effects",
         &WhenTooSlow::ALL.map(WhenTooSlow::describe),
         WhenTooSlow::ALL
             .iter()
@@ -729,12 +725,12 @@ fn audio_page(paged: &Paged, input: usize, output: usize) -> AudioChoices {
     );
     let vox = paged.check(
         input,
-        "&Hands-free (VOX): talk when I speak, with no key (Ctrl+Shift+H)",
+        "Voice &activity: talk when I speak, with no key (Ctrl+Shift+H)",
         now.vox,
     );
     let vox_sensitivity = paged.choice(
         input,
-        "Hands-free &sensitivity",
+        "Voice activity &sensitivity",
         &VoxSensitivity::ALL.map(VoxSensitivity::describe),
         VoxSensitivity::ALL
             .iter()
@@ -748,7 +744,7 @@ fn audio_page(paged: &Paged, input: usize, output: usize) -> AudioChoices {
     let hangs: Vec<&str> = hangs.iter().map(String::as_str).collect();
     let vox_hang = paged.choice(
         input,
-        "Hands-free ends your turn &after you stop for",
+        "Stop &talking after silence of",
         &hangs,
         heimdall_core::audio_settings::VOX_HANGS
             .iter()
@@ -757,7 +753,7 @@ fn audio_page(paged: &Paged, input: usize, output: usize) -> AudioChoices {
     );
     let noise = paged.choice(
         input,
-        "&Noise suppression, taking background noise out of your microphone",
+        "&Noise suppression: removes background noise from your microphone",
         &NoiseSuppression::ALL.map(NoiseSuppression::describe),
         NoiseSuppression::ALL
             .iter()
@@ -766,17 +762,17 @@ fn audio_page(paged: &Paged, input: usize, output: usize) -> AudioChoices {
     );
     let echo = paged.check(
         input,
-        "&Echo cancellation: take what the speakers play out of the microphone",
+        "&Echo cancellation: stops your speakers being heard through your microphone",
         now.echo_cancellation,
     );
     let auto_gain = paged.check(
         input,
-        "&Automatic gain: even out how loud your voice is sent",
+        "Automatic &gain: evens out how loud your voice is sent",
         now.auto_gain,
     );
     let duplex = paged.choice(
         output,
-        "D&uplex",
+        "Hear others while talking (d&uplex)",
         &Duplex::ALL.map(Duplex::describe),
         Duplex::ALL
             .iter()
@@ -785,7 +781,7 @@ fn audio_page(paged: &Paged, input: usize, output: usize) -> AudioChoices {
     );
     let while_talking = paged.choice(
         output,
-        "&While you talk, other conversations' voices",
+        "Other conversations &while you talk",
         &WhileTalking::ALL.map(WhileTalking::describe),
         WhileTalking::ALL
             .iter()
@@ -799,7 +795,7 @@ fn audio_page(paged: &Paged, input: usize, output: usize) -> AudioChoices {
     );
     let sync_volumes = paged.check(
         output,
-        "S&ync conversation volumes with my other devices",
+        "S&ync conversation volumes across your devices",
         now.sync_volumes,
     );
     let speeds: Vec<String> = heimdall_core::audio_settings::REPLAY_SPEEDS
@@ -809,7 +805,7 @@ fn audio_page(paged: &Paged, input: usize, output: usize) -> AudioChoices {
     let speeds: Vec<&str> = speeds.iter().map(String::as_str).collect();
     let replay_speed = paged.choice(
         output,
-        "&Play missed turns",
+        "&Speed of missed voice messages",
         &speeds,
         heimdall_core::audio_settings::REPLAY_SPEEDS
             .iter()
@@ -818,7 +814,7 @@ fn audio_page(paged: &Paged, input: usize, output: usize) -> AudioChoices {
     );
     let quality = paged.choice(
         input,
-        "&Quality my voice is sent at",
+        "Voice &quality I send",
         &QualityChoice::ALL.map(QualityChoice::describe),
         QualityChoice::ALL
             .iter()
@@ -827,7 +823,7 @@ fn audio_page(paged: &Paged, input: usize, output: usize) -> AudioChoices {
     );
     paged.text(
         output,
-        "These hold for every Heimdall app on this computer. A device that is not connected is kept, and used again when it is back; the default plays meanwhile. Each conversation's own volume and voice mute are in Conversations, Conversation settings.",
+        "These apply to every Heimdall app on this computer. A device that is not connected is remembered, and used again when it is back; the default plays meanwhile. Each conversation's own volume and voice mute are in Conversations, Conversation settings.",
     );
     AudioChoices {
         microphone,
@@ -913,18 +909,13 @@ fn sort_page(paged: &Paged, i: usize, app: &Shared) -> SortPage {
         let a = app.borrow();
         (a.sort, a.sort_here)
     };
-    let mut names = vec![format!("As your account says ({})", account.describe())];
+    let mut names = vec![format!("Same as your account ({})", account.describe())];
     names.extend(SortOrder::ALL.iter().map(|o| sort_name(*o)));
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let at = here
         .and_then(|h| SortOrder::ALL.iter().position(|o| *o == h))
         .map_or(0, |n| n + 1);
-    let choice = paged.choice(
-        i,
-        "&Sort the conversation lists on this computer",
-        &names,
-        at,
-    );
+    let choice = paged.choice(i, "&Sort conversations on this computer", &names, at);
     paged.text(
         i,
         "Pinned conversations come first, then the rest in this order. A conversation can be pinned on this computer only in Conversations, Conversation settings.",
@@ -1047,7 +1038,7 @@ fn apply_audio(app: &Shared, audio: &AudioChoices) {
         }) {
             drop(a);
             app.borrow_mut()
-                .say(&format!("Could not keep the devices: {e:#}."));
+                .say(&format!("Could not save the devices: {e:#}."));
             return;
         }
     }
@@ -1104,7 +1095,7 @@ fn sounds_page(paged: &Paged, i: usize, app: &Shared) {
     let style_now = sound_styles::current();
     let style = paged.choice(
         i,
-        "Built-in sounds' st&yle",
+        "Built-in sound st&yle",
         &style_names,
         SoundStyle::ALL
             .iter()
@@ -1136,14 +1127,14 @@ fn sounds_page(paged: &Paged, i: usize, app: &Shared) {
     let volume_names: Vec<&str> = volume_names.iter().map(String::as_str).collect();
     let volume = paged.choice(
         i,
-        "Sounds vol&ume, not voices",
+        "Sound vol&ume (not voices)",
         &volume_names,
         volumes.iter().position(|v| *v == volume_now).unwrap_or(0),
     );
     let list = crate::labelled(
         &panel,
         sizer,
-        "&Sounds, checked when they play",
+        "&Sounds (checked ones play)",
         |p| {
             CheckListBox::builder(p)
                 .with_size(p.from_dip(Size::new(PAGE_WIDTH, 220)))
@@ -1163,7 +1154,7 @@ fn sounds_page(paged: &Paged, i: usize, app: &Shared) {
                 if row.own {
                     "the pack's own"
                 } else {
-                    "built in"
+                    "built-in"
                 }
             ));
             list.check(n as u32, row.on);
@@ -1264,7 +1255,7 @@ fn sounds_page(paged: &Paged, i: usize, app: &Shared) {
     sizer.add_sizer(&row2, 0, SizerFlag::All, gap / 2);
     paged.text(
         i,
-        "Space on a sound turns it on or off; Enter or Play plays it, even when off. Change gives it a WAV, OGG, FLAC or MP3 file of yours, up to three seconds; it goes into the pack in use, so the built-in sounds need a pack of your own first, which Change offers to make.",
+        "Space on a sound turns it on or off; Enter or Play plays it, even when off. Change gives it a WAV, OGG, FLAC or MP3 file of yours, up to three seconds; it goes into the pack in use, so the built-in sounds need a pack of your own first, which Change offers to create.",
     );
 
     play.on_click(move |_| {
@@ -1282,11 +1273,13 @@ fn sounds_page(paged: &Paged, i: usize, app: &Shared) {
                 .filter(|n| !n.trim().is_empty())?;
             let name = name.trim().to_string();
             if let Err(e) = sounds::write_default_pack(&name) {
-                say(format!("Could not make the sound pack: {e:#}."));
+                say(format!("Could not create the sound pack: {e:#}."));
                 return None;
             }
             if let Err(e) = sounds::choose(Some(&name)) {
-                say(format!("Made {name}, but it would not load: {e:#}."));
+                say(format!(
+                    "Created {name}, but it could not be loaded: {e:#}."
+                ));
                 return None;
             }
             let now = sounds::packs();
@@ -1306,7 +1299,7 @@ fn sounds_page(paged: &Paged, i: usize, app: &Shared) {
             if let Some(name) = make_pack(
                 "A name for the new sound pack. It starts as a copy of the built-in sounds, for you to change one by one.",
             ) {
-                say(format!("Made the sound pack {name}, and it is in use."));
+                say(format!("Created the sound pack {name}, and it is in use."));
             }
         });
     }
@@ -1356,7 +1349,7 @@ fn sounds_page(paged: &Paged, i: usize, app: &Shared) {
             match sounds::use_built_in(tone) {
                 Ok(()) => {
                     refresh();
-                    say(format!("{}: built in again.", tone.describe()));
+                    say(format!("{}: built-in again.", tone.describe()));
                 }
                 Err(e) => say(format!("Could not change it: {e:#}.")),
             }
@@ -1432,7 +1425,7 @@ pub(crate) fn conversation_dialog(app: &Shared) {
     );
     let pin_here = Choice::builder(&dialog)
         .with_choices(vec![
-            "The same as the account's".into(),
+            "Same as your account".into(),
             "Pinned here".into(),
             "Not pinned here".into(),
         ])
@@ -1445,15 +1438,15 @@ pub(crate) fn conversation_dialog(app: &Shared) {
     sizer.add(&pin_here, 0, SizerFlag::Expand | SizerFlag::All, gap);
     let mute = CheckBox::builder(&dialog)
         .with_label(&format!(
-            "&Mute: {its} messages and nudges make no sound and are not spoken"
+            "&Mute notifications: {its} messages and nudges make no sound and are not spoken"
         ))
         .build();
     mute.set_value(muted);
     sizer.add(&mute, 0, SizerFlag::All, gap);
     let voice = CheckBox::builder(&dialog)
         .with_label(match &item {
-            Item::Contact(_) => "Mute their v&oice: it plays nowhere, channels included",
-            Item::Channel(_) => "Mute its v&oices: nobody in it plays here",
+            Item::Contact(_) => "Mute v&oice: heard nowhere, channels included",
+            Item::Channel(_) => "Mute v&oice: nobody in it is heard",
         })
         .build();
     voice.set_value(voice_muted);
@@ -1465,7 +1458,7 @@ pub(crate) fn conversation_dialog(app: &Shared) {
     let shown_volume = local_volume.unwrap_or(if synced { volume } else { 100 });
     let volume_label = StaticText::builder(&dialog)
         .with_label(&format!(
-            "&Volume of {voices}, in percent: 100 plays it as it comes"
+            "&Volume of {voices}, in percent (100 is unchanged)"
         ))
         .build();
     sizer.add(
@@ -1482,7 +1475,7 @@ pub(crate) fn conversation_dialog(app: &Shared) {
     sizer.add(&volume_slider, 0, SizerFlag::Expand | SizerFlag::All, gap);
     let applies = synced.then(|| {
         let label = StaticText::builder(&dialog)
-            .with_label("The volume &applies to")
+            .with_label("Volume &applies to")
             .build();
         sizer.add(
             &label,
@@ -1492,7 +1485,7 @@ pub(crate) fn conversation_dialog(app: &Shared) {
         );
         let choice = Choice::builder(&dialog)
             .with_choices(vec![
-                "All my devices".to_string(),
+                "All your devices".to_string(),
                 "This device only".to_string(),
             ])
             .with_selection(Some(u32::from(here)))
@@ -1510,7 +1503,7 @@ pub(crate) fn conversation_dialog(app: &Shared) {
         gap,
     );
     let follow = format!(
-        "As in Settings (now {})",
+        "Use app setting (now {})",
         if global {
             "read aloud"
         } else {
@@ -1612,7 +1605,7 @@ pub(crate) fn audience_dialog(
     if !strangers.is_empty() {
         let warn = StaticText::builder(&dialog)
             .with_label(&format!(
-                "Besides you and {name}, this conversation has {}. Nothing is sent or played until they are taken out.",
+                "Besides you and {name}, this conversation has {}. Nothing is sent or played until they are removed.",
                 strangers.join(", ")
             ))
             .build();
