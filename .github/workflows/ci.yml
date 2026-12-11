@@ -75,6 +75,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+          # The whole history: the build number counts the commits, and
+          # the tags say whether this version is out yet (heimdall-build).
+          fetch-depth: 0
       - uses: Swatinem/rust-cache@v2
       # SQLCipher builds OpenSSL: Strawberry Perl is on the runner; NASM is not.
       - uses: ilammy/setup-nasm@v1
@@ -94,6 +97,72 @@ jobs:
             dist/*-setup.exe
             dist/*-portable.zip
           if-no-files-found: error
+
+  linux-package:
+    name: Linux download
+    # Only for a dev build; the tests above build everything else on Linux.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - run: sudo apt-get update && scripts/install-deps.sh
+      - uses: Swatinem/rust-cache@v2
+      - run: scripts/package-linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: heimdall-linux
+          path: dist/*.tar.gz*
+          if-no-files-found: error
+
+  # Every push to dev that passes everything is published as a pre-release,
+  # v<version>, such as v0.1.1-dev.57, for anyone trying the newest
+  # Heimdall. Each keeps its own tag, so a build that breaks something can
+  # be stepped back from; the newest three are kept. Releases are made from
+  # main (scripts/release.sh).
+  dev-build:
+    name: Dev pre-release
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    needs: [linux, windows, windows-package, linux-package, msrv, deny, hygiene]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: heimdall-*
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          cd dist
+          setup=$(ls heimdall-*-windows-setup.exe)
+          version=${setup#heimdall-}
+          version=${version%-windows-setup.exe}
+          tag=v$version
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "$tag is out already."
+            exit 0
+          fi
+          rm -f ./*.sha256
+          sha256sum ./* | sed 's| \./| |' >SHA256SUMS
+          notes="A dev build of commit $GITHUB_SHA, made from the dev branch once its checks passed. It is not a release: it may break, and what it saves may not open in an older Heimdall.
+
+          The Windows installer and program are not code-signed, so Windows may warn before running them. SHA256SUMS lists each download's checksum."
+          gh release create "$tag" ./* --prerelease --target "$GITHUB_SHA" \
+            --title "Heimdall $version (dev build)" --notes "$notes"
+          # The newest three dev builds stay.
+          gh release list --limit 100 --json tagName,createdAt \
+            --jq '[.[] | select(.tagName | test("-dev[.]"))] | sort_by(.createdAt) | reverse | .[3:] | .[].tagName' |
+            while read -r old; do
+              gh release delete "$old" --yes --cleanup-tag
+            done
 
   msrv:
     name: Oldest supported Rust (1.91)
