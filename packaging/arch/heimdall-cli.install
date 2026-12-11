@@ -1,3 +1,6 @@
+# The heimdall-cli package's install script, shared by cli/PKGBUILD and
+# desktop/PKGBUILD.
+
 post_install() {
     cat <<'MSG'
 Heimdall can run in the background as a systemd user service. Log in once

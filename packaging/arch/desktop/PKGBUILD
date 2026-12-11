@@ -51,6 +51,6 @@ package_heimdall-cli() {
     depends=("${_cli_depends[@]}")
     optdepends=("${_cli_optdepends[@]}")
     conflicts=('heimdall-client')
-    install=heimdall-cli.install
+    install=../heimdall-cli.install
     _package_cli
 }

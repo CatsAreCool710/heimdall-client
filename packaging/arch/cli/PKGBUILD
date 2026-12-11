@@ -13,7 +13,7 @@ arch=('x86_64' 'aarch64')
 license=('AGPL-3.0-only')
 makedepends=('cargo' 'git' 'clang' 'cmake' 'pkgconf')
 conflicts=('heimdall-client')
-install=heimdall-cli.install
+install=../heimdall-cli.install
 options=('!lto')
 
 source "$startdir/../common.sh"
