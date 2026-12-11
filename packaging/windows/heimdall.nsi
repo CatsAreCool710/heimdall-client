@@ -8,8 +8,16 @@
 ;                             (crates\heimdall-gui\windows)
 ;   /DOUTFILE=<file>          the installer to write
 ;
-; Settings, keys and logs live in %APPDATA%\Heimdall and are kept on
-; uninstall, as is a saved login in the Windows Credential Manager.
+; Settings, keys, history and logs live in %APPDATA%\Heimdall and are kept
+; on uninstall, as is a saved login in the Windows Credential Manager.
+;
+; Updating: run a newer installer over an installed Heimdall. It says
+; which version it updates from and to, installs to the same folder
+; without asking, closes a running Heimdall after asking, replaces the
+; program files, leaves the data folder and the saved login alone, and
+; leaves the shortcuts as they are: none that was removed comes back. An
+; older installer over a newer Heimdall warns first. Nothing checks for
+; updates or downloads them: the person runs the installer themselves.
 
 Unicode true
 ManifestDPIAware true
@@ -49,15 +57,29 @@ VIAddVersionKey "LegalCopyright" "Heimdall contributors"
 
 !include MUI2.nsh
 !include LogicLib.nsh
+!include WordFunc.nsh
+
+; The version installed already, if any: empty for a first install.
+Var Installed
+; What the first page says: an install, or an update from one version to
+; another.
+Var WelcomeTitle
+Var WelcomeText
 
 !define MUI_ABORTWARNING
 !define MUI_COMPONENTSPAGE_NODESC
+!define MUI_WELCOMEPAGE_TITLE "$WelcomeTitle"
+!define MUI_WELCOMEPAGE_TEXT "$WelcomeText"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT "Start ${APP} now"
 !define MUI_UNCONFIRMPAGE_TEXT_TOP "${APP} will be removed from this computer. Your settings, encryption keys and logs in $APPDATA\${APP} are kept, so reinstalling picks up where you left off; delete that folder to remove them too."
 
 !insertmacro MUI_PAGE_WELCOME
+; An update goes where Heimdall is, with the shortcuts it has: neither is
+; asked again.
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipWhenUpdating
 !insertmacro MUI_PAGE_DIRECTORY
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipWhenUpdating
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
@@ -65,30 +87,70 @@ VIAddVersionKey "LegalCopyright" "Heimdall contributors"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
-; Waits until Heimdall is closed: its program cannot be replaced while it
-; runs. Silent installs give up instead of waiting.
-!macro WAIT_FOR_CLOSE un
-Function ${un}WaitForClose
+; Whether Heimdall runs from the install folder: its program file cannot
+; be opened for writing while it does. Sets $0 to 1 if so, else 0.
+!macro IS_RUNNING un
+Function ${un}IsRunning
+  StrCpy $0 0
   ${If} ${FileExists} "$INSTDIR\${EXE}"
-    ${Do}
-      ClearErrors
-      FileOpen $0 "$INSTDIR\${EXE}" a
-      ${IfNot} ${Errors}
-        FileClose $0
-        ${Break}
-      ${EndIf}
-      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "${APP} is running. Close it (File, Quit), then choose Retry." /SD IDCANCEL IDRETRY retry
-      Abort
-      retry:
-    ${Loop}
+    ClearErrors
+    FileOpen $1 "$INSTDIR\${EXE}" a
+    ${If} ${Errors}
+      StrCpy $0 1
+    ${Else}
+      FileClose $1
+    ${EndIf}
   ${EndIf}
 FunctionEnd
-!macroend
-!insertmacro WAIT_FOR_CLOSE ""
-!insertmacro WAIT_FOR_CLOSE "un."
 
-Function .onInit
-  SetShellVarContext current
+; Closes a running Heimdall, after asking: its program cannot be replaced
+; while it runs. Heimdall is asked to close itself (heimdall.exe --quit),
+; as File, Quit does, so a talk turn ends properly and nothing is lost;
+; if it has not closed after a while, the person is asked to close it.
+; Silent installs give up instead of asking.
+Function ${un}CloseRunning
+  Call ${un}IsRunning
+  ${If} $0 == 0
+    Return
+  ${EndIf}
+  MessageBox MB_OKCANCEL|MB_ICONQUESTION "${APP} is running and has to close before it can be $2. If you are talking, the turn ends. Your login, settings, keys and history are kept.$\r$\n$\r$\nChoose OK to close ${APP} now, or Cancel to leave it running and stop Setup." /SD IDCANCEL IDOK close
+  Abort
+  close:
+  DetailPrint "Closing ${APP}..."
+  ; The running copy closes itself; this one only tells it to.
+  ExecWait '"$INSTDIR\${EXE}" --quit'
+  ; Up to 15 seconds for it to go.
+  StrCpy $3 0
+  ${Do}
+    Call ${un}IsRunning
+    ${If} $0 == 0
+      Return
+    ${EndIf}
+    ${If} $3 >= 60
+      ${Break}
+    ${EndIf}
+    Sleep 250
+    IntOp $3 $3 + 1
+  ${Loop}
+  ; It did not close by itself (a dialog may be open in it).
+  ${Do}
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "${APP} is still running. Close it (File, Quit), then choose Retry." /SD IDCANCEL IDRETRY retry
+    Abort
+    retry:
+    Call ${un}IsRunning
+    ${If} $0 == 0
+      Return
+    ${EndIf}
+  ${Loop}
+FunctionEnd
+!macroend
+!insertmacro IS_RUNNING ""
+!insertmacro IS_RUNNING "un."
+
+Function SkipWhenUpdating
+  ${If} $Installed != ""
+    Abort
+  ${EndIf}
 FunctionEnd
 
 Function un.onInit
@@ -97,7 +159,13 @@ FunctionEnd
 
 Section "${APP} (required)" SecMain
   SectionIn RO
-  Call WaitForClose
+  ${If} $Installed == ""
+    StrCpy $2 "installed"
+  ${Else}
+    StrCpy $2 "updated"
+    DetailPrint "Updating ${APP} from $Installed to ${VERSION}"
+  ${EndIf}
+  Call CloseRunning
   SetOutPath "$INSTDIR"
   File "${SOURCE}\${EXE}"
   ; Speech through NVDA and other screen readers.
@@ -115,7 +183,12 @@ Section "${APP} (required)" SecMain
   Delete "$INSTDIR\portable.txt"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
-  CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\${EXE}" "" "$INSTDIR\${EXE}" 0 SW_SHOWNORMAL "" "Push-to-talk"
+  ; On an update the shortcuts are left as they are: one that was
+  ; removed stays removed, and one that was changed keeps its changes.
+  ; They point at the same program file, which is replaced in place.
+  ${If} $Installed == ""
+    CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\${EXE}" "" "$INSTDIR\${EXE}" 0 SW_SHOWNORMAL "" "Push-to-talk"
+  ${EndIf}
 
   WriteRegStr HKCU "${APP_KEY}" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${APP}"
@@ -129,12 +202,49 @@ Section "${APP} (required)" SecMain
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
 SectionEnd
 
+; Chosen on a first install. An update skips the choice and leaves the
+; desktop as it is.
 Section /o "Desktop shortcut" SecDesktop
-  CreateShortcut "$DESKTOP\${APP}.lnk" "$INSTDIR\${EXE}" "" "$INSTDIR\${EXE}" 0 SW_SHOWNORMAL "" "Push-to-talk"
+  ${If} $Installed == ""
+    CreateShortcut "$DESKTOP\${APP}.lnk" "$INSTDIR\${EXE}" "" "$INSTDIR\${EXE}" 0 SW_SHOWNORMAL "" "Push-to-talk"
+  ${EndIf}
 SectionEnd
 
+Function .onInit
+  SetShellVarContext current
+  StrCpy $WelcomeTitle "Set up ${APP} ${VERSION}"
+  StrCpy $WelcomeText "Setup installs ${APP} ${VERSION} for you on this computer. It needs no administrator rights.$\r$\n$\r$\nChoose Next to go on."
+
+  ; Is Heimdall installed already, and which version? The folder comes
+  ; from the registry (InstallDirRegKey); the program has to be there.
+  ReadRegStr $Installed HKCU "${UNINST_KEY}" "DisplayVersion"
+  ${IfNot} ${FileExists} "$INSTDIR\${EXE}"
+    StrCpy $Installed ""
+  ${EndIf}
+  ${If} $Installed == ""
+    Return
+  ${EndIf}
+
+  ; 0: the same version, 1: the installed one is newer, 2: it is older.
+  ${VersionCompare} "$Installed" "${VERSION}" $0
+  ${If} $0 == 1
+    MessageBox MB_YESNO|MB_ICONEXCLAMATION|MB_DEFBUTTON2 "${APP} $Installed is installed, which is newer than this Setup's version ${VERSION}.$\r$\n$\r$\nGoing back to an older version is not supported: it may not open the settings, keys and history the newer one has saved.$\r$\n$\r$\nReplace ${APP} $Installed with the older ${VERSION} anyway?" /SD IDNO IDYES older
+    Abort
+    older:
+    StrCpy $WelcomeTitle "Go back from ${APP} $Installed to ${VERSION}"
+    StrCpy $WelcomeText "Setup replaces ${APP} $Installed with the older version ${VERSION}, in $INSTDIR.$\r$\n$\r$\nYour login, settings, encryption keys and history are left as they are; the older version may not be able to open them. Your shortcuts stay as they are.$\r$\n$\r$\nIf ${APP} is running, Setup asks before closing it.$\r$\n$\r$\nChoose Next to go on."
+  ${ElseIf} $0 == 2
+    StrCpy $WelcomeTitle "Update ${APP} from $Installed to ${VERSION}"
+    StrCpy $WelcomeText "Setup updates ${APP} from version $Installed to version ${VERSION}, in $INSTDIR.$\r$\n$\r$\nYour login, settings, encryption keys and history are kept, and your shortcuts stay as they are.$\r$\n$\r$\nIf ${APP} is running, Setup asks before closing it.$\r$\n$\r$\nChoose Next to go on."
+  ${Else}
+    StrCpy $WelcomeTitle "Install ${APP} ${VERSION} again"
+    StrCpy $WelcomeText "${APP} ${VERSION} is installed already, in $INSTDIR. Setup installs the same version again, which repairs its program files.$\r$\n$\r$\nYour login, settings, encryption keys and history are kept, and your shortcuts stay as they are.$\r$\n$\r$\nIf ${APP} is running, Setup asks before closing it.$\r$\n$\r$\nChoose Next to go on."
+  ${EndIf}
+FunctionEnd
+
 Section "Uninstall"
-  Call un.WaitForClose
+  StrCpy $2 "removed"
+  Call un.CloseRunning
   Delete "$INSTDIR\${EXE}"
   Delete "$INSTDIR\nvdaControllerClient64.dll"
   Delete "$INSTDIR\SAAPI64.dll"

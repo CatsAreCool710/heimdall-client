@@ -25,9 +25,45 @@ shortcut, an optional desktop shortcut and an entry in Installed apps.
 | The saved login, and the key that encrypts the key files | Windows Credential Manager |
 
 Uninstalling keeps your data in `%APPDATA%\Heimdall`, so reinstalling
-picks up where you left off; delete that folder to remove it too. If
-Heimdall is running, the installer and uninstaller ask you to close it
-first (File, Quit).
+picks up where you left off; delete that folder to remove it too.
+
+#### Updating
+
+Heimdall never checks for updates, downloads them or installs them by
+itself. To update, get the newer `heimdall-VERSION-windows-setup.exe`
+and run it. There is no need to uninstall first.
+
+- The first page says "Update Heimdall from" the installed version "to"
+  the new one, and where it is installed.
+- It does not ask for a folder or about shortcuts: it updates Heimdall
+  where it is, and leaves your shortcuts as they are. A Start menu or
+  desktop shortcut you removed is not put back.
+- If Heimdall is running, Setup asks before it closes it: OK closes
+  Heimdall, Cancel leaves it running and stops Setup. Closing it this way
+  is the same as File, Quit, so a talk turn in progress ends. If Heimdall
+  has not closed after 15 seconds (a dialog may be open in it), Setup
+  asks you to close it yourself, then choose Retry.
+- The program files are replaced. Your settings, encryption keys,
+  history, sound packs, logs and saved login are not touched, so you stay
+  logged in with the same device.
+- The last page offers to start Heimdall again.
+
+Running the installer of the version already installed says so, and
+installs it again, which repairs the program files.
+
+Running an older installer over a newer Heimdall warns first, with No as
+the default answer: going back is not supported, and the older version
+may not be able to open what the newer one saved. Before the first start
+after an update that changes the layout of the history, Heimdall keeps a
+copy of it (see [troubleshooting](troubleshooting.md#files-from-an-earlier-version)).
+
+A silent install (`/S`) updates in the same way, but stops instead of
+asking if Heimdall is running or the installed version is newer.
+
+The uninstaller also asks before it closes a running Heimdall.
+
+A portable copy is updated by unpacking the new zip and moving your
+`data` folder into it.
 
 The app makes `heimdall://` links open it, for the current user, when it
 first runs.
