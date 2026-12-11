@@ -62,8 +62,8 @@ enum Msg {
     /// The terminal changed size.
     Redraw,
     /// An event from the engine, or the program running it, tagged with
-    /// the session it belongs to.
-    Engine(u64, Event),
+    /// the session it belongs to. Boxed: an event is far bigger than a key.
+    Engine(u64, Box<Event>),
     /// Time to try the saved login again, for the session that ended.
     Retry(u64),
     /// Logging in through the web page, for the try numbered: where to
@@ -315,7 +315,7 @@ impl App {
     fn attach(&mut self) -> std::io::Result<()> {
         self.session += 1;
         let (tx, session) = (self.tx.clone(), self.session);
-        let remote = control::connect(move |e| drop(tx.send(Msg::Engine(session, e))))?;
+        let remote = control::connect(move |e| drop(tx.send(Msg::Engine(session, Box::new(e)))))?;
         self.link = Link::Attached(remote);
         self.model.new_session(true);
         self.model.say(
@@ -353,7 +353,9 @@ impl App {
         };
         self.session += 1;
         let (tx, session) = (self.tx.clone(), self.session);
-        let handle = engine::start(login, move |e| drop(tx.send(Msg::Engine(session, e))));
+        let handle = engine::start(login, move |e| {
+            drop(tx.send(Msg::Engine(session, Box::new(e))))
+        });
         // This computer's settings the engine uses.
         for command in Saved::load().engine_settings() {
             handle.send(command);
@@ -411,7 +413,7 @@ impl App {
             Msg::Redraw => Vec::new(),
             Msg::Engine(session, event) => {
                 if session == self.session {
-                    self.engine_event(event);
+                    self.engine_event(*event);
                 }
                 Vec::new()
             }
@@ -765,7 +767,9 @@ impl App {
             let deadline = Instant::now() + Duration::from_secs(3);
             while let Some(left) = deadline.checked_duration_since(Instant::now()) {
                 match rx.recv_timeout(left) {
-                    Ok(Msg::Engine(s, Event::Closed(_))) if s == session => break,
+                    Ok(Msg::Engine(s, e)) if s == session && matches!(*e, Event::Closed(_)) => {
+                        break;
+                    }
                     Ok(_) => {}
                     Err(_) => break,
                 }

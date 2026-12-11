@@ -940,6 +940,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         // The keys kept to read the old room's stored history: its items
         // came along, and the server keeps nothing more there.
         self.keys.drop_history_keys(id);
+        // Those who were there when this account last spoke are not
+        // newcomers in the new room.
+        if let Some(spoke) = self.spoke.remove(id) {
+            self.spoke.insert(new_room.to_string(), spoke);
+            self.people_changed = true;
+        }
         self.say(match (was_private, public) {
             (_, true) => format!("{name} is public now: anyone can add it by its name."),
             (false, false) => format!(

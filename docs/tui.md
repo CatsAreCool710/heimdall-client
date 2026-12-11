@@ -98,7 +98,8 @@ reverse. The screen is redrawn only when a key or an event comes.
 | A letter, in the conversation list | Moves to the next conversation starting with it. |
 | Enter, on a conversation | Chooses it: talking goes there, and its history is shown. |
 | Enter, on a voice turn in the history | Plays it. |
-| Enter, on a message in the history | Starts a reply on the command line. |
+| Enter, on a message in the history | Starts a reply to that message: the command line gets `history reply` and the message's number, and you type your answer after it. |
+| Control+O, on a reply in the history | Goes to the message it answers. If the history shown does not have it, the activity log says what is known of it. |
 | F1 or Control+T | Starts talking to the chosen conversation; press again to stop. Terminals do not say when a key is let go, so it is a toggle. |
 | F2 | Goes to the command line. |
 | Up, Down, on the command line | Bring back commands typed before. |
@@ -117,7 +118,12 @@ and Control+U clears it.
   conversation's history. Nudges and announcements appear in the activity
   log.
 - To write, choose the conversation and type `msg TEXT`, or press Enter
-  on a message in the history to reply.
+  on a message in the history to reply to it.
+- A reply says which message it answers. It reads with a lead-in, such as
+  `Kim, 14:06, replying to Sam, "where are you": on my way`, in the
+  history and as it comes. `history reply N TEXT` and `history original
+  N` do the same from the command line, by the item's place in the
+  history, counted from 1 at the top.
 - Turns you missed show in the status line and the history. Enter on one
   plays it; `play`, `play again` and `play stop` work as in
   [the terminal client](terminal-client.md#messages-nudges-and-history).

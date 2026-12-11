@@ -53,6 +53,68 @@ pub enum ItemKind {
     },
 }
 
+/// The message a reply answers, as far as this device knows it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Original {
+    /// Kept on this device.
+    Known {
+        /// This device's number for it, to go to it in a list.
+        id: i64,
+        /// Who sent it: their address.
+        from: String,
+        /// Who sent it, as the user knows them ("You" for one's own).
+        name: String,
+        own: bool,
+        /// The start of what it says, or what kind of item it is.
+        excerpt: String,
+    },
+    /// Deleted, for everyone or from this device.
+    Deleted,
+    /// Not on this device: sent before its history starts, pruned by its
+    /// limits, or never caught up on.
+    Unknown,
+}
+
+/// What a reply answers: the answered message's id, as the reply's
+/// sender gave it inside the sealed message, and what this device has of
+/// that message.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Reply {
+    pub uid: String,
+    pub original: Original,
+}
+
+impl Reply {
+    /// How a reply is introduced: `replying to Sam, "on my way"`.
+    pub fn lead_in(&self) -> String {
+        match &self.original {
+            Original::Known {
+                name, own, excerpt, ..
+            } => {
+                let who = if *own { "you" } else { name.as_str() };
+                format!("replying to {who}, \"{excerpt}\"")
+            }
+            Original::Deleted => "replying to a deleted message".into(),
+            Original::Unknown => "replying to a message this computer does not have".into(),
+        }
+    }
+}
+
+/// The most characters of a message quoted where a reply is introduced.
+pub const EXCERPT_CHARS: usize = 60;
+
+/// The start of `text`, for quoting in a reply's lead-in: at most
+/// [`EXCERPT_CHARS`] characters, with an ellipsis if it was cut.
+pub fn excerpt(text: &str) -> String {
+    let text = text.trim();
+    let mut short: String = text.chars().take(EXCERPT_CHARS).collect();
+    if short.len() < text.len() {
+        short = short.trim_end().to_string();
+        short.push('\u{2026}');
+    }
+    short
+}
+
 /// One item of a conversation's history.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HistoryItem {
@@ -71,6 +133,9 @@ pub struct HistoryItem {
     pub name: String,
     pub own: bool,
     pub kind: ItemKind,
+    /// For a message that answers another: which, and what is known of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<Reply>,
 }
 
 impl HistoryItem {
@@ -78,12 +143,45 @@ impl HistoryItem {
         matches!(self.kind, ItemKind::Voice { heard: false, .. })
     }
 
-    /// How it reads in a list: "Kim, 14:02: on my way", or "Kim, 14:02,
+    /// What it says in short, for quoting where a reply to it is
+    /// introduced.
+    pub fn excerpt(&self) -> String {
+        match &self.kind {
+            ItemKind::Text { text } => excerpt(text),
+            ItemKind::Voice { millis, .. } => {
+                let secs = millis.div_ceil(1000);
+                format!("voice, {secs} second{}", if secs == 1 { "" } else { "s" })
+            }
+        }
+    }
+
+    /// How a message is said as it comes: "Kim in Lobby: on my way", or
+    /// "Kim in Lobby, replying to Sam, "where are you": on my way".
+    /// `None` for a voice turn.
+    pub fn announcement(&self, conversation: &str) -> Option<String> {
+        let ItemKind::Text { text } = &self.kind else {
+            return None;
+        };
+        Some(match &self.reply {
+            Some(reply) => format!(
+                "{} in {conversation}, {}: {text}",
+                self.name,
+                reply.lead_in()
+            ),
+            None => format!("{} in {conversation}: {text}", self.name),
+        })
+    }
+
+    /// How it reads in a list: "Kim, 14:02: on my way", "Kim, 14:02,
+    /// replying to Sam, "where are you": on my way", or "Kim, 14:02,
     /// voice, 8 seconds, missed".
     pub fn line(&self) -> String {
         let when = when(self.at);
         match &self.kind {
-            ItemKind::Text { text } => format!("{}, {when}: {text}", self.name),
+            ItemKind::Text { text } => match &self.reply {
+                Some(reply) => format!("{}, {when}, {}: {text}", self.name, reply.lead_in()),
+                None => format!("{}, {when}: {text}", self.name),
+            },
             ItemKind::Voice {
                 millis,
                 heard,
@@ -156,6 +254,8 @@ pub struct NewItem<'a> {
     pub own: bool,
     /// A message's id or a turn's: the same one again is not kept twice.
     pub uid: &'a str,
+    /// For a reply, the id of the message it answers.
+    pub reply_to: Option<&'a str>,
     pub content: NewContent<'a>,
 }
 
@@ -359,8 +459,8 @@ impl History {
         };
         let done = block(
             sqlx::query(
-                "INSERT OR IGNORE INTO items (room, seq, at, kind, own, uid, who, body, millis, heard, size)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT OR IGNORE INTO items (room, seq, at, kind, own, uid, who, body, millis, heard, size, reply)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(item.room)
             .bind(item.seq as i64)
@@ -373,6 +473,7 @@ impl History {
             .bind(i64::from(millis))
             .bind(heard)
             .bind(size as i64)
+            .bind(item.reply_to)
             .execute(&mut self.conn),
         )?;
         if done.rows_affected() == 0 {
@@ -445,6 +546,12 @@ impl History {
 
     /// The item kept by this uid, if any.
     pub fn by_uid(&mut self, room: &str, uid: &str) -> anyhow::Result<Option<HistoryItem>> {
+        let item = self.by_uid_raw(room, uid)?;
+        Ok(item.map(|i| self.resolved(i)))
+    }
+
+    /// As [`History::by_uid`], without looking up what a reply answers.
+    fn by_uid_raw(&mut self, room: &str, uid: &str) -> anyhow::Result<Option<HistoryItem>> {
         let row = block(
             sqlx::query(&format!(
                 "SELECT {} FROM items WHERE room = ? AND uid = ?",
@@ -490,10 +597,49 @@ impl History {
             from,
             own: row.get("own"),
             kind,
+            // What it answers is looked up by [`History::resolved`].
+            reply: row.get::<Option<String>, _>("reply").map(|uid| Reply {
+                uid,
+                original: Original::Unknown,
+            }),
         })
     }
 
-    const COLUMNS: &str = "id, room, seq, uid, at, kind, own, who, body, millis, heard";
+    const COLUMNS: &str = "id, room, seq, uid, at, kind, own, who, body, millis, heard, reply";
+
+    /// Fills in what a reply answers, as far as this device has it: the
+    /// message itself, that it was deleted, or nothing.
+    fn resolved(&mut self, mut item: HistoryItem) -> HistoryItem {
+        if let Some(reply) = &mut item.reply {
+            reply.original = match self.by_uid_raw(&item.room, &reply.uid) {
+                Ok(Some(found)) => Original::Known {
+                    id: found.id,
+                    excerpt: found.excerpt(),
+                    name: found.from.clone(),
+                    from: found.from,
+                    own: found.own,
+                },
+                _ if self.was_removed(&item.room, &reply.uid) => Original::Deleted,
+                _ => Original::Unknown,
+            };
+        }
+        item
+    }
+
+    /// The items of a room that answer the item `uid`.
+    pub fn replies_to(&mut self, room: &str, uid: &str) -> anyhow::Result<Vec<HistoryItem>> {
+        let rows = block(
+            sqlx::query(&format!(
+                "SELECT {} FROM items WHERE room = ? AND reply = ? ORDER BY at, id",
+                Self::COLUMNS
+            ))
+            .bind(room)
+            .bind(uid)
+            .fetch_all(&mut self.conn),
+        )?;
+        let items: Vec<HistoryItem> = rows.iter().filter_map(|r| self.row_item(r)).collect();
+        Ok(items.into_iter().map(|i| self.resolved(i)).collect())
+    }
 
     pub fn item(&mut self, id: i64) -> anyhow::Result<Option<HistoryItem>> {
         let row = block(
@@ -501,7 +647,8 @@ impl History {
                 .bind(id)
                 .fetch_optional(&mut self.conn),
         )?;
-        Ok(row.and_then(|r| self.row_item(&r)))
+        let item = row.and_then(|r| self.row_item(&r));
+        Ok(item.map(|i| self.resolved(i)))
     }
 
     /// The item the server numbered `seq` in a room (never 0: those were
@@ -519,7 +666,8 @@ impl History {
             .bind(seq as i64)
             .fetch_optional(&mut self.conn),
         )?;
-        Ok(row.and_then(|r| self.row_item(&r)))
+        let item = row.and_then(|r| self.row_item(&r));
+        Ok(item.map(|i| self.resolved(i)))
     }
 
     /// A room's newest `limit` items, oldest first.
@@ -534,7 +682,8 @@ impl History {
             .bind(i64::from(limit))
             .fetch_all(&mut self.conn),
         )?;
-        Ok(rows.iter().filter_map(|r| self.row_item(r)).collect())
+        let items: Vec<HistoryItem> = rows.iter().filter_map(|r| self.row_item(r)).collect();
+        Ok(items.into_iter().map(|i| self.resolved(i)).collect())
     }
 
     /// The first turn not heard yet in a room after item `after`, oldest
@@ -925,8 +1074,103 @@ mod tests {
             from: "kim@example.org",
             own: false,
             uid,
+            reply_to: None,
             content: NewContent::Text(t),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replies_know_what_they_answer_while_it_is_kept() {
+        let mut h = open().await;
+        let Kept::New(first) = h
+            .add(text("room-a", "uid-1", 100, "where are you"))
+            .unwrap()
+        else {
+            panic!()
+        };
+        let reply = |uid: &'static str, to: &'static str| NewItem {
+            reply_to: Some(to),
+            ..text("room-a", uid, 200, "on my way")
+        };
+        let Kept::New(answer) = h.add(reply("uid-2", "uid-1")).unwrap() else {
+            panic!()
+        };
+        // Known: the original's number here, its sender and its start.
+        let Some(Reply { uid, original }) = &answer.reply else {
+            panic!()
+        };
+        assert_eq!(uid, "uid-1");
+        assert_eq!(
+            *original,
+            Original::Known {
+                id: first.id,
+                from: "kim@example.org".into(),
+                name: "kim@example.org".into(),
+                own: false,
+                excerpt: "where are you".into(),
+            }
+        );
+        assert!(
+            answer
+                .line()
+                .ends_with(", replying to kim@example.org, \"where are you\": on my way")
+        );
+        assert_eq!(
+            answer.announcement("Lobby").unwrap(),
+            "kim@example.org in Lobby, replying to kim@example.org, \"where are you\": on my way"
+        );
+        assert_eq!(
+            h.replies_to("room-a", "uid-1").unwrap(),
+            vec![answer.clone()]
+        );
+        // The same id in another room is another message.
+        let Kept::New(elsewhere) = h
+            .add(NewItem {
+                reply_to: Some("uid-1"),
+                ..text("room-b", "uid-9", 200, "hello")
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(elsewhere.reply.unwrap().original, Original::Unknown);
+        // An answer to something this device never had.
+        let Kept::New(lost) = h.add(reply("uid-3", "uid-0")).unwrap() else {
+            panic!()
+        };
+        assert_eq!(lost.reply.as_ref().unwrap().original, Original::Unknown);
+        assert!(
+            lost.line()
+                .contains("replying to a message this computer does not have")
+        );
+        // The original is deleted: the answer stays, and says so.
+        h.remove(first.id).unwrap();
+        let after = h.item(answer.id).unwrap().unwrap();
+        assert_eq!(after.reply.as_ref().unwrap().original, Original::Deleted);
+        assert!(
+            after
+                .line()
+                .contains("replying to a deleted message: on my way")
+        );
+        // Listed with the rest, and found again by id.
+        let listed = h.items("room-a", 10).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0], after);
+        assert_eq!(h.by_uid("room-a", "uid-2").unwrap().unwrap(), after);
+    }
+
+    #[test]
+    fn excerpts_are_short() {
+        assert_eq!(excerpt("  on my way "), "on my way");
+        let long = "word ".repeat(40);
+        let short = excerpt(&long);
+        assert_eq!(short.chars().count(), EXCERPT_CHARS);
+        assert!(short.ends_with('\u{2026}'));
+        // Characters, not bytes.
+        assert_eq!(
+            excerpt(&"\u{e9}".repeat(EXCERPT_CHARS)).chars().count(),
+            EXCERPT_CHARS
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -986,6 +1230,7 @@ mod tests {
                 from: "bo@example.org",
                 own: false,
                 uid: "t1",
+                reply_to: None,
                 content: NewContent::Voice {
                     millis: 1200,
                     frames: None,

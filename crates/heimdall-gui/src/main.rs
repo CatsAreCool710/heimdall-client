@@ -17,7 +17,7 @@ use heimdall_core::engine::{
     self, Command, Event, Handle, InvitationInfo, Login, LoginLink, Moderate, Secret,
     describe_status,
 };
-use heimdall_core::history::{HistoryItem, ItemKind};
+use heimdall_core::history::{HistoryItem, ItemKind, Original};
 use heimdall_core::links;
 use heimdall_core::logs;
 use heimdall_core::sounds;
@@ -111,6 +111,7 @@ const ID_INVISIBLE: i32 = 1076;
 const ID_WHO_HEARS: i32 = 1077;
 const ID_CONVERSATION_SWITCHES: i32 = 1078;
 const ID_MUTE: i32 = 1079;
+const ID_H_ORIGINAL: i32 = 1080;
 
 /// The space between controls, in device-independent pixels.
 const GAP: i32 = 8;
@@ -135,7 +136,7 @@ Ctrl+D removes the selected conversation. Ctrl+W says who is online in the selec
 Ctrl+Shift+V shows the safety words to compare with the selected contact, to verify them.\n\
 Ctrl+M writes a message to the selected conversation. Ctrl+G nudges the selected contact, or the selected channel for its admins.\n\
 Ctrl+P plays the missed turns of the selected conversation; Ctrl+Shift+P plays the last one again; Ctrl+Shift+X stops playing. Ctrl+Shift+R reads the newest unread message.\n\
-The history list below the conversations shows what this computer kept of the selected one. Enter plays a turn or replies to a message, Escape stops playing, and the Applications key or Shift+F10 opens its menu.\n\
+The history list below the conversations shows what this computer kept of the selected one. Enter plays a turn or replies to a message, Escape stops playing, and the Applications key or Shift+F10 opens its menu. A reply says which message it answers, and reads as \"replying to\" with the start of that message; Ctrl+O on a reply goes to the message it answers. With a mouse, double-click an item for what Enter does, and right-click a list for its menu.\n\
 Ctrl+Shift+L links a new device to your account, with the code it shows.\n\
 Ctrl+Shift+K opens the Heimdall link on the clipboard: a channel link adds the channel, a login link logs in after asking, and an invitation is for creating a new account.\n\
 Ctrl+1, Ctrl+2, Ctrl+3 and Ctrl+4 set your status to available, away, busy or invisible. Ctrl+Shift+M sets a status message.\n\
@@ -1149,18 +1150,48 @@ impl App {
         self.history.get(i).cloned()
     }
 
+    /// Selects the message the selected history item answers, if the list
+    /// has it; says what is known of it otherwise.
+    fn go_to_original(&mut self) {
+        let Some(item) = self.selected_history() else {
+            self.say("Select an item in the history list first.");
+            return;
+        };
+        let found = match item.reply.as_ref().map(|r| &r.original) {
+            Some(Original::Known { id, .. }) => self.history.iter().position(|i| i.id == *id),
+            _ => None,
+        };
+        match found {
+            Some(at) => {
+                // The selection moving is what a screen reader reads, and
+                // what shows on screen.
+                self.w.history.set_selection(at as u32, true);
+                self.w.history.ensure_visible(at as i32);
+                self.w.history.set_focus();
+            }
+            None => {
+                let text = match item.reply.as_ref().map(|r| &r.original) {
+                    None => "This item does not answer another.".to_string(),
+                    Some(Original::Deleted) => "The message it answers was deleted.".into(),
+                    Some(Original::Unknown) => {
+                        "The message it answers is not on this computer.".into()
+                    }
+                    Some(Original::Known { name, excerpt, .. }) => format!(
+                        "It answers a message from {name} that is no longer in the list: \"{excerpt}\""
+                    ),
+                };
+                self.say(&text);
+            }
+        }
+    }
+
     /// A message came: read out, unless solo is on for another
     /// conversation or reading is off; counted unread unless it is the
     /// conversation in view.
     fn message_came(&mut self, conversation: &Target, item: &HistoryItem) {
-        let ItemKind::Text { text } = &item.kind else {
+        let Some(line) = item.announcement(engine::target_name(conversation)) else {
             return;
         };
-        let line = format!(
-            "{} in {}: {text}",
-            item.name,
-            engine::target_name(conversation)
-        );
         let in_view = self.history_of.as_ref() == Some(conversation);
         if !in_view {
             *self.unread.entry(conversation.clone()).or_default() += 1;
@@ -1808,24 +1839,45 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
         }
         ID_INVISIBLE => app.borrow().set_availability(Availability::Invisible),
         ID_MESSAGE | ID_H_REPLY => {
-            let selected = app.borrow().selected().map(Item::target);
+            // A reply answers the item selected in the history list, in
+            // the conversation that list shows.
+            let (selected, replying) = {
+                let a = app.borrow();
+                match (id == ID_H_REPLY).then(|| a.selected_history()).flatten() {
+                    Some(item) => (a.history_of.clone(), Some(item)),
+                    None => (a.selected().map(Item::target), None),
+                }
+            };
             let Some(to) = selected else {
                 app.borrow_mut().say("Select a conversation first.");
                 return;
             };
-            let replying = if id == ID_H_REPLY {
-                app.borrow().selected_history()
-            } else {
-                None
-            };
-            let question = match replying {
-                Some(item) => format!("Reply to {}:", item.name),
+            let question = match &replying {
+                Some(item) => format!(
+                    "Reply to {}, \"{}\":",
+                    if item.own {
+                        "yourself"
+                    } else {
+                        item.name.as_str()
+                    },
+                    item.excerpt()
+                ),
                 None => format!("Message to {}:", engine::target_name(&to)),
             };
-            if let Some(text) = ask(&frame, &question, "Message") {
-                app.borrow().send(Command::SendMessage { to, text });
+            let title = if replying.is_some() {
+                "Reply"
+            } else {
+                "Message"
+            };
+            if let Some(text) = ask(&frame, &question, title) {
+                app.borrow().send(Command::SendMessage {
+                    to,
+                    text,
+                    reply_to: replying.map(|item| item.id),
+                });
             }
         }
+        ID_H_ORIGINAL => app.borrow_mut().go_to_original(),
         ID_NUDGE | ID_PLAY_MISSED | ID_KEEP | ID_CLEAR_HISTORY => {
             let selected = app.borrow().selected().map(Item::target);
             let Some(target) = selected else {
@@ -2165,7 +2217,11 @@ fn history_menu(app: &Shared) {
             menu = menu
                 .append_item(ID_H_PLAY, "&Play\tEnter", "Play this turn")
                 .append_item(ID_STOP_PLAYING, "&Stop playing\tEscape", "Stop playing")
-                .append_item(ID_H_REPLY, "Reply in &text", "Write a message back")
+                .append_item(
+                    ID_H_REPLY,
+                    "Reply in &text",
+                    "Write a message that answers this turn",
+                )
                 .append_item(
                     ID_H_HEARD,
                     if *heard {
@@ -2178,9 +2234,20 @@ fn history_menu(app: &Shared) {
         }
         ItemKind::Text { .. } => {
             menu = menu
-                .append_item(ID_H_REPLY, "&Reply\tEnter", "Write a message back")
+                .append_item(
+                    ID_H_REPLY,
+                    "&Reply\tEnter",
+                    "Write a message that answers this one",
+                )
                 .append_item(ID_H_COPY, "&Copy text", "Copy the message");
         }
+    }
+    if item.reply.is_some() {
+        menu = menu.append_item(
+            ID_H_ORIGINAL,
+            "Go to the &original\tCtrl+O",
+            "Select the message this one answers",
+        );
     }
     menu = menu
         .append_item(ID_TALK, "Reply by &talking", "Talk to this conversation")
@@ -3421,6 +3488,32 @@ fn main() {
             });
         }
 
+        // The mouse does what the keys do: a double-click in the history
+        // list is Enter, and a right-click on either list opens the menu
+        // of what is selected in it (the list box cannot say which row
+        // is under the pointer, so the click itself selects nothing).
+        {
+            let app = app.clone();
+            history.on_item_double_clicked(move |_| {
+                let app = app.clone();
+                later(move |_| action(&app, ID_H_PLAY));
+            });
+        }
+        {
+            let app = app.clone();
+            history.on_mouse_right_up(move |_| {
+                let app = app.clone();
+                later(move |_| history_menu(&app));
+            });
+        }
+        {
+            let app = app.clone();
+            list.on_mouse_right_up(move |_| {
+                let app = app.clone();
+                later(move |_| conversation_menu(&app));
+            });
+        }
+
         // Logging in.
         let on_login = {
             let app = app.clone();
@@ -3529,6 +3622,15 @@ fn main() {
                     }
                     if code == Some(WXK_ESCAPE) {
                         a.send(Command::StopPlaying);
+                        return;
+                    }
+                    // Control+O: to the message a reply answers.
+                    if code == Some('O' as i32)
+                        && key.control_down()
+                        && !key.shift_down()
+                        && !key.alt_down()
+                    {
+                        a.go_to_original();
                         return;
                     }
                 }

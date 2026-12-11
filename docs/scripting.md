@@ -53,7 +53,12 @@ The commands are the ones the apps themselves send. A conversation is
 {"TalkStart":{"kind":"contact","name":"kim@example.org"}}
 "TalkStop"
 {"SendMessage":{"to":{"kind":"channel","name":"Lobby"},"text":"Back in five."}}
+{"SendMessage":{"to":{"kind":"channel","name":"Lobby"},"text":"Yes.","reply_to":41}}
 ```
+
+`reply_to` makes the message a reply. Its value is the `id` of an item of
+that conversation as this computer numbers it, taken from an `Item` or
+`History` event; an item's `reply` field says what it answers in turn.
 
 The full list of commands and events is the `Command` and `Event` types
 in `crates/heimdall-core/src/engine.rs`. They are still changing as

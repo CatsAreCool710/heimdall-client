@@ -102,6 +102,14 @@ pub enum Input {
     Invitations(String),
     /// The settings command (`settings list`, `get NAME`, `set NAME VALUE`).
     Settings(crate::settings::Ask),
+    /// Answer an item of the history last shown (`history reply N TEXT`).
+    Reply {
+        item: Pick,
+        text: String,
+    },
+    /// Show the message an item of the history last shown answers
+    /// (`history original N`).
+    Original(Pick),
     /// Log out for good on this computer.
     Logout,
     /// Ask for the current and the new password, unseen, and change it.
@@ -116,6 +124,94 @@ pub enum Input {
     Quit,
     /// Something to tell the user instead.
     Say(String),
+}
+
+/// Which item of the history `history reply` and `history original` mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pick {
+    /// Its number in the history last shown, from 1.
+    Number(usize),
+    /// The newest message that came from someone else.
+    Last,
+}
+
+impl Pick {
+    /// The item meant, from the history last shown, oldest first: the
+    /// numbers are those it was listed with.
+    pub fn of<'a>(
+        &self,
+        shown: &'a [crate::history::HistoryItem],
+    ) -> Result<&'a crate::history::HistoryItem, String> {
+        if shown.is_empty() {
+            return Err("Show the conversation's history first: type history.".into());
+        }
+        match self {
+            Pick::Number(n) => n
+                .checked_sub(1)
+                .and_then(|i| shown.get(i))
+                .ok_or_else(|| format!("The history shown has items 1 to {}.", shown.len())),
+            Pick::Last => shown
+                .iter()
+                .rev()
+                .find(|i| !i.own && matches!(i.kind, crate::history::ItemKind::Text { .. }))
+                .ok_or_else(|| "No message from someone else is in the history shown.".into()),
+        }
+    }
+}
+
+/// `history reply N TEXT` and `history original N`.
+fn history_item(sub: &str, args: &str) -> Input {
+    let (which, text) = split_word(args);
+    let pick = match which.as_str() {
+        "last" => Some(Pick::Last),
+        n => n.parse().ok().filter(|n| *n > 0).map(Pick::Number),
+    };
+    match (sub, pick) {
+        ("reply", Some(item)) if !text.is_empty() => Input::Reply {
+            item,
+            text: text.to_string(),
+        },
+        ("reply", _) => Input::Say(
+            "Type history reply, the number of the message in the history shown (or last), then your answer."
+                .into(),
+        ),
+        (_, Some(item)) if text.is_empty() => Input::Original(item),
+        _ => Input::Say(
+            "Type history original and the number of the reply in the history shown (or last)."
+                .into(),
+        ),
+    }
+}
+
+/// How the history is listed in the terminal clients: each item with its
+/// number, for `history reply` and `history original`.
+pub fn history_lines(items: &[crate::history::HistoryItem]) -> Vec<String> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| format!("{}. {}", i + 1, item.line()))
+        .collect()
+}
+
+/// What `history original` says of an item: the message it answers.
+pub fn original_line(
+    item: &crate::history::HistoryItem,
+    shown: &[crate::history::HistoryItem],
+) -> String {
+    use crate::history::Original;
+    match item.reply.as_ref().map(|r| &r.original) {
+        None => "That item does not answer another.".into(),
+        Some(Original::Deleted) => "The message it answers was deleted.".into(),
+        Some(Original::Unknown) => "The message it answers is not on this computer.".into(),
+        Some(Original::Known {
+            id, name, excerpt, ..
+        }) => match shown.iter().position(|i| i.id == *id) {
+            Some(at) => format!("It answers {}. {}", at + 1, shown[at].line()),
+            None => format!(
+                "It answers a message from {name} that is not in the history shown: \"{excerpt}\""
+            ),
+        },
+    }
 }
 
 /// The account commands about logging in safely: second factors, and
@@ -248,7 +344,7 @@ Channels: channel create NAME, or channel create private NAME for an invite-only
   channel mute and channel unmute; channel read on, off or default reads its messages aloud or not, whatever the app's setting.
   channel invitations lists invitations waiting; channel invitations join N or decline N answers one; channel invitations auto on joins those from verified contacts at once, auto off has them wait.
 Contacts: contact add ADDRESS, contact remove [NAME], contact words [NAME] shows the safety words, contact verify [NAME], contact unverify [NAME], contact accept [NAME] takes their new keys. contact hear [NAME] says who can hear your conversation. contact mute [NAME], contact unmute [NAME], contact read on, off or default [NAME].
-History: history [NAME] shows what this device kept. history clear [NAME], or history clear all, deletes it from this device. history keep [NAME] DAYS HOURS sets how long the server keeps a conversation's messages and voice; history keep [NAME] off keeps none.
+History: history [NAME] shows what this device kept, each item with a number. history reply N TEXT answers item N of the history last shown, and history reply last TEXT the newest message from someone else in it; the answer says which message it answers, sealed with it. history original N shows the message that item N answers. history clear [NAME], or history clear all, deletes it from this device. history keep [NAME] DAYS HOURS sets how long the server keeps a conversation's messages and voice; history keep [NAME] off keeps none.
 Account: account devices lists the devices that stay logged in as you; account forget-device N logs out number N. account password changes your password and logs out your other devices. account paste asks for a Heimdall link (not shown) and opens it. account link CODE links a new device. account recovery makes a new recovery key. account recover WORDS restores keys on an unlinked device. account startover makes new keys on an unlinked device. account changekeys shuts out every other device. account login after a disconnect. account logout forgets this computer's login and keys, after asking.
   account security shows your second factors. account totp on sets up an authenticator app; account totp confirm CODE finishes; account totp off CODE turns it off. account backup-codes CODE makes new backup codes. account passkeys lists passkeys; account passkey remove N removes one. account code CODE answers a login that asks for a code. account approve CODE logs in a browser that shows that code.
 Channel admins: channel limit SECONDS, kick NAME, ban NAME, unban NAME, admin NAME, unadmin NAME, servers open, servers allow DOMAIN..., servers block DOMAIN..., keep DAYS HOURS or keep off, private makes it invite-only, public makes it public; each can end with in CHANNEL. channel welcome TEXT or welcome off sets the chosen channel's welcome message.
@@ -287,6 +383,7 @@ pub fn parse(line: &str, ctx: &Context) -> Input {
         "history" | "hist" => {
             let (sub, args) = split_word(rest);
             match sub.as_str() {
+                "reply" | "original" => return history_item(&sub, args),
                 "clear" | "keep" | "show" => ("history", sub, args),
                 // history NAME shows that conversation's.
                 _ => ("history", "show".to_string(), rest),
@@ -689,6 +786,7 @@ fn message(rest: &str, ctx: &Context) -> Input {
         Ok(to) => Input::Engine(Command::SendMessage {
             to,
             text: text.to_string(),
+            reply_to: None,
         }),
         Err(e) => Input::Say(e),
     }
@@ -1120,17 +1218,114 @@ mod tests {
     }
 
     #[test]
+    fn history_reply_and_original_pick_items_of_the_history_shown() {
+        use crate::history::{HistoryItem, ItemKind, Original, Reply};
+        let lobby = Target::Channel("Lobby".into());
+        assert!(matches!(
+            run("history reply 2 on my way", Some(&lobby)),
+            Input::Reply { item: Pick::Number(2), text } if text == "on my way"
+        ));
+        assert!(matches!(
+            run("hist reply last yes", None),
+            Input::Reply { item: Pick::Last, text } if text == "yes"
+        ));
+        assert!(matches!(
+            run("history original 3", None),
+            Input::Original(Pick::Number(3))
+        ));
+        // No number, no text, or a number that is none: told how.
+        for line in [
+            "history reply",
+            "history reply 2",
+            "history reply 0 hello",
+            "history reply two hello",
+            "history original",
+            "history original 2 extra",
+        ] {
+            assert!(matches!(run(line, None), Input::Say(_)), "{line}");
+        }
+        // history NAME still shows a conversation.
+        assert!(matches!(
+            run("history Lobby", None),
+            Input::Engine(Command::History(t)) if t == lobby
+        ));
+
+        let item = |id: i64, own: bool, text: &str, reply: Option<Reply>| HistoryItem {
+            id,
+            room: "r".into(),
+            seq: 0,
+            uid: format!("uid-{id}"),
+            at: 0,
+            from: "sam@example.org".into(),
+            name: if own { "You".into() } else { "Sam".into() },
+            own,
+            kind: ItemKind::Text { text: text.into() },
+            reply,
+        };
+        let answers = |original| {
+            Some(Reply {
+                uid: "uid-7".into(),
+                original,
+            })
+        };
+        let shown = vec![
+            item(7, false, "where are you", None),
+            item(
+                8,
+                true,
+                "on my way",
+                answers(Original::Known {
+                    id: 7,
+                    from: "sam@example.org".into(),
+                    name: "Sam".into(),
+                    own: false,
+                    excerpt: "where are you".into(),
+                }),
+            ),
+            item(9, true, "hello", answers(Original::Deleted)),
+            item(10, true, "again", answers(Original::Unknown)),
+        ];
+        assert_eq!(Pick::Number(2).of(&shown).unwrap().id, 8);
+        assert_eq!(Pick::Last.of(&shown).unwrap().id, 7);
+        assert!(Pick::Number(5).of(&shown).is_err());
+        assert!(Pick::Number(1).of(&[]).is_err());
+        assert!(Pick::Last.of(&shown[1..]).is_err());
+        let lines = history_lines(&shown);
+        assert!(lines[0].starts_with("1. Sam, "));
+        assert!(lines[1].starts_with("2. You, "));
+        assert!(lines[1].ends_with(", replying to Sam, \"where are you\": on my way"));
+        assert!(original_line(&shown[1], &shown).starts_with("It answers 1. Sam, "));
+        // The original is kept but not in the list shown.
+        assert_eq!(
+            original_line(&shown[1], &shown[1..]),
+            "It answers a message from Sam that is not in the history shown: \"where are you\""
+        );
+        assert_eq!(
+            original_line(&shown[2], &shown),
+            "The message it answers was deleted."
+        );
+        assert_eq!(
+            original_line(&shown[3], &shown),
+            "The message it answers is not on this computer."
+        );
+        assert_eq!(
+            original_line(&shown[0], &shown),
+            "That item does not answer another."
+        );
+    }
+
+    #[test]
     fn messages_go_to_the_chosen_or_named_conversation() {
         let current = Target::Channel("Lobby".into());
         match run("msg on my way: soon", Some(&current)) {
-            Input::Engine(Command::SendMessage { to, text }) => {
+            Input::Engine(Command::SendMessage { to, text, .. }) => {
                 assert_eq!(to, current);
                 assert_eq!(text, "on my way: soon");
             }
             other => panic!("{other:?}"),
         }
         match run("msg sam: hello", Some(&current)) {
-            Input::Engine(Command::SendMessage { to, text }) => {
+            Input::Engine(Command::SendMessage { to, text, .. }) => {
                 assert_eq!(to, Target::Contact("Sam@example.org".into()));
                 assert_eq!(text, "hello");
             }
@@ -1138,7 +1333,7 @@ mod tests {
         }
         // Not a shortened name: that is part of the message.
         match run("msg s: hi", Some(&current)) {
-            Input::Engine(Command::SendMessage { to, text }) => {
+            Input::Engine(Command::SendMessage { to, text, .. }) => {
                 assert_eq!(to, current);
                 assert_eq!(text, "s: hi");
             }

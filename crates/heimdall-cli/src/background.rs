@@ -280,6 +280,12 @@ pub(crate) fn one_shot(args: &Args) -> ExitCode {
             wait = sent.load(Ordering::Relaxed);
         }
         Input::Say(text) => fail(&mut code, &text),
+        // They count in a history shown before, which a single command
+        // has not.
+        Input::Reply { .. } | Input::Original(_) => fail(
+            &mut code,
+            "history reply and history original work on the history shown: start heimdall-cli or heimdall-tui, type history, then the command.",
+        ),
         Input::Engine(command) | Input::Confirm(command, _) if !control::allowed(&command) => fail(
             &mut code,
             &format!(

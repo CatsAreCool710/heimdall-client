@@ -1152,8 +1152,29 @@ mod tests {
             line(&Command::SendMessage {
                 to: Target::Contact("sam@example.org".into()),
                 text: "hello".into(),
+                reply_to: None,
             }),
             r#"{"SendMessage":{"to":{"kind":"contact","name":"sam@example.org"},"text":"hello"}}"#
+        );
+        // A reply names the item it answers by its number on this computer.
+        assert_eq!(
+            line(&Command::SendMessage {
+                to: Target::Channel("Lobby".into()),
+                text: "yes".into(),
+                reply_to: Some(41),
+            }),
+            r#"{"SendMessage":{"to":{"kind":"channel","name":"Lobby"},"text":"yes","reply_to":41}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Command>(
+                r#"{"SendMessage":{"to":{"kind":"channel","name":"Lobby"},"text":"yes"}}"#
+            )
+            .unwrap(),
+            Command::SendMessage {
+                to: Target::Channel("Lobby".into()),
+                text: "yes".into(),
+                reply_to: None,
+            }
         );
         let event = |e: &Event| serde_json::to_string(e).unwrap();
         assert_eq!(

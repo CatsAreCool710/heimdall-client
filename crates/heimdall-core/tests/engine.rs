@@ -1414,7 +1414,17 @@ async fn changing_keys_shuts_out_other_devices_and_keeps_the_lists() {
     laptop
         .wait(|e| *e == Event::Secured(Target::Contact("Sam".into())))
         .await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Each hears the other only once the other's device checks out
+    // against the new keys: the lists that come from here on say so, as
+    // who can hear.
+    let hears = |name: &'static str| {
+        move |e: &Event| {
+            matches!(e, Event::Lists { contacts, .. }
+                if contacts.iter().any(|c| c.name == name && c.can_hear))
+        }
+    };
+    laptop.wait(hears("Sam")).await;
+    sam.wait(hears("Kim")).await;
     laptop.send(Command::TalkStart(Target::Contact("Sam".into())));
     sam.wait_say("Kim talking to you").await;
     laptop.send(Command::TalkStop);
@@ -1533,12 +1543,21 @@ async fn keys_carry_over_and_logging_out_deletes_them() {
     kim.send(Command::Quit);
     kim.wait(|e| matches!(e, Event::Closed(_))).await;
     assert!(store.exists());
+    // Sam sees Kim gone.
+    sam.wait(|e| {
+        matches!(e, Event::Lists { channels, .. }
+            if channels.iter().any(|c| c.name == "Lobby" && c.online == 0))
+    })
+    .await;
 
     // Next session: the same device catches up with the group it is in,
     // without joining again, and is heard.
     let mut kim = Client::start_with(kim_login());
     kim.wait(|e| *e == Event::Secured(lobby.clone())).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Kim tells the channel it is there only once everyone in its group
+    // checks out, which is also when it may talk: so once Sam sees Kim
+    // there again, Kim is ready.
+    sam.wait_online("Lobby", 1).await;
     kim.send(Command::TalkStart(lobby.clone()));
     sam.wait_say("Kim talking in Lobby").await;
     kim.send(Command::TalkStop);
@@ -1593,6 +1612,7 @@ async fn messages_and_nudges_between_contacts_and_catching_up() {
     kim.send(Command::SendMessage {
         to: to_sam.clone(),
         text: "on my way".into(),
+        reply_to: None,
     });
     let got = sam
         .wait(|e| matches!(e, Event::Item { live: true, .. }) && text_of(e).is_some())
@@ -1624,6 +1644,7 @@ async fn messages_and_nudges_between_contacts_and_catching_up() {
     kim.send(Command::SendMessage {
         to: to_sam.clone(),
         text: "where are you".into(),
+        reply_to: None,
     });
     tokio::time::sleep(Duration::from_millis(300)).await;
     let mut sam = Client::start_with(sam_login());
@@ -1659,6 +1680,172 @@ async fn messages_and_nudges_between_contacts_and_catching_up() {
     });
     sam.wait(|e| matches!(e, Event::ItemRemoved { conversation, .. } if *conversation == to_kim))
         .await;
+}
+
+/// The message an item answers, as this device knows it.
+fn original_of(e: &Event) -> Option<heimdall_core::history::Original> {
+    match e {
+        Event::Item { item, .. } => item.reply.as_ref().map(|r| r.original.clone()),
+        _ => None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replies_name_what_they_answer_live_after_catching_up_and_once_it_is_deleted() {
+    use heimdall_core::history::Original;
+    let server = start_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("sam.db");
+    let sam_login = || Login {
+        server: server.to_string(),
+        username: "Sam".into(),
+        secret: Secret::Password(PASSWORD.into()),
+        remember_as: None,
+        key_store: Some(store.clone()),
+    };
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::start_with(sam_login());
+    sam.wait(|e| matches!(e, Event::Lists { .. })).await;
+    befriend(&mut kim, &mut sam).await;
+    let to_sam = Target::Contact("Sam".into());
+    let to_kim = Target::Contact("Kim".into());
+
+    kim.send(Command::SendMessage {
+        to: to_sam.clone(),
+        text: "where are you".into(),
+        reply_to: None,
+    });
+    let Event::Item { item: asked, .. } = sam
+        .wait(|e| text_of(e).as_deref() == Some("where are you"))
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(asked.reply, None);
+
+    // Sam answers it. Sam's own copy knows what it answers...
+    sam.send(Command::SendMessage {
+        to: to_kim.clone(),
+        text: "on my way".into(),
+        reply_to: Some(asked.id),
+    });
+    let own = sam
+        .wait(|e| text_of(e).as_deref() == Some("on my way"))
+        .await;
+    assert!(
+        matches!(original_of(&own), Some(Original::Known { id, own: false, ref excerpt, .. }) if id == asked.id && excerpt == "where are you"),
+        "{own:?}"
+    );
+    // ...and Kim hears which of her messages it answers.
+    let got = kim
+        .wait(|e| {
+            matches!(e, Event::Item { live: true, .. })
+                && text_of(e).as_deref() == Some("on my way")
+        })
+        .await;
+    let Event::Item { item: answer, .. } = got else {
+        unreachable!()
+    };
+    let Some(Original::Known {
+        own: true,
+        name,
+        from,
+        excerpt,
+        ..
+    }) = answer.reply.as_ref().map(|r| r.original.clone())
+    else {
+        panic!("{answer:?}")
+    };
+    assert_eq!(name, "You");
+    assert_eq!(from, "kim@example.org");
+    assert_eq!(excerpt, "where are you");
+    assert!(
+        answer
+            .announcement("Sam")
+            .unwrap()
+            .ends_with(" in Sam, replying to you, \"where are you\": on my way"),
+        "{:?}",
+        answer.announcement("Sam")
+    );
+
+    // Sam is away while Kim answers the answer; back on the same device,
+    // the message caught up on still names what it answers.
+    sam.send(Command::Quit);
+    sam.wait(|e| matches!(e, Event::Closed(_))).await;
+    kim.send(Command::SendMessage {
+        to: to_sam.clone(),
+        text: "see you soon".into(),
+        reply_to: Some(answer.id),
+    });
+    kim.wait(|e| text_of(e).as_deref() == Some("see you soon"))
+        .await;
+    let mut sam = Client::start_with(sam_login());
+    sam.wait_say("1 new message in Kim").await;
+    sam.send(Command::History(to_kim.clone()));
+    let Event::History { items, .. } = sam.wait(|e| matches!(e, Event::History { .. })).await
+    else {
+        unreachable!()
+    };
+    let last = items.last().unwrap();
+    assert!(last.line().ends_with(": see you soon"), "{}", last.line());
+    assert!(
+        matches!(&last.reply.as_ref().unwrap().original, Original::Known { own: true, name, excerpt, .. } if name == "You" && excerpt == "on my way"),
+        "{last:?}"
+    );
+    // The stored copy of Sam's own reply reads the same after the restart.
+    let mine = items.iter().find(|i| i.own).unwrap();
+    assert!(
+        matches!(&mine.reply.as_ref().unwrap().original, Original::Known { id, own: false, .. } if *id == asked.id),
+        "{mine:?}"
+    );
+
+    // Kim deletes the first message for everyone: on both devices the
+    // answer stays, and now says that what it answers was deleted.
+    kim.send(Command::History(to_sam.clone()));
+    let Event::History { items, .. } = kim.wait(|e| matches!(e, Event::History { .. })).await
+    else {
+        unreachable!()
+    };
+    let first = items
+        .iter()
+        .find(|i| i.own && i.seq > 0 && i.line().ends_with("where are you"))
+        .expect("Kim's own, numbered by the server");
+    kim.send(Command::DeleteItem {
+        conversation: to_sam.clone(),
+        id: first.id,
+        everywhere: true,
+    });
+    for client in [&mut kim, &mut sam] {
+        let changed = client
+            .wait(|e| {
+                text_of(e).as_deref() == Some("on my way")
+                    && original_of(e) == Some(Original::Deleted)
+            })
+            .await;
+        let Event::Item { item, live, .. } = changed else {
+            unreachable!()
+        };
+        assert!(!live);
+        assert!(
+            item.line()
+                .ends_with(", replying to a deleted message: on my way"),
+            "{}",
+            item.line()
+        );
+    }
+
+    // Answering an item that is gone: said, and sent as a message of its
+    // own, which names nothing.
+    kim.send(Command::SendMessage {
+        to: to_sam,
+        text: "never mind".into(),
+        reply_to: Some(first.id),
+    });
+    kim.wait_say("no longer on this computer").await;
+    let plain = sam
+        .wait(|e| text_of(e).as_deref() == Some("never mind"))
+        .await;
+    assert_eq!(original_of(&plain), None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2263,6 +2450,7 @@ async fn display_names_and_status_messages_reach_contacts_sealed() {
     kim.send(Command::SendMessage {
         to: Target::Contact("Sam".into()),
         text: "hello".into(),
+        reply_to: None,
     });
     let got = sam
         .wait(|e| matches!(e, Event::Item { live: true, .. }) && text_of(e).is_some())
@@ -2443,6 +2631,7 @@ async fn a_muted_contact_makes_no_sound() {
     kim.send(Command::SendMessage {
         to: Target::Contact("Sam".into()),
         text: "quiet please".into(),
+        reply_to: None,
     });
     sam.wait(|e| matches!(e, Event::Item { live: true, .. }) && text_of(e).is_some())
         .await;
@@ -2450,6 +2639,7 @@ async fn a_muted_contact_makes_no_sound() {
     kim.send(Command::SendMessage {
         to: Target::Contact("Sam".into()),
         text: "after the nudge".into(),
+        reply_to: None,
     });
     // Kept, but no tone and nothing said.
     sam.wait(|e| {

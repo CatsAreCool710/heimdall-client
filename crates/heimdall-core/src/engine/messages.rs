@@ -17,7 +17,7 @@ use heimdall_e2ee::{Member, Turn};
 use heimdall_proto::Availability;
 use heimdall_proto::{
     MAX_HISTORY_BATCH, MAX_TEXT_CHARS, Retention, RoomRequest, StoredMessage, Target, TurnInfo,
-    from_b64, to_b64,
+    from_b64, is_item_id, to_b64,
 };
 use tokio::time::Instant;
 
@@ -26,7 +26,7 @@ use super::{
     room, unix_now,
 };
 use crate::audio::Tone;
-use crate::history::{HistoryItem, ItemKind, Kept, NewContent, NewItem};
+use crate::history::{HistoryItem, ItemKind, Kept, NewContent, NewItem, Original};
 
 /// The stream number stored turns play on: apart from rooms' and Echo's.
 pub(super) const REPLAY_STREAM: u32 = u32::MAX - 1;
@@ -41,8 +41,6 @@ const NUDGE_QUIET: Duration = Duration::from_secs(15);
 /// The most frames of one turn recorded here: 8 MiB of 60-byte frames is
 /// far more than any turn limit.
 pub(super) const MAX_RECORDED: usize = 60_000;
-/// A message id longer than this is not one of ours.
-const MAX_UID: usize = 64;
 /// The longest past epochs' keys are kept for reading stored history,
 /// whatever the server says: text, then voice.
 const MOST_TEXT_DAYS: u32 = 90;
@@ -78,6 +76,8 @@ enum Opened {
     Text {
         uid: String,
         body: String,
+        /// The id of the message it answers, if it says so.
+        reply_to: Option<String>,
         checked: Checked,
     },
     Remove {
@@ -171,19 +171,22 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             return None;
         }
         match &checked.note {
-            Note::Text { id: uid, body } if !uid.is_empty() && uid.len() <= MAX_UID => {
-                Some(Opened::Text {
-                    uid: uid.clone(),
-                    body: one_line(body, MAX_TEXT_CHARS),
-                    checked,
-                })
-            }
-            Note::Remove { id: uid } if !uid.is_empty() && uid.len() <= MAX_UID => {
-                Some(Opened::Remove {
-                    uid: uid.clone(),
-                    checked,
-                })
-            }
+            Note::Text {
+                id: uid,
+                body,
+                reply_to,
+            } if is_item_id(uid) => Some(Opened::Text {
+                uid: uid.clone(),
+                body: one_line(body, MAX_TEXT_CHARS),
+                // An id that is not one, or its own: the message is kept
+                // as one that answers nothing.
+                reply_to: reply_to.clone().filter(|to| is_item_id(to) && to != uid),
+                checked,
+            }),
+            Note::Remove { id: uid } if is_item_id(uid) => Some(Opened::Remove {
+                uid: uid.clone(),
+                checked,
+            }),
             _ => None,
         }
     }
@@ -257,13 +260,25 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         sha2::Sha256::digest(self.deletion_token(id, uid)).to_vec()
     }
 
-    /// An item with its sender's name as the user knows them.
+    /// An item with its sender's name as the user knows them, and, for a
+    /// reply, the name of who it answers.
     fn named(&self, mut item: HistoryItem) -> HistoryItem {
         item.name = if item.own {
             "You".into()
         } else {
             self.display(&item.from)
         };
+        if let Some(reply) = &mut item.reply
+            && let Original::Known {
+                from, name, own, ..
+            } = &mut reply.original
+        {
+            *name = if *own {
+                "You".into()
+            } else {
+                self.display(from)
+            };
+        }
         item
     }
 
@@ -443,8 +458,13 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             self.number_own(id, seq, data);
             return None;
         };
-        let (uid, body, checked) = match opened {
-            Opened::Text { uid, body, checked } => (uid, body, checked),
+        let (uid, body, reply_to, checked) = match opened {
+            Opened::Text {
+                uid,
+                body,
+                reply_to,
+                checked,
+            } => (uid, body, reply_to, checked),
             Opened::Remove { uid, checked } => {
                 self.removal(id, &uid, &checked.member);
                 return None;
@@ -468,6 +488,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 from: &checked.member.address,
                 own,
                 uid: &uid,
+                reply_to: reply_to.as_deref(),
                 content: NewContent::Text(&body),
             },
             live,
@@ -532,8 +553,17 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 id: item.id,
             });
         }
+        self.answers_changed(id, uid);
         if item.is_missed() {
             self.missed_changed();
+        }
+    }
+
+    /// The item `uid` of a room is gone: the messages that answer it now
+    /// say so, where they are shown.
+    fn answers_changed(&mut self, id: &str, uid: &str) {
+        for answer in self.history.replies_to(id, uid).unwrap_or_default() {
+            self.item_changed(id, answer, false);
         }
     }
 
@@ -600,6 +630,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 from: &member.address,
                 own,
                 uid: &uid,
+                reply_to: None,
                 content: NewContent::Voice {
                     millis: t.millis,
                     frames: None,
@@ -649,6 +680,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 from,
                 own: from == self.address,
                 uid: &uid,
+                reply_to: None,
                 content: NewContent::Voice {
                     millis,
                     frames: Some(&frames),
@@ -742,7 +774,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         Ok(id)
     }
 
-    pub(super) fn send_message(&mut self, to: Target, text: String) -> Vec<Out> {
+    pub(super) fn send_message(
+        &mut self,
+        to: Target,
+        text: String,
+        reply_to: Option<i64>,
+    ) -> Vec<Out> {
         let text = one_line(&text, usize::MAX);
         if text.is_empty() {
             return Vec::new();
@@ -761,10 +798,25 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 return Vec::new();
             }
         };
+        // What it answers: an item of this conversation still kept here.
+        // One that is gone (deleted meanwhile, say) is not pointed at; the
+        // message goes all the same, as the user wrote it to be sent.
+        let answered = reply_to.and_then(|item| {
+            self.history
+                .item(item)
+                .ok()
+                .flatten()
+                .filter(|found| found.room == id)
+        });
+        if reply_to.is_some() && answered.is_none() {
+            self.say("The message you are answering is no longer on this computer, so yours is sent as a message of its own.");
+        }
+        let reply_uid = answered.map(|found| found.uid);
         let uid = uuid::Uuid::now_v7().to_string();
         let note = Note::Text {
             id: uid.clone(),
             body: text.clone(),
+            reply_to: reply_uid.clone(),
         };
         let Some(data) =
             Self::text_plain(&note).and_then(|plain| self.keys.seal_text(&id, &plain).ok())
@@ -796,6 +848,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 from: &address,
                 own: true,
                 uid: &uid,
+                reply_to: reply_uid.as_deref(),
                 content: NewContent::Text(&text),
             },
             true,
@@ -975,6 +1028,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             conversation: of,
             id: item,
         });
+        self.answers_changed(&id, &found.uid);
         if found.is_missed() {
             self.missed_changed();
         }

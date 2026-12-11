@@ -395,10 +395,15 @@ pub enum Command {
     Solo(Option<Target>),
     /// Get a contact's attention, or a channel's for its admins.
     Nudge(Target),
-    /// Send a text message.
+    /// Send a text message. With `reply_to`, it answers that item of the
+    /// conversation's history (its number on this device, as
+    /// [`crate::history::HistoryItem::id`]): the link travels inside the
+    /// sealed message.
     SendMessage {
         to: Target,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<i64>,
     },
     /// Show a conversation's history on this device ([`Event::History`]).
     History(Target),
@@ -991,8 +996,15 @@ enum Note {
     /// is the turn's random id: its audio opens only with it.
     Talk { turn: String },
     /// A text message, sent as an MLS application message. `id` is a UUID
-    /// (version 7), so a copy that comes twice shows once.
-    Text { id: String, body: String },
+    /// (version 7), so a copy that comes twice shows once. `reply_to` is
+    /// the id of the message or turn it answers, if it answers one: sealed
+    /// with the rest, so the server does not learn what answers what.
+    Text {
+        id: String,
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<String>,
+    },
     /// Get the others' attention.
     Nudge,
     /// Delete a message or turn (`id`, its own id) for everyone: sent, as
@@ -4772,7 +4784,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             }
             Command::Moderate { channel, what } => self.moderate(&channel, what),
             Command::Nudge(to) => self.nudge(to),
-            Command::SendMessage { to, text } => self.send_message(to, text),
+            Command::SendMessage { to, text, reply_to } => self.send_message(to, text, reply_to),
             Command::History(of) => {
                 self.show_history(of);
                 Vec::new()

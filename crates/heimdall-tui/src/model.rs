@@ -32,7 +32,7 @@ pub const KEYS: &str = "\
 Keys: Tab and Shift+Tab move between the conversation list, the history, the activity log and the command line.
 In a list, the Up and Down arrows, Home, End, Page Up and Page Down move. In the conversation list, a letter moves to the next conversation starting with it.
 Enter on a conversation chooses it: talking goes there, and its history is shown.
-Enter on a voice turn in the history plays it; on a message, it starts a reply on the command line.
+Enter on a voice turn in the history plays it; on a message, it starts a reply to that message on the command line (history reply and its number; type your answer after it). Control+O on a reply goes to the message it answers.
 F1 or Control+T starts talking to the chosen conversation; press again to stop. Terminals do not say when a key is let go, so it is a toggle.
 F2 goes to the command line. Up and Down there bring back commands typed before. Enter on an empty command line starts or stops talking, as F1 does.
 Escape stops playback, or closes this help or the settings. F12 shows or hides this help. F9 shows or hides the settings: Up and Down move, and Enter on one puts settings set and its name on the command line, to type its new value.
@@ -472,6 +472,10 @@ pub struct Model {
     pub history_of: Option<Target>,
     pub history: Vec<HistoryItem>,
     pub history_pane: Pane,
+    /// The message Enter in the history started a reply to: its number in
+    /// the list then, and its id, so the reply still answers it if the
+    /// list changed before the reply was sent.
+    reply_mark: Option<(usize, i64)>,
     pub log: Vec<String>,
     pub log_pane: Pane,
     pub help_pane: Pane,
@@ -534,6 +538,7 @@ impl Model {
             history_of: None,
             history: Vec::new(),
             history_pane: Pane::default(),
+            reply_mark: None,
             log: Vec::new(),
             log_pane: Pane::default(),
             help_pane: Pane::default(),
@@ -1256,6 +1261,11 @@ impl Model {
         if self.history_pane.navigate(&key, self.history.len()) {
             return Vec::new();
         }
+        // Control+O goes to the message the selected one answers.
+        if key.code == KeyCode::Char('o') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.go_to_original(self.history_pane.selected);
+            return Vec::new();
+        }
         if key.code != KeyCode::Enter {
             self.type_into_command(&key);
             return Vec::new();
@@ -1272,14 +1282,65 @@ impl Model {
                 id: item.id,
             })],
             ItemKind::Text { .. } => {
-                // A reply: to the chosen conversation as is, else named.
-                if self.current.as_ref() == Some(&conversation) {
-                    self.input.set("msg ");
-                } else {
-                    self.input
-                        .set(&format!("msg {}: ", engine::target_name(&conversation)));
-                }
+                // A reply that names this message: the command line gets
+                // history reply and its number, to type the answer after.
+                let n = self.history_pane.selected + 1;
+                self.reply_mark = Some((n, item.id));
+                self.input.set(&format!("history reply {n} "));
                 self.focus = Focus::Command;
+                Vec::new()
+            }
+        }
+    }
+
+    /// Goes to the message that item `at` of the history answers, if it
+    /// is in the list; says what is known of it otherwise.
+    fn go_to_original(&mut self, at: usize) {
+        let Some(item) = self.history.get(at) else {
+            return;
+        };
+        let original = match item.reply.as_ref().map(|r| &r.original) {
+            Some(heimdall_core::history::Original::Known { id, .. }) => {
+                self.history.iter().position(|i| i.id == *id)
+            }
+            _ => None,
+        };
+        match original {
+            Some(found) => {
+                self.history_pane.selected = found;
+                self.focus = Focus::History;
+            }
+            None => {
+                let text = commands::original_line(item, &self.history);
+                self.say(text);
+            }
+        }
+    }
+
+    /// `history reply N TEXT`: answers item N of the history shown.
+    fn reply(&mut self, item: commands::Pick, text: String) -> Vec<Action> {
+        // Started with Enter on a message: that message, wherever it is
+        // in the list by now.
+        let marked = match (item, self.reply_mark.take()) {
+            (commands::Pick::Number(n), Some((m, id))) if n == m => Some(id),
+            _ => None,
+        };
+        let found = match marked {
+            Some(id) => Ok(id),
+            None => item.of(&self.history).map(|i| i.id),
+        };
+        match (self.history_of.clone(), found) {
+            (Some(to), Ok(id)) => self.engine_command(Command::SendMessage {
+                to,
+                text,
+                reply_to: Some(id),
+            }),
+            (_, Err(e)) => {
+                self.say(e);
+                Vec::new()
+            }
+            (None, _) => {
+                self.say("Choose a conversation first, so its history is shown.");
                 Vec::new()
             }
         }
@@ -1547,6 +1608,15 @@ impl Model {
             }
             Input::Sounds(arg) => return vec![Action::Sounds(arg)],
             Input::Settings(ask) => return self.settings_ask(ask),
+            Input::Reply { item, text } => return self.reply(item, text),
+            Input::Original(item) => match item.of(&self.history).map(|i| i.id) {
+                Ok(id) => {
+                    if let Some(at) = self.history.iter().position(|i| i.id == id) {
+                        self.go_to_original(at);
+                    }
+                }
+                Err(e) => self.say(e),
+            },
             Input::Invitations(arg) => {
                 match commands::invitations(&arg, &self.invitations, self.auto_join) {
                     Ok(command) => return self.engine_command(command),
@@ -1767,13 +1837,9 @@ impl Model {
                 if live
                     && !item.own
                     && self.shows_live(&conversation)
-                    && let ItemKind::Text { text } = &item.kind
+                    && let Some(text) = item.announcement(engine::target_name(&conversation))
                 {
-                    self.say(format!(
-                        "{} in {}: {text}",
-                        item.name,
-                        engine::target_name(&conversation)
-                    ));
+                    self.say(text);
                 }
                 if self.history_of.as_ref() == Some(&conversation) {
                     let follow = self.history_pane.at_end(self.history.len());
@@ -2127,6 +2193,7 @@ mod tests {
             name: "Sam".into(),
             own: false,
             kind: ItemKind::Text { text: text.into() },
+            reply: None,
         }
     }
 
@@ -2204,7 +2271,7 @@ mod tests {
         type_text(&mut m, "msg hello there");
         let a = m.key(key(KeyCode::Enter));
         assert!(
-            matches!(&a[..], [Action::Engine(Command::SendMessage { to: Target::Contact(c), text })] if c == "Echo" && text == "hello there")
+            matches!(&a[..], [Action::Engine(Command::SendMessage { to: Target::Contact(c), text, .. })] if c == "Echo" && text == "hello there")
         );
         assert!(m.input.text.is_empty());
         // Up brings it back.
@@ -2325,7 +2392,7 @@ mod tests {
         m.key(key(KeyCode::Up));
         assert!(m.key(key(KeyCode::Enter)).is_empty());
         assert_eq!(m.focus, Focus::Command);
-        assert_eq!(m.input.text, "msg ");
+        assert_eq!(m.input.text, "history reply 1 ");
 
         // A live message from someone else goes to the log and the history.
         m.event(Event::Item {
@@ -2340,6 +2407,150 @@ mod tests {
             id: 3,
         });
         assert_eq!(m.history.len(), 2);
+    }
+
+    /// A message that answers item `to`, as the engine gives it.
+    fn answer(id: i64, text: &str, original: heimdall_core::history::Original) -> HistoryItem {
+        HistoryItem {
+            reply: Some(heimdall_core::history::Reply {
+                uid: "uid".into(),
+                original,
+            }),
+            ..text_item(id, text)
+        }
+    }
+
+    fn known(id: i64, excerpt: &str) -> heimdall_core::history::Original {
+        heimdall_core::history::Original::Known {
+            id,
+            from: "sam@example.org".into(),
+            name: "Sam".into(),
+            own: false,
+            excerpt: excerpt.into(),
+        }
+    }
+
+    #[test]
+    fn replies_name_the_message_and_control_o_goes_to_it() {
+        use heimdall_core::history::Original;
+        let echo = Target::Contact("Echo".into());
+        let mut m = connected();
+        m.event(Event::History {
+            conversation: echo.clone(),
+            items: vec![
+                text_item(11, "where are you"),
+                text_item(12, "hello"),
+                answer(13, "on my way", known(11, "where are you")),
+                answer(14, "what", Original::Deleted),
+                answer(15, "which", Original::Unknown),
+            ],
+        });
+        m.focus = Focus::History;
+
+        // Enter on a message starts a reply that names it.
+        m.history_pane.selected = 1;
+        assert!(m.key(key(KeyCode::Enter)).is_empty());
+        assert_eq!(m.input.text, "history reply 2 ");
+        // The list changes before the answer is sent: it still answers
+        // the message Enter was pressed on.
+        m.event(Event::ItemRemoved {
+            conversation: echo.clone(),
+            id: 11,
+        });
+        let a = m.submit("history reply 2 hi there");
+        assert!(
+            matches!(&a[..], [Action::Engine(Command::SendMessage { to, text, reply_to: Some(12) })] if *to == echo && text == "hi there"),
+            "{a:?}"
+        );
+        // Typed by number, it counts in the list as shown now.
+        let a = m.submit("history reply 2 sure");
+        assert!(
+            matches!(
+                &a[..],
+                [Action::Engine(Command::SendMessage {
+                    reply_to: Some(13),
+                    ..
+                })]
+            ),
+            "{a:?}"
+        );
+        let a = m.submit("history reply last ok");
+        assert!(
+            matches!(
+                &a[..],
+                [Action::Engine(Command::SendMessage {
+                    reply_to: Some(15),
+                    ..
+                })]
+            ),
+            "{a:?}"
+        );
+        assert!(m.submit("history reply 9 no").is_empty());
+        assert_eq!(m.log.last().unwrap(), "The history shown has items 1 to 4.");
+        // A plain message answers nothing.
+        let a = m.submit("msg echo: plain");
+        assert!(
+            matches!(
+                &a[..],
+                [Action::Engine(Command::SendMessage { reply_to: None, .. })]
+            ),
+            "{a:?}"
+        );
+
+        // Control+O on a reply goes to what it answers, when it is in the
+        // list; otherwise it says what is known of it.
+        m.event(Event::History {
+            conversation: echo.clone(),
+            items: vec![
+                text_item(11, "where are you"),
+                answer(13, "on my way", known(11, "where are you")),
+                answer(14, "what", Original::Deleted),
+                answer(15, "which", Original::Unknown),
+                answer(16, "old", known(3, "from long ago")),
+            ],
+        });
+        let control_o = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        m.input.set("");
+        m.focus = Focus::History;
+        m.history_pane.selected = 1;
+        assert!(m.key(control_o).is_empty());
+        assert_eq!(m.history_pane.selected, 0);
+        assert_eq!(m.focus, Focus::History);
+        assert!(m.input.text.is_empty());
+        for (at, said) in [
+            (0, "That item does not answer another."),
+            (2, "The message it answers was deleted."),
+            (3, "The message it answers is not on this computer."),
+            (
+                4,
+                "It answers a message from Sam that is not in the history shown: \"from long ago\"",
+            ),
+        ] {
+            m.history_pane.selected = at;
+            m.key(control_o);
+            assert_eq!(m.history_pane.selected, at);
+            assert_eq!(m.log.last().unwrap(), said);
+        }
+        // The same from the command line, by number.
+        m.submit("history original 2");
+        assert_eq!(m.history_pane.selected, 0);
+        assert_eq!(m.focus, Focus::History);
+        // The list reads the reply with its lead-in.
+        assert!(
+            m.history[1]
+                .line()
+                .ends_with(", replying to Sam, \"where are you\": on my way")
+        );
+        // And so does a reply as it comes.
+        m.event(Event::Item {
+            conversation: echo,
+            item: answer(17, "nearly there", known(11, "where are you")),
+            live: true,
+        });
+        assert_eq!(
+            m.log.last().unwrap(),
+            "Sam in Echo, replying to Sam, \"where are you\": nearly there"
+        );
     }
 
     #[test]

@@ -220,6 +220,11 @@ pub(crate) struct State {
     pub(crate) show_invites: bool,
     /// The account just signed up for waits for an admin's approval.
     pub(crate) signup_pending: bool,
+    /// The history last shown, and whose it is: `history reply N` and
+    /// `history original N` count in it. Messages that come for that
+    /// conversation afterwards are added at its end.
+    pub(crate) shown_of: Option<Target>,
+    pub(crate) shown: Vec<heimdall_core::history::HistoryItem>,
     /// The account's own display name and status, as the engine last said.
     pub(crate) display_name: String,
     pub(crate) status: heimdall_proto::Status,
@@ -275,6 +280,31 @@ pub(crate) fn settings(
                 format!("Diagnostic log {}.", level.name())
             }
         },
+    }
+}
+
+/// `history reply N TEXT`: the message to send, answering item N of the
+/// history last shown.
+pub(crate) fn reply(s: &State, item: commands::Pick, text: String) -> Result<Command, String> {
+    let (Some(to), Ok(found)) = (s.shown_of.clone(), item.of(&s.shown)) else {
+        return Err(item
+            .of(&s.shown)
+            .err()
+            .unwrap_or_else(|| "Show the conversation's history first: type history.".into()));
+    };
+    Ok(Command::SendMessage {
+        to,
+        text,
+        reply_to: Some(found.id),
+    })
+}
+
+/// `history original N`: the message item N of the history last shown
+/// answers.
+pub(crate) fn original(s: &State, item: commands::Pick) -> String {
+    match item.of(&s.shown) {
+        Ok(found) => commands::original_line(found, &s.shown),
+        Err(e) => e,
     }
 }
 
@@ -1357,6 +1387,11 @@ fn input_loop(
                     out!("{}", printable(&text));
                 }
             }
+            Input::Reply { item, text } => match reply(&state.lock(), item, text) {
+                Ok(command) => send(&engine, command),
+                Err(text) => out!("{}", printable(&text)),
+            },
+            Input::Original(item) => out!("{}", printable(&original(&state.lock(), item))),
             Input::Invitations(arg) => {
                 let s = state.lock();
                 match commands::invitations(&arg, &s.invitations, s.auto_join) {
@@ -1978,14 +2013,22 @@ pub(crate) fn on_event(
         Event::Item {
             conversation,
             item,
-            live: true,
-        } if !item.own && shows_live(&state.lock(), &conversation) => {
-            if let heimdall_core::history::ItemKind::Text { text } = &item.kind {
-                say(format!(
-                    "{} in {}: {text}",
-                    item.name,
-                    engine::target_name(&conversation)
-                ));
+            live,
+        } => {
+            let shows = {
+                let mut s = state.lock();
+                // The history shown follows what comes, so `history reply
+                // last` answers a message that just came.
+                if s.shown_of.as_ref() == Some(&conversation) {
+                    match s.shown.iter_mut().find(|i| i.id == item.id) {
+                        Some(old) => *old = item.clone(),
+                        None => s.shown.push(item.clone()),
+                    }
+                }
+                live && !item.own && shows_live(&s, &conversation)
+            };
+            if shows && let Some(text) = item.announcement(engine::target_name(&conversation)) {
+                say(text);
             }
         }
         Event::History {
@@ -1997,10 +2040,13 @@ pub(crate) fn on_event(
                 say(format!("Nothing kept of {name} on this computer."));
             } else {
                 say(format!("History of {name}:"));
-                for item in items {
-                    say(item.line());
+                for line in commands::history_lines(&items) {
+                    say(line);
                 }
             }
+            let mut s = state.lock();
+            s.shown_of = Some(conversation);
+            s.shown = items;
         }
         Event::Missed(counts) => state.lock().missed = counts,
         Event::Retention {
@@ -2012,7 +2058,6 @@ pub(crate) fn on_event(
             engine::target_name(&conversation)
         )),
         Event::Nudged { .. }
-        | Event::Item { .. }
         | Event::ItemRemoved { .. }
         | Event::Announcement { .. }
         | Event::Motd(_)
