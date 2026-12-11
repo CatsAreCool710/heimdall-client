@@ -2,7 +2,7 @@
 //! transmission tones.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
 
 // No lock poisoning: a panic on the audio thread must not stop the engine.
@@ -597,6 +597,9 @@ pub struct MicEncoder {
     quality: Quality,
     input_rate: u32,
     resampler: Resampler,
+    /// Echo cancellation and automatic gain, when either is on; read
+    /// again at each turn's start.
+    processor: Option<Processor>,
     /// Takes out noise, when it is on; read again at each turn's start.
     denoiser: Option<Denoiser>,
     pending: Vec<f32>,
@@ -624,6 +627,7 @@ impl MicEncoder {
             quality,
             input_rate,
             resampler: Resampler::new(input_rate, SAMPLE_RATE),
+            processor: Processor::new(&crate::audio_settings::get()),
             denoiser: Denoiser::new(crate::audio_settings::get().noise_suppression),
             pending: Vec::with_capacity(FRAME_SAMPLES * 4),
         }
@@ -636,12 +640,18 @@ impl MicEncoder {
 
     /// Takes samples; returns the packets now complete, in order.
     pub fn push(&mut self, samples: &[f32]) -> Vec<Vec<u8>> {
+        // At 48 kHz; then echo and gain; then noise.
+        let mut fresh = Vec::with_capacity(samples.len() * 3);
+        self.resampler.process(samples, &mut fresh);
+        if let Some(p) = &mut self.processor {
+            fresh = p.run(&fresh);
+        }
         match &mut self.denoiser {
             Some(d) => {
-                self.resampler.process(samples, &mut d.raw);
+                d.raw.extend_from_slice(&fresh);
                 d.run(&mut self.pending);
             }
-            None => self.resampler.process(samples, &mut self.pending),
+            None => self.pending.extend_from_slice(&fresh),
         }
         let mut packets = Vec::new();
         while self.pending.len() >= self.frame {
@@ -675,6 +685,134 @@ impl MicEncoder {
     /// suppression the settings say now.
     pub fn reset(&mut self, quality: Quality) {
         *self = MicEncoder::with_quality(self.input_rate, quality);
+    }
+}
+
+/// Whether echo cancellation wants what the speakers play.
+static ECHO_REFERENCE: AtomicBool = AtomicBool::new(false);
+
+/// What the speakers played lately, at their rate, for echo cancellation
+/// to take out of the microphone: handed over by the mixer once a buffer,
+/// taken by the encoder.
+static FAR_END: Mutex<FarEnd> = Mutex::new(FarEnd {
+    rate: 0,
+    samples: std::collections::VecDeque::new(),
+});
+
+struct FarEnd {
+    rate: u32,
+    samples: std::collections::VecDeque<f32>,
+}
+
+/// At most this much of what the speakers played waits, in ms: older is
+/// too far from the microphone's sound to cancel.
+const FAR_END_MS: usize = 300;
+
+/// Echo cancellation and automatic gain, from WebRTC's audio processing
+/// (the sonora crate), on 10 ms of 48 kHz microphone at a time.
+struct Processor {
+    apm: sonora::AudioProcessing,
+    echo: bool,
+    /// Microphone not yet a whole 10 ms.
+    raw: Vec<f32>,
+    /// What the speakers played, not yet a whole 10 ms, and their rate.
+    far: Vec<f32>,
+    far_rate: u32,
+}
+
+impl Processor {
+    const FRAME: usize = SAMPLE_RATE as usize / 100;
+
+    fn new(settings: &crate::audio_settings::AudioSettings) -> Option<Self> {
+        use sonora::config::{EchoCanceller, GainController2};
+        let (echo, gain) = (settings.echo_cancellation, settings.auto_gain);
+        if !echo && !gain {
+            ECHO_REFERENCE.store(false, Ordering::Relaxed);
+            return None;
+        }
+        let config = sonora::Config {
+            echo_canceller: echo.then(EchoCanceller::default),
+            gain_controller2: gain.then(|| GainController2 {
+                adaptive_digital: Some(Default::default()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let apm = sonora::AudioProcessing::builder()
+            .config(config)
+            .capture_config(sonora::StreamConfig::new(SAMPLE_RATE, 1))
+            .render_config(sonora::StreamConfig::new(SAMPLE_RATE, 1))
+            .build();
+        // Only what is played from now on counts.
+        FAR_END.lock().samples.clear();
+        ECHO_REFERENCE.store(echo, Ordering::Relaxed);
+        Some(Processor {
+            apm,
+            echo,
+            raw: Vec::with_capacity(Self::FRAME * 4),
+            far: Vec::new(),
+            far_rate: 0,
+        })
+    }
+
+    /// Takes 48 kHz microphone samples; returns those processed, a whole
+    /// 10 ms at a time.
+    fn run(&mut self, input: &[f32]) -> Vec<f32> {
+        self.raw.extend_from_slice(input);
+        let mut out = Vec::with_capacity(self.raw.len());
+        let mut frame = [0.0f32; Self::FRAME];
+        while self.raw.len() >= Self::FRAME {
+            if self.echo {
+                self.render();
+            }
+            let done = self
+                .apm
+                .process_capture_f32(&[&self.raw[..Self::FRAME]], &mut [&mut frame[..]]);
+            match done {
+                Ok(()) => out.extend_from_slice(&frame),
+                Err(e) => {
+                    tracing::debug!("audio processing: {e:?}");
+                    out.extend_from_slice(&self.raw[..Self::FRAME]);
+                }
+            }
+            self.raw.drain(..Self::FRAME);
+        }
+        out
+    }
+
+    /// Gives the echo canceller what the speakers played since last time.
+    fn render(&mut self) {
+        {
+            let mut far = FAR_END.lock();
+            if far.rate != self.far_rate {
+                self.far_rate = far.rate;
+                self.far.clear();
+            }
+            self.far.extend(far.samples.drain(..));
+        }
+        if self.far_rate == 0 {
+            return;
+        }
+        let n = self.far_rate as usize / 100;
+        let config = sonora::StreamConfig::new(self.far_rate, 1);
+        let mut dest = vec![0.0f32; n];
+        while self.far.len() >= n {
+            let _ = self.apm.process_render_f32_with_config(
+                &[&self.far[..n]],
+                &config,
+                &config,
+                &mut [&mut dest[..]],
+            );
+            self.far.drain(..n);
+        }
+    }
+}
+
+impl Drop for Processor {
+    fn drop(&mut self) {
+        if self.echo {
+            ECHO_REFERENCE.store(false, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1162,6 +1300,8 @@ struct Playout {
     ducked: Option<f32>,
     /// Half duplex, while you talk: no sound but your own turn's.
     hushed: bool,
+    /// What was played this buffer, for echo cancellation.
+    played: Vec<f32>,
 }
 
 impl Playout {
@@ -1198,10 +1338,34 @@ impl Playout {
         if starved {
             self.prebuffer = (self.prebuffer * 3 / 2).min(self.per_ms * MOST_PREBUFFER_MS as usize);
         }
-        self.tones.pop_front().unwrap_or(0.0) + voices * self.ducked.unwrap_or(1.0)
+        let sample = self.tones.pop_front().unwrap_or(0.0) + voices * self.ducked.unwrap_or(1.0);
+        if ECHO_REFERENCE.load(Ordering::Relaxed) {
+            self.played.push(sample);
+        }
+        sample
     }
 
+    /// Once a buffer: what was played goes to echo cancellation.
+    fn hand_over_played(&mut self) {
+        if self.played.is_empty() {
+            return;
+        }
+        let rate = (self.per_ms * 1000) as u32;
+        let mut far = FAR_END.lock();
+        if far.rate != rate {
+            far.rate = rate;
+            far.samples.clear();
+        }
+        far.samples.extend(self.played.drain(..));
+        let most = self.per_ms * FAR_END_MS;
+        let over = far.samples.len().saturating_sub(most);
+        far.samples.drain(..over);
+    }
+
+    /// Once a buffer: voices that are over go, and what was played goes
+    /// to echo cancellation.
     fn drop_finished(&mut self) {
+        self.hand_over_played();
         let (least, step) = (
             self.per_ms * LEAST_PREBUFFER_MS as usize,
             self.per_ms * PREBUFFER_STEP_MS as usize,
@@ -2005,6 +2169,36 @@ mod tests {
         assert!(loudness(&heard[4]) > 0.0003, "the tone comes through");
         // Something not a Codec2 packet is dropped.
         assert!(lossy.decode(7, &[1, 2, 3]).is_empty());
+    }
+
+    #[test]
+    fn echo_cancellation_and_gain_keep_every_sample_and_lift_a_quiet_voice() {
+        let settings = crate::audio_settings::AudioSettings {
+            echo_cancellation: true,
+            auto_gain: true,
+            ..Default::default()
+        };
+        let mut p = Processor::new(&settings).expect("on");
+        assert!(ECHO_REFERENCE.load(Ordering::Relaxed));
+        // A quiet voice-like tone, two seconds, in uneven pieces.
+        let quiet: Vec<f32> = (0..SAMPLE_RATE as usize * 2)
+            .map(|i| (i as f32 / 48_000.0 * 220.0 * std::f32::consts::TAU).sin() * 0.02)
+            .collect();
+        let mut out = Vec::new();
+        for piece in quiet.chunks(777) {
+            out.extend(p.run(piece));
+        }
+        assert_eq!(out.len(), quiet.len() / Processor::FRAME * Processor::FRAME);
+        let loudness = |s: &[f32]| s.iter().map(|x| x * x).sum::<f32>() / s.len() as f32;
+        let tail = out.len() / 2;
+        assert!(
+            loudness(&out[tail..]) > loudness(&quiet[tail..]),
+            "automatic gain lifts it"
+        );
+        drop(p);
+        assert!(!ECHO_REFERENCE.load(Ordering::Relaxed));
+        // Both off: nothing is done.
+        assert!(Processor::new(&Default::default()).is_none());
     }
 
     #[test]

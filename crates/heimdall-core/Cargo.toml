@@ -22,6 +22,9 @@ cpal = "0.18.2"
 opusic-c = "1.6.1"
 # Very low quality: Codec2 at 3,200 bit/s, pure Rust (LGPL-2.1).
 codec2 = "0.3.1"
+# Echo cancellation and automatic gain: WebRTC's audio processing, in
+# pure Rust.
+sonora = "0.3.0"
 anyhow = "1.0.105"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "native-tls"] }
 serde = { version = "1.0.230", features = ["derive"] }
