@@ -1288,6 +1288,47 @@ async fn an_unverified_contact_whose_keys_change_gets_a_gentle_notice() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn echo_is_sorted_pinned_removed_and_added_back() {
+    use heimdall_proto::SortOrder;
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    let _bo = Client::logged_in(&server, "Bo").await;
+    befriend(&mut kim, &mut sam).await;
+    // Bo need not add Kim back to be on Kim's list.
+    kim.send(Command::AddContact("Bo".into()));
+    let names = |contacts: &[heimdall_proto::ContactInfo]| {
+        contacts.iter().map(|c| c.name.clone()).collect::<Vec<_>>()
+    };
+    let echo = Target::Contact("Echo".into());
+
+    // By name, Echo is one of the contacts, not first.
+    kim.send(Command::SetSort(SortOrder::Name));
+    kim.wait_lists(|_, c| names(c) == ["Bo", "Echo", "Sam"])
+        .await;
+    // Pinned, it goes first.
+    kim.send(Command::SetPinned(echo.clone(), true));
+    kim.wait_lists(|_, c| names(c) == ["Echo", "Bo", "Sam"] && c[0].pinned)
+        .await;
+
+    // Removed: gone from the list, and it cannot be talked to.
+    kim.send(Command::Remove(echo.clone()));
+    kim.wait_say("Removed Echo, the test contact.").await;
+    kim.wait_lists(|_, c| names(c) == ["Bo", "Sam"]).await;
+    kim.send(Command::TalkStart(echo.clone()));
+    kim.wait_say("Echo, the test contact, is not in your contacts.")
+        .await;
+
+    // Added back, as it was.
+    kim.send(Command::AddContact("echo".into()));
+    kim.wait_say("Added Echo, the test contact, back").await;
+    kim.wait_lists(|_, c| names(c) == ["Echo", "Bo", "Sam"])
+        .await;
+    kim.send(Command::AddContact("Echo".into()));
+    kim.wait_say("Echo is in your contacts already.").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn pins_and_the_sort_order_put_the_lists_in_order() {
     use heimdall_proto::SortOrder;
     let server = start_server().await;

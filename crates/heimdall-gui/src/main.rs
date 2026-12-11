@@ -1840,6 +1840,8 @@ impl App {
             self.selection_changed();
             list.set_focus();
             self.speech.focus_moved();
+        } else {
+            self.say("Echo, the test contact, is not in your contacts. Adding a contact named echo brings it back.");
         }
     }
 
@@ -2343,12 +2345,12 @@ fn action(app: &Shared, id: i32) {
             let selected = app.borrow().selected().cloned();
             match selected {
                 None => app.borrow_mut().say("Nothing is selected."),
-                Some(Item::Contact(c)) if is_echo(&c.name) => {
-                    app.borrow_mut().say("Echo is always on the list.")
-                }
                 Some(item) => {
                     let name = item.name().to_string();
-                    let question = match item {
+                    let question = match &item {
+                        Item::Contact(c) if is_echo(&c.name) => format!(
+                            "Remove {name}, the test contact? Adding a contact named echo brings it back."
+                        ),
                         Item::Channel(_) => format!("Remove {name} from your list?"),
                         Item::Contact(_) => format!(
                             "Remove {name} from your contacts? Your conversation with them is closed for both of you."

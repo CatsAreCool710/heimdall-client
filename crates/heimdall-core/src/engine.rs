@@ -900,6 +900,10 @@ pub trait Speaker {
     }
 }
 
+/// Said when Echo is asked for after it was removed.
+const ECHO_REMOVED: &str =
+    "Echo, the test contact, is not in your contacts. Adding a contact named echo brings it back.";
+
 /// How long after connecting to wait for the first contact to come
 /// online, before counting them.
 const ARRIVALS_FIRST: Duration = Duration::from_secs(3);
@@ -1272,6 +1276,10 @@ struct Vault {
     /// How the lists are ordered, after the pinned conversations.
     #[serde(default)]
     sort: SortOrder,
+    /// The test contact Echo was taken off the contacts list; adding a
+    /// contact named echo brings it back.
+    #[serde(default)]
+    echo_removed: bool,
     /// Channels declined or left lately, so the server cannot hand an old
     /// invitation to them back.
     #[serde(default)]
@@ -3115,24 +3123,28 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 name,
             });
         }
-        let mut contacts = vec![ContactInfo {
-            name: ECHO.into(),
-            address: ECHO.into(),
-            display_name: None,
-            online: true,
-            mutual: true,
-            status: Status::default(),
-            verified: false,
-            can_hear: false,
-            strangers: Vec::new(),
-            muted: false,
-            read_aloud: None,
-            volume: None,
-            local_volume: None,
-            voice_muted: false,
-            pinned: false,
-            local_pinned: None,
-        }];
+        let echo_prefs = self.prefs(&Target::Contact(ECHO.into()));
+        let mut contacts = Vec::new();
+        if !self.vault.echo_removed {
+            contacts.push(ContactInfo {
+                name: ECHO.into(),
+                address: ECHO.into(),
+                display_name: None,
+                online: true,
+                mutual: true,
+                status: Status::default(),
+                verified: false,
+                can_hear: false,
+                strangers: Vec::new(),
+                muted: false,
+                read_aloud: None,
+                volume: None,
+                local_volume: None,
+                voice_muted: false,
+                pinned: echo_prefs.pinned,
+                local_pinned: self.local_pin(&Target::Contact(ECHO.into())),
+            });
+        }
         for c in self.vault.contacts.clone().into_iter().filter(|c| c.added) {
             let address = self.contact_address(&c.name);
             let id = c.room_key().map(|k| k.id()).unwrap_or_default();
@@ -4546,8 +4558,16 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         let (local, domain) = heimdall_proto::split_address(name.trim());
         let local = local.trim().to_string();
         if is_echo(&local) {
-            self.say(format!("{ECHO} is always in your contacts."));
-            return Vec::new();
+            if !self.vault.echo_removed {
+                self.say(format!("{ECHO} is in your contacts already."));
+                return Vec::new();
+            }
+            self.say(format!(
+                "Added {ECHO}, the test contact, back: it plays back what you say."
+            ));
+            let out = self.edit(|v| v.echo_removed = false);
+            self.lists_changed();
+            return out;
         }
         if domain.is_some_and(|d| !d.eq_ignore_ascii_case(&self.domain)) {
             self.say("Contacts on other servers are not supported yet.");
@@ -5080,6 +5100,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         // A new id for every turn: its audio opens only with it.
         let turn = new_turn();
         let (source, request) = match &to {
+            Target::Contact(c) if is_echo(c) && self.vault.echo_removed => {
+                return refuse(self, ECHO_REMOVED.into());
+            }
             Target::Contact(c) if is_echo(c) => {
                 self.echo_turn = turn;
                 self.echo_pending = true;
@@ -5894,8 +5917,16 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             }
             Command::Remove(Target::Contact(name)) => {
                 if is_echo(&name) {
-                    self.say(format!("{ECHO} cannot be removed."));
-                    return Ok(Vec::new());
+                    if self.vault.echo_removed {
+                        self.say(ECHO_REMOVED);
+                        return Ok(Vec::new());
+                    }
+                    self.say(format!(
+                        "Removed {ECHO}, the test contact. Adding a contact named echo brings it back."
+                    ));
+                    let out = self.edit(|v| v.echo_removed = true);
+                    self.lists_changed();
+                    return Ok(out);
                 }
                 let mut out = Vec::new();
                 if let Some(key) = self.contact(&name).and_then(SavedContact::room_key) {

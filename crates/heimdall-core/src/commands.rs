@@ -592,6 +592,10 @@ fn command(group: &str, word: &str, rest: &str, ctx: &Context) -> Input {
         "add" if !rest.is_empty() => Input::Engine(Command::AddContact(rest.to_string())),
         "add" => need("their address"),
         "remove" => match chosen(rest, ctx) {
+            Ok(Target::Contact(name)) if is_echo(&name) => Input::Confirm(
+                Command::Remove(Target::Contact(name.clone())),
+                format!("Remove {name}, the test contact? Adding a contact named echo brings it back."),
+            ),
             Ok(Target::Contact(name)) => Input::Confirm(
                 Command::Remove(Target::Contact(name.clone())),
                 format!("Remove {name}? Your conversation is closed for both of you."),

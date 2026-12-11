@@ -142,7 +142,7 @@ the sound file; it is 50% at first. It does not change voices.
 A pinned conversation stays at the top of its list. The rest follow in
 the order chosen: as they were added (at first), by name, online first
 (then by name), or most recent first, from this device's history. The
-test contact Echo is always first.
+test contact Echo is sorted like any other; pin it to keep it first.
 
 Pins and the order go to every device of your account. A device can
 also have its own, which counts there instead: a conversation pinned or

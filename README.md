@@ -55,8 +55,9 @@ Log in with your address (`kim@example.org`) and password; the app finds
 the server from the address. The window then lists your conversations on
 the left, channels first and then contacts, with the history of the
 selected one beside it, a row of buttons, and an activity log of
-everything the app announced. Echo, a test contact, is always there: talk
-to it and it plays back what you said.
+everything the app announced. Echo, a test contact, is there at first: talk
+to it and it plays back what you said. Remove it when you're done with it;
+adding a contact named echo brings it back.
 
 - Hold the backtick key (`` ` ``, left of 1) to talk to the selected
   conversation and let go to stop, or press Ctrl+T to start and again to

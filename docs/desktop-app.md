@@ -99,7 +99,8 @@ the activity log, so nothing is only spoken or only a sound.
 ### The conversation list
 
 Channels come first, then contacts. Echo, a test contact that plays back
-what you say, is always there. A row reads like:
+what you say, is there at first. Remove it like any contact (Ctrl+D), and
+add a contact named echo to bring it back. A row reads like:
 
 - `Testers: channel, 4 can hear, 2 online`
 - `Sam Jones (sam@example.org): contact, online, available`
@@ -298,7 +299,7 @@ lists them.
 | Add channel... | Ctrl+Shift+A | Adds an existing channel by its name, or by a link to it. |
 | Add contact... | Ctrl+K | Adds a person by name or address, as in `kim` or `kim@example.org`. You can talk once they add you back. |
 | Invitations... | Ctrl+Shift+J | Lists the people who added you as a contact and the invitations to channels that wait for you. Accept or decline a contact request, join or decline an invitation. Declining a contact request does not tell them. |
-| Remove selected... | Ctrl+D | Removes the selected conversation, after asking. Removing a contact closes the conversation for both of you. |
+| Remove selected... | Ctrl+D | Removes the selected conversation, after asking. Removing a contact closes the conversation for both of you. Removing Echo, the test contact, takes it off every device until a contact named echo is added again. |
 | Verify contact... | Ctrl+Shift+V | Shows the safety words to compare with the selected contact. See [verifying](#verifying-a-contact). |
 | How long the server keeps history... | | For the selected contact: how long the server keeps messages and voice for whoever was away. The shorter of your two choices counts. |
 | Clear history... | | Deletes what this computer kept of the selected conversation, after asking. |

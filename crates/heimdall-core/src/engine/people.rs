@@ -611,6 +611,15 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             .unwrap_or_default()
     }
 
+    /// Whether a conversation is in the lists: one with a room, or Echo
+    /// unless it was removed.
+    pub(super) fn in_lists(&self, target: &Target) -> bool {
+        match target {
+            Target::Contact(c) if is_echo(c) => !self.vault.echo_removed,
+            _ => self.room_of(target).is_some(),
+        }
+    }
+
     /// This device's own pin for a conversation, if it has one.
     pub(super) fn local_pin(&self, target: &Target) -> Option<bool> {
         let key = prefs_key(target, |n| self.contact_address(n));
@@ -620,7 +629,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     /// Sets or clears this device's own pin for a conversation, and says
     /// where it is now.
     pub(super) fn set_local_pin(&mut self, target: Target, pinned: Option<bool>) {
-        if self.room_of(&target).is_none() {
+        if !self.in_lists(&target) {
             self.say(format!("{} is not in your lists.", target_name(&target)));
             return;
         }
@@ -693,26 +702,15 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             .collect();
         let contact_keys: Vec<SortKey> = contacts
             .iter()
-            .map(|c| {
-                if is_echo(&c.name) {
-                    // Echo before all, whatever the order.
-                    return SortKey {
-                        unpinned: false,
-                        offline: false,
-                        latest: i64::MAX,
-                        name: String::new(),
-                    };
-                }
-                SortKey {
-                    unpinned: !c.is_pinned(),
-                    offline: !c.online,
-                    latest: self
-                        .contact(&c.name)
-                        .and_then(|saved| saved.room_key())
-                        .and_then(|k| latest.get(&k.id()).copied())
-                        .unwrap_or(i64::MIN),
-                    name: c.display_name.as_deref().unwrap_or(&c.name).to_lowercase(),
-                }
+            .map(|c| SortKey {
+                unpinned: !c.is_pinned(),
+                offline: !c.online,
+                latest: self
+                    .contact(&c.name)
+                    .and_then(|saved| saved.room_key())
+                    .and_then(|k| latest.get(&k.id()).copied())
+                    .unwrap_or(i64::MIN),
+                name: c.display_name.as_deref().unwrap_or(&c.name).to_lowercase(),
             })
             .collect();
         sort_by_keys(channels, &channel_keys, order);
@@ -728,7 +726,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     /// Sets or clears this computer's own volume for a conversation, and
     /// says what plays now.
     pub(super) fn set_local_volume(&mut self, target: Target, percent: Option<u16>) {
-        if self.room_of(&target).is_none() {
+        if !self.in_lists(&target) {
             self.say(format!("{} is not in your lists.", target_name(&target)));
             return;
         }
@@ -803,7 +801,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         target: Target,
         change: impl Fn(&mut ConversationPrefs) + Send + 'static,
     ) -> Vec<Out> {
-        if self.room_of(&target).is_none() {
+        if !self.in_lists(&target) {
             self.say(format!("{} is not in your lists.", target_name(&target)));
             return Vec::new();
         }
