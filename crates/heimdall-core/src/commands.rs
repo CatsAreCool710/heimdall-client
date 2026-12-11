@@ -329,12 +329,101 @@ pub fn bot_request_line(b: &heimdall_proto::PendingBot) -> String {
 /// The admin's account list in the terminal clients: "3 accounts: Bo,
 /// Kim (admin), Sam (bot)".
 /// The server's longest turn, as the terminal clients show admins.
-pub fn longest_turn_line(seconds: u32) -> String {
-    format!(
-        "Turns anywhere on the server can be up to {}.",
-        heimdall_proto::duration_words(seconds)
-    )
+/// The server's settings, a line each, for owners and admins.
+pub fn settings_lines(s: &heimdall_proto::ServerSettings) -> Vec<String> {
+    let h = s.history;
+    let i = s.invites;
+    vec![
+        match &s.name {
+            Some(name) => format!("Name: {name}."),
+            None => "No name.".into(),
+        },
+        format!("Sign-ups: {}.", s.signups.as_str()),
+        format!(
+            "Turns anywhere on the server can be up to {}.",
+            heimdall_proto::duration_words(s.talk_seconds)
+        ),
+        format!(
+            "History kept: text {} days, at most {} messages a conversation; voice {} hours, at most {} turns a conversation.",
+            h.text_days, h.text_count, h.voice_hours, h.voice_count
+        ),
+        if i.members {
+            format!(
+                "Invitations: every member may invite, lasting {} days, at most {} waiting per member.",
+                i.days, i.per_member
+            )
+        } else {
+            format!("Invitations: only admins invite, lasting {} days.", i.days)
+        },
+        format!(
+            "Announcements wait {} days for those away.",
+            s.announcement_days
+        ),
+    ]
 }
+
+/// What `server set NAME VALUE` changes, or why not.
+fn settings_change(rest: &str) -> Result<heimdall_proto::SettingsChange, String> {
+    use heimdall_proto::SettingsChange;
+    let (key, value) = match rest.split_once(char::is_whitespace) {
+        Some((k, v)) => (k.to_lowercase(), v.trim()),
+        None => (rest.to_lowercase(), ""),
+    };
+    if value.is_empty() && key != "name" {
+        return Err(format!(
+            "Type server set {SETTING_NAMES} followed by its value."
+        ));
+    }
+    let number = || {
+        value
+            .parse::<u32>()
+            .map_err(|_| format!("{value} is not a whole number."))
+    };
+    let mut c = SettingsChange::default();
+    match key.as_str() {
+        "name" => {
+            c.name = Some(if value.eq_ignore_ascii_case("off") {
+                String::new()
+            } else {
+                value.to_string()
+            })
+        }
+        "signups" => {
+            c.signups = Some(
+                SignupMode::parse(&value.to_lowercase())
+                    .ok_or("Sign-ups are closed, approval or open.")?,
+            )
+        }
+        "turn" => {
+            c.talk_seconds =
+                Some(turn_seconds(value).ok_or_else(|| {
+                    format!("{value} is not a length of turn: try 90s, 2m or 60.")
+                })?)
+        }
+        "text-days" => c.text_days = Some(number()?),
+        "text-count" => c.text_count = Some(number()?),
+        "voice-hours" => c.voice_hours = Some(number()?),
+        "voice-count" => c.voice_count = Some(number()?),
+        "member-invites" => {
+            c.members_invite = Some(match value.to_lowercase().as_str() {
+                "on" | "yes" => true,
+                "off" | "no" => false,
+                _ => return Err("member-invites is on or off.".into()),
+            })
+        }
+        "invite-days" => c.invite_days = Some(number()?),
+        "invites-per-member" => c.invites_per_member = Some(number()?),
+        "announcement-days" => c.announcement_days = Some(number()?),
+        _ => {
+            return Err(format!(
+                "No server setting {key}. They are {SETTING_NAMES}."
+            ));
+        }
+    }
+    Ok(c)
+}
+
+const SETTING_NAMES: &str = "name, signups, turn, text-days, text-count, voice-hours, voice-count, member-invites, invite-days, invites-per-member or announcement-days";
 
 pub fn accounts_line(accounts: &[heimdall_proto::AccountInfo]) -> String {
     let names: Vec<String> = accounts
@@ -529,7 +618,7 @@ Account: account devices lists the devices that stay logged in as you; account f
 Channel admins: channel limit SECONDS, kick NAME, ban NAME, unban NAME, admin NAME, unadmin NAME, keep DAYS HOURS or keep off, quality LOWEST HIGHEST or quality any, private makes it invite-only, public makes it public; each can end with in CHANNEL. channel welcome TEXT or welcome off sets the chosen channel's welcome message.
 Invitations: server invite create makes a code that lets one person sign up, even when sign-ups are closed; admins may add how many people and how many days, as in server invite create 5 30. server invite list lists those waiting; server invite revoke ID withdraws one. Members may make them only if the server allows it.
 Server: server motd says the server's message of the day again; it is said by itself when you log in only if it changed.
-Server admins: server shows sign-ups and accounts. server signups closed, approval or open. server approve NAME, reject NAME, disable NAME, enable NAME. server announce TEXT tells everyone. server motd TEXT sets the message of the day; server motd off clears it. server restart 5m REASON restarts the server in five minutes, telling everyone now and as it comes closer; the reason is optional. server restart off calls it off. Restarts, sign-ups and the next three are for the server's owners: server turn 90s sets the longest turn anywhere on the server. server make-admin NAME and server remove-admin NAME choose its admins.
+Server admins: server shows the settings, who is waiting and the accounts. server signups closed, approval or open. server approve NAME, reject NAME, disable NAME, enable NAME. server announce TEXT tells everyone. server motd TEXT sets the message of the day; server motd off clears it. server restart 5m REASON restarts the server in five minutes, telling everyone now and as it comes closer; the reason is optional. server restart off calls it off. Restarts, settings and admins are for the server's owners: server turn 90s sets the longest turn anywhere on the server, up to 10m. server set NAME VALUE changes any server setting: name (off for none), signups, turn, text-days, text-count, voice-hours, voice-count, member-invites (on or off), invite-days, invites-per-member, announcement-days. server make-admin NAME and server remove-admin NAME choose its admins.
 Audio: audio says the microphone and speakers in use, and whether you are deafened. audio devices lists them, numbered; audio microphone N and audio speakers N choose one, or default. audio deafen stops every voice playing, and again starts them; audio deafen on or off for one way. audio vox turns hands-free on or off: your turn starts when you speak and ends once you stop. They hold for every Heimdall app on this computer.
 Settings: settings list shows every setting, its value and what it does. settings get NAME; settings set NAME VALUE, as in settings set display-name Sam Jones or settings set say-listeners off.
 Sounds: sounds show lists each sound, numbered, on or off; sounds play N plays one, sounds off N and sounds on N turn it off and on, sounds set N FILE gives it your own file, sounds reset N the built-in one. sounds volume PERCENT sets how loud sounds play, 0 to 100, 50 at first. sounds lists the sound packs. sounds NAME uses one; sounds built-in goes back to the built-in sounds. sounds new NAME makes a pack from the built-in sounds, to change. sounds play plays them all.
@@ -622,7 +711,7 @@ pub fn parse(line: &str, ctx: &Context) -> Input {
         (
             "server",
             "signups" | "approve" | "reject" | "approve-bot" | "reject-bot" | "disable" | "enable"
-            | "announce" | "motd" | "restart" | "turn" | "make-admin" | "remove-admin",
+            | "announce" | "motd" | "restart" | "turn" | "set" | "make-admin" | "remove-admin",
         ) => sub.as_str(),
         (_, "") => {
             return Input::Say(format!(
@@ -861,15 +950,19 @@ fn command(group: &str, word: &str, rest: &str, ctx: &Context) -> Input {
         }),
         // On its own, it reads the message again: for everyone.
         "motd" => Input::Engine(Command::Motd),
-        "signups" => match SignupMode::parse(&rest.to_lowercase()) {
-            Some(mode) => admin(AdminRequest::SetSignups { mode }),
-            None => need("closed, approval or open"),
+        "set" => match settings_change(rest) {
+            Ok(change) => admin(AdminRequest::SetSettings { change }),
+            Err(e) => Input::Say(e),
         },
-        "turn" if !rest.is_empty() => match turn_seconds(rest) {
-            Some(seconds) => admin(AdminRequest::SetTalkLimit { seconds }),
-            None => Input::Say(format!(
-                "{rest} is not a length of turn: try 90s, 2m or 60."
-            )),
+        // Short for server set signups and server set turn.
+        "signups" if !rest.is_empty() => match settings_change(&format!("signups {rest}")) {
+            Ok(change) => admin(AdminRequest::SetSettings { change }),
+            Err(e) => Input::Say(e),
+        },
+        "signups" => need("closed, approval or open"),
+        "turn" if !rest.is_empty() => match settings_change(&format!("turn {rest}")) {
+            Ok(change) => admin(AdminRequest::SetSettings { change }),
+            Err(e) => Input::Say(e),
         },
         "turn" => need("the longest turn, as in 90s or 2m"),
         "make-admin" | "remove-admin" if !rest.is_empty() => admin(AdminRequest::SetAdmin {
@@ -2442,11 +2535,37 @@ mod tests {
         assert!(matches!(
             run("server signups approval", None),
             Input::Engine(Command::Send(ClientMessage::Admin(
-                AdminRequest::SetSignups {
-                    mode: SignupMode::Approval
-                }
-            )))
+                AdminRequest::SetSettings { change }
+            ))) if change.signups == Some(SignupMode::Approval)
         ));
+        let set = |line| match run(line, None) {
+            Input::Engine(Command::Send(ClientMessage::Admin(AdminRequest::SetSettings {
+                change,
+            }))) => Some(change),
+            _ => None,
+        };
+        assert_eq!(
+            set("server set name Hilltop Radio")
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("Hilltop Radio")
+        );
+        assert_eq!(
+            set("server set name off").unwrap().name.as_deref(),
+            Some("")
+        );
+        assert_eq!(set("server set turn 10m").unwrap().talk_seconds, Some(600));
+        assert_eq!(
+            set("server set voice-hours 48").unwrap().voice_hours,
+            Some(48)
+        );
+        assert_eq!(
+            set("server set member-invites off").unwrap().members_invite,
+            Some(false)
+        );
+        assert_eq!(set("server set colour blue"), None);
+        assert_eq!(set("server set text-days lots"), None);
         assert!(matches!(
             run("server approve ana", None),
             Input::Engine(Command::Send(ClientMessage::Admin(AdminRequest::Approve { name }))) if name == "ana"
@@ -2484,7 +2603,7 @@ mod tests {
             assert!(
                 matches!(
                     run(typed, None),
-                    Input::Engine(Command::Send(ClientMessage::Admin(AdminRequest::SetTalkLimit { seconds }))) if seconds == want
+                    Input::Engine(Command::Send(ClientMessage::Admin(AdminRequest::SetSettings { change }))) if change.talk_seconds == Some(want)
                 ),
                 "{typed}"
             );

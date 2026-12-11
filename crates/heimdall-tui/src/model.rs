@@ -1910,7 +1910,8 @@ impl Model {
             // Said as it comes already; a terminal has no notifications.
             Event::Notify { .. } => {}
             // For phones: the desktop and terminals do not use push.
-            Event::PushKey(_) => {}
+            // The engine says it when it changes.
+            Event::PushKey(_) | Event::ServerName(_) => {}
             // Only the desktop and phone apps ask for one, to show as a QR code.
             Event::LoginLink { .. } => {}
             Event::Audience {
@@ -1932,11 +1933,10 @@ impl Model {
                 }
             }
             Event::Admin {
-                signups,
                 pending,
                 accounts,
                 bots,
-                talk_seconds,
+                settings,
             } => {
                 let show = std::mem::take(&mut self.show_admin);
                 for p in &pending {
@@ -1958,8 +1958,9 @@ impl Model {
                     }
                 }
                 if show {
-                    self.say(format!("Sign-ups: {}.", signups.as_str()));
-                    self.say(heimdall_core::commands::longest_turn_line(talk_seconds));
+                    for line in heimdall_core::commands::settings_lines(&settings) {
+                        self.say(line);
+                    }
                     if pending.is_empty() {
                         self.say("Nobody is waiting for an account.");
                     }

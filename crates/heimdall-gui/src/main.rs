@@ -32,6 +32,7 @@ mod notifications;
 #[cfg(target_os = "linux")]
 mod portal_key;
 mod scripting;
+mod server_settings;
 mod settings;
 mod speech;
 mod talk_key;
@@ -41,7 +42,7 @@ mod tray;
 use heimdall_proto::moderation::{QualityRange, VoiceQuality};
 use heimdall_proto::{
     AccountInfo, AdminRequest, Availability, ChannelInfo, ClientMessage, ContactInfo, PendingBot,
-    PendingSignup, Retention, SignupMode, Status, Target, is_echo,
+    PendingSignup, Retention, Status, Target, is_echo,
 };
 use scripting::ControlChange;
 use speech::Speech;
@@ -67,7 +68,7 @@ const ID_AWAY: i32 = 1015;
 const ID_BUSY: i32 = 1016;
 const ID_STATUS_MESSAGE: i32 = 1017;
 const ID_ADMIN_SIGNUPS: i32 = 1018;
-const ID_ADMIN_MODE: i32 = 1019;
+const ID_ADMIN_SETTINGS: i32 = 1019;
 const ID_ADMIN_ACCOUNTS: i32 = 1020;
 const ID_ADMIN_PAGE: i32 = 1021;
 const ID_VERIFY: i32 = 1022;
@@ -134,7 +135,6 @@ const ID_PIN: i32 = 1091;
 const ID_ADMIN_BOTS: i32 = 1092;
 const ID_H_REACT: i32 = 1093;
 const ID_AWAY_WHEN_IDLE: i32 = 1094;
-const ID_ADMIN_TURN: i32 = 1095;
 const ID_ADMIN_ADMINS: i32 = 1096;
 const ID_PHONE_LOGIN: i32 = 1097;
 const ID_CH_QUALITY: i32 = 1098;
@@ -387,12 +387,11 @@ impl Item {
 /// What admins see of the server.
 #[derive(Default)]
 struct AdminView {
-    signups: SignupMode,
     pending: Vec<PendingSignup>,
     accounts: Vec<AccountInfo>,
     bots: Vec<PendingBot>,
-    /// The longest turn anywhere on the server, in seconds.
-    talk_seconds: u32,
+    /// The server's settings, once they have come.
+    settings: Option<heimdall_proto::ServerSettings>,
 }
 
 #[derive(Clone, Copy)]
@@ -461,6 +460,8 @@ struct App {
     /// Whether the server has its web pages (account and admin pages).
     web: bool,
     admin: Option<AdminView>,
+    /// The server's name as its owners set it, if they did.
+    server_name: Option<String>,
     /// One of the server's owners: the Admin menu's Server items.
     owner: bool,
     /// A login link for a phone was asked for from the File menu.
@@ -687,6 +688,15 @@ impl App {
         if self.told_selected.as_ref() != Some(&now) {
             self.told_selected = Some(now.clone());
             self.send(Command::Select(now));
+        }
+    }
+
+    /// The window's title while logged in: the account, and the server's
+    /// name if it has one.
+    fn title(&self) -> String {
+        match &self.server_name {
+            Some(name) => format!("Heimdall - {} on {name}", self.address),
+            None => format!("Heimdall - {}", self.address),
         }
     }
 
@@ -1385,9 +1395,7 @@ impl App {
                     self.owner = owner;
                     self.refresh_menus();
                 }
-                self.w
-                    .frame
-                    .set_title(&format!("Heimdall - {}", self.address));
+                self.w.frame.set_title(&self.title());
                 self.show_state();
             }
             Event::Reconnecting => {
@@ -1399,10 +1407,9 @@ impl App {
                 self.talking = false;
                 self.show_talking();
                 if self.logged_in() {
-                    self.w.frame.set_title(&format!(
-                        "Heimdall - {} (not connected, reconnecting)",
-                        self.address
-                    ));
+                    self.w
+                        .frame
+                        .set_title(&format!("{} (not connected, reconnecting)", self.title()));
                 }
             }
             Event::Connected {
@@ -1442,9 +1449,7 @@ impl App {
                 self.admin = admin.then(AdminView::default);
                 self.status = Status::default();
                 self.refresh_menus();
-                self.w
-                    .frame
-                    .set_title(&format!("Heimdall - {}", self.address));
+                self.w.frame.set_title(&self.title());
                 self.w.password.set_value("");
                 self.set_login_status("");
                 self.show_state();
@@ -1509,19 +1514,23 @@ impl App {
                 }
             }
             Event::Admin {
-                signups,
                 pending,
                 accounts,
                 bots,
-                talk_seconds,
+                settings,
             } => {
                 self.admin = Some(AdminView {
-                    signups,
                     pending,
                     accounts,
                     bots,
-                    talk_seconds,
+                    settings: Some(settings),
                 });
+            }
+            Event::ServerName(name) => {
+                self.server_name = name;
+                if self.logged_in() && !self.reconnecting {
+                    self.w.frame.set_title(&self.title());
+                }
             }
             Event::Lists { channels, contacts } => {
                 self.set_lists(channels, contacts);
@@ -2159,25 +2168,22 @@ fn choose(
 /// server answers with the new state and a line saying what happened.
 fn admin_action(app: &Shared, id: i32) {
     let frame = app.borrow().w.frame;
-    let Some((signups, pending, accounts, bots, talk_seconds, me)) =
-        app.borrow().admin.as_ref().map(|a| {
-            let name = app
-                .borrow()
-                .address
-                .split('@')
-                .next()
-                .unwrap_or_default()
-                .to_string();
-            (
-                a.signups,
-                a.pending.clone(),
-                a.accounts.clone(),
-                a.bots.clone(),
-                a.talk_seconds,
-                name,
-            )
-        })
-    else {
+    let Some((settings, pending, accounts, bots, me)) = app.borrow().admin.as_ref().map(|a| {
+        let name = app
+            .borrow()
+            .address
+            .split('@')
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        (
+            a.settings.clone(),
+            a.pending.clone(),
+            a.accounts.clone(),
+            a.bots.clone(),
+            name,
+        )
+    }) else {
         return;
     };
     match id {
@@ -2272,21 +2278,15 @@ fn admin_action(app: &Shared, id: i32) {
                 _ => {}
             }
         }
-        ID_ADMIN_MODE => {
-            let modes = [SignupMode::Closed, SignupMode::Approval, SignupMode::Open];
-            let rows = vec![
-                "Closed: only admins make accounts".to_string(),
-                "By approval: anyone may ask, an admin lets them in".to_string(),
-                "Open: anyone may sign up".to_string(),
-            ];
-            let now = modes.iter().position(|m| *m == signups).unwrap_or(0);
-            if let Some(i) = choose(&frame, "Who may create an account?", "Sign-ups", &rows, now)
-                && i != now
-            {
+        ID_ADMIN_SETTINGS => {
+            let Some(now) = settings else {
+                app.borrow_mut()
+                    .say("The server's settings have not come yet. Try again in a moment.");
+                return;
+            };
+            if let Some(change) = server_settings::ask(&frame, &now) {
                 app.borrow()
-                    .send_msg(ClientMessage::Admin(AdminRequest::SetSignups {
-                        mode: modes[i],
-                    }));
+                    .send_msg(ClientMessage::Admin(AdminRequest::SetSettings { change }));
             }
         }
         ID_ADMIN_ACCOUNTS => {
@@ -2346,31 +2346,6 @@ fn admin_action(app: &Shared, id: i32) {
             ) {
                 app.borrow()
                     .send_msg(ClientMessage::Admin(AdminRequest::Disable { name }));
-            }
-        }
-        ID_ADMIN_TURN => {
-            let mut choices: Vec<u32> = vec![15, 30, 60, 90, 120, 300, 600];
-            if talk_seconds > 0 && !choices.contains(&talk_seconds) {
-                choices.push(talk_seconds);
-                choices.sort_unstable();
-            }
-            let rows: Vec<String> = choices
-                .iter()
-                .map(|s| heimdall_proto::duration_words(*s))
-                .collect();
-            let now = choices.iter().position(|s| *s == talk_seconds).unwrap_or(2);
-            if let Some(i) = choose(
-                &frame,
-                "How long may a turn last anywhere on the server? Channels may set shorter turns.",
-                "Longest turn",
-                &rows,
-                now,
-            ) && choices[i] != talk_seconds
-            {
-                app.borrow()
-                    .send_msg(ClientMessage::Admin(AdminRequest::SetTalkLimit {
-                        seconds: choices[i],
-                    }));
             }
         }
         ID_ADMIN_ADMINS => {
@@ -2934,8 +2909,8 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
                 .build()
                 .show_modal();
         }
-        ID_ADMIN_SIGNUPS | ID_ADMIN_MODE | ID_ADMIN_ACCOUNTS | ID_ADMIN_BOTS | ID_ADMIN_PAGE
-        | ID_ADMIN_TURN | ID_ADMIN_ADMINS => admin_action(app, id),
+        ID_ADMIN_SIGNUPS | ID_ADMIN_SETTINGS | ID_ADMIN_ACCOUNTS | ID_ADMIN_BOTS
+        | ID_ADMIN_PAGE | ID_ADMIN_ADMINS => admin_action(app, id),
         ID_ADMIN_ANNOUNCE => {
             if let Some(text) = ask(
                 &frame,
@@ -4301,14 +4276,9 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
             admin_menu = admin_menu
                 .append_separator()
                 .append_item(
-                    ID_ADMIN_MODE,
-                    "Who may &sign up...",
-                    "Close sign-ups, require approval, or open them",
-                )
-                .append_item(
-                    ID_ADMIN_TURN,
-                    "&Longest turn...",
-                    "How long a turn may last anywhere on the server",
+                    ID_ADMIN_SETTINGS,
+                    "&Server settings...",
+                    "The server's name, who may sign up, the longest turn, history kept, invitations and announcements",
                 )
                 .append_item(
                     ID_ADMIN_ADMINS,
@@ -4955,6 +4925,7 @@ fn main() {
             server_url: String::new(),
             web: true,
             admin: None,
+            server_name: None,
             owner: false,
             phone_login_asked: false,
             channel_admin: false,

@@ -414,8 +414,7 @@ only its owners see.
 | Invite someone to this server... | Makes an invitation link that lets someone sign up, even when sign-ups are closed. The link and the code are shown once, each in a read-only box with a Copy button; the invitations still waiting are listed below, to withdraw one. |
 | Send an announcement... | A message to everyone on the server. |
 | Message of the day... | A message everyone sees when they next log in, and again only when it changes. |
-| Who may sign up... | Owners only. Close sign-ups, require approval, or open them. |
-| Longest turn... | Owners only. How long a turn may last anywhere on the server, from 15 seconds to 10 minutes. Channels may set shorter turns. |
+| Server settings... | Owners only. One dialog: the server's name, shown when people log in and in the title bar; who may sign up (closed, by approval or open); the longest turn anywhere on the server, from 15 seconds to 10 minutes (channels may set shorter); how long the server keeps text and voice, and how much per conversation; whether every member may invite people, how long invitations last and how many each member may have waiting; and how long announcements wait for those away. Keeping less history asks first, as older history is then deleted for everyone. The rest, such as the server's domain, addresses and storage, is set in its configuration file. |
 | Admins... | Owners only. Make an account an admin, or take its admin rights. Owners stay admins. |
 | Plan a restart... | Owners only. Restarts the server later: asks how long (5m, 1h30m, 90s) and, optionally, why. Everyone hears it now, ten minutes, one minute and ten seconds before. Type off to call off a planned restart. |
 | Open the admin page | The admin page, in the browser. |

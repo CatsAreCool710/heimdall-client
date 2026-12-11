@@ -27,8 +27,8 @@ use heimdall_proto::{
     AccountInfo, AudioDown, AudioUp, Availability, ChannelInfo, ClientMessage, ContactInfo,
     DEFAULT_PORT, DeviceCert, DeviceInfo, ECHO, IdentityInfo, InboxItem, InviteInfo,
     MAX_STATUS_MESSAGE, PROTOCOL_VERSION, PendingBot, PendingSignup, Retention, RoomCommit,
-    RoomEvent, RoomRequest, SecurityEvent, ServerMessage, SignupMode, SortOrder, Status, Target,
-    address_key, is_echo, same_address, user_key,
+    RoomEvent, RoomRequest, SecurityEvent, ServerMessage, SortOrder, Status, Target, address_key,
+    is_echo, same_address, user_key,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -737,17 +737,18 @@ pub enum Event {
         #[serde(default)]
         owner: bool,
     },
-    /// For admins: sign-up setting, waiting sign-ups and accounts.
+    /// For admins: waiting sign-ups, accounts, and the server's settings
+    /// (which only owners change).
     Admin {
-        signups: SignupMode,
         pending: Vec<PendingSignup>,
         accounts: Vec<AccountInfo>,
         /// Accounts asking to be marked as bots, with what each does.
         bots: Vec<PendingBot>,
-        /// The longest turn anywhere on the server, in seconds.
-        #[serde(default)]
-        talk_seconds: u32,
+        settings: heimdall_proto::ServerSettings,
     },
+    /// The server's name as its owners set it, if they did: at login and
+    /// when it changes.
+    ServerName(Option<String>),
     /// The conversation lists, in display order: channels, then contacts
     /// with Echo first; in each, the pinned first, then the rest as
     /// [`Event::Sort`] says.
@@ -6933,8 +6934,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 history,
                 keep,
                 now: server_now,
+                server_name,
                 ..
             } => {
+                let server_name = server_name.map(|n| one_line(&n, MAX_SERVER_TEXT));
                 if let Some(server_now) = server_now {
                     self.compare_clocks(server_now);
                 }
@@ -6946,9 +6949,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 if self.resumed {
                     self.say(RECONNECTED);
                 } else {
+                    let server = match &server_name {
+                        Some(named) => named.clone(),
+                        None => one_line(&server, MAX_SERVER_TEXT),
+                    };
                     self.say(format!(
-                        "Logged in to {} as {}.",
-                        one_line(&server, MAX_SERVER_TEXT),
+                        "Logged in to {server} as {}.",
                         one_line(&address, MAX_SERVER_TEXT)
                     ));
                 }
@@ -6991,6 +6997,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     web: self.web,
                     resumed: self.resumed,
                 });
+                self.emit(Event::ServerName(server_name));
                 self.emit(Event::Deafened(self.deafened));
                 self.emit(Event::Vox(crate::audio_settings::get().vox));
                 self.server_history(history);
@@ -7120,13 +7127,21 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     self.incoming_end(stream, reason);
                 }
             }
+            ServerMessage::ServerName { name } => {
+                let name = name.map(|n| one_line(&n, MAX_SERVER_TEXT));
+                self.say(match &name {
+                    Some(name) => format!("The server is now called {name}."),
+                    None => "The server no longer has a name.".into(),
+                });
+                self.emit(Event::ServerName(name));
+            }
             ServerMessage::AdminState {
-                signups,
                 pending,
                 accounts,
                 bots,
-                talk_seconds,
+                mut settings,
             } => {
+                settings.name = settings.name.map(|n| one_line(&n, MAX_SERVER_TEXT));
                 let bots = bots
                     .into_iter()
                     .map(|b| PendingBot {
@@ -7153,11 +7168,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     })
                     .collect();
                 self.emit(Event::Admin {
-                    signups,
                     pending,
                     accounts,
                     bots,
-                    talk_seconds,
+                    settings,
                 });
             }
             ServerMessage::Notice { message } => {

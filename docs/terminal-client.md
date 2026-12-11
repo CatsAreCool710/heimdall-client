@@ -301,7 +301,8 @@ For server admins:
 
 | Command | What it does |
 |---------|--------------|
-| `server` | Shows the sign-up setting, waiting requests and accounts. |
+| `server` | Shows the server's settings, waiting requests and accounts. |
+| `server set NAME VALUE` | Changes one of the server's settings: `name` (the server's name, shown when people log in; `off` for none), `signups` (`closed`, `approval` or `open`), `turn` (the longest turn, up to `10m`), `text-days`, `text-count`, `voice-hours` and `voice-count` (history the server keeps), `member-invites` (`on` or `off`), `invite-days`, `invites-per-member` and `announcement-days` (how long announcements wait for those away). |
 | `server signups closed`, `approval` or `open` | Sets who may sign up. |
 | `server approve NAME`, `server reject NAME` | Answers a sign-up request. |
 | `server approve-bot NAME`, `server reject-bot NAME` | Answers a request to be marked as a bot, after reading what the bot does; `reject-bot` also takes a bot's mark away. |
@@ -310,12 +311,13 @@ For server admins:
 | `server motd TEXT`, `server motd off` | Sets or clears the message of the day. |
 | `server restart 5m [REASON]` | Restarts the server in five minutes (or `1h30m`, `90s`; a bare number is minutes), telling everyone now, ten minutes, one minute and ten seconds before. The reason is optional. |
 | `server restart off` | Calls off the planned restart; everyone hears that too. |
-| `server turn 90s` | Sets the longest turn anywhere on the server (or `2m`; a bare number is seconds). Channels may set shorter ones. |
+| `server turn 90s` | Sets the longest turn anywhere on the server, up to ten minutes (or `2m`; a bare number is seconds). Channels may set shorter ones. |
 | `server make-admin NAME`, `server remove-admin NAME` | Makes an account an admin, or takes its admin rights. |
 
 Admins use the commands above except these, which are for the server's
-owners: `server signups`, `server restart`, `server turn`, `server
-make-admin` and `server remove-admin`.
+owners: `server set`, `server signups`, `server restart`, `server turn`,
+`server make-admin` and `server remove-admin`. Keeping less history
+deletes, within a minute, what is older or over the new limits.
 
 ### `settings`
 

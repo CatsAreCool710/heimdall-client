@@ -506,32 +506,30 @@ async fn admins_get_the_admin_state_and_status_is_echoed() {
     ));
     let admin = root.wait(|e| matches!(e, Event::Admin { .. })).await;
     let Event::Admin {
-        accounts,
-        talk_seconds,
-        ..
+        accounts, settings, ..
     } = admin
     else {
         unreachable!()
     };
     assert_eq!(accounts.len(), 4);
     assert!(accounts.iter().any(|a| a.name == "Root" && a.owner));
-    assert!(talk_seconds > 0);
+    assert!(settings.talk_seconds > 0);
 
     // The owner sets the longest turn, and makes Kim an admin; Kim hears.
     let mut kim = Client::logged_in(&server, "Kim").await;
     root.send(Command::Send(ClientMessage::Admin(
-        AdminRequest::SetTalkLimit { seconds: 20 },
+        AdminRequest::SetSettings {
+            change: heimdall_proto::SettingsChange {
+                talk_seconds: Some(20),
+                name: Some("Hilltop".into()),
+                ..Default::default()
+            },
+        },
     )));
-    root.wait(|e| {
-        matches!(
-            e,
-            Event::Admin {
-                talk_seconds: 20,
-                ..
-            }
-        )
-    })
-    .await;
+    root.wait(|e| matches!(e, Event::Admin { settings, .. } if settings.talk_seconds == 20))
+        .await;
+    kim.wait(|e| matches!(e, Event::ServerName(Some(n)) if n == "Hilltop"))
+        .await;
     root.send(Command::Send(ClientMessage::Admin(
         AdminRequest::SetAdmin {
             name: "Kim".into(),
@@ -549,9 +547,14 @@ async fn admins_get_the_admin_state_and_status_is_echoed() {
         )
     })
     .await;
-    // Kim is an admin, not an owner: the server is not hers to change.
+    // Kim is an admin, not an owner: the server is not theirs to change.
     kim.send(Command::Send(ClientMessage::Admin(
-        AdminRequest::SetTalkLimit { seconds: 30 },
+        AdminRequest::SetSettings {
+            change: heimdall_proto::SettingsChange {
+                talk_seconds: Some(30),
+                ..Default::default()
+            },
+        },
     )));
     kim.wait_say("the server's owners can do that").await;
 
@@ -2548,11 +2551,14 @@ async fn signing_up_sets_the_password_with_opaque() {
     // Sign-ups are closed by default; Root opens them.
     let mut root = Client::logged_in(&server, "Root").await;
     root.send(Command::Send(ClientMessage::Admin(
-        heimdall_proto::AdminRequest::SetSignups {
-            mode: heimdall_proto::SignupMode::Open,
+        heimdall_proto::AdminRequest::SetSettings {
+            change: heimdall_proto::SettingsChange {
+                signups: Some(heimdall_proto::SignupMode::Open),
+                ..Default::default()
+            },
         },
     )));
-    root.wait(|e| matches!(e, Event::Admin { signups, .. } if *signups == heimdall_proto::SignupMode::Open))
+    root.wait(|e| matches!(e, Event::Admin { settings, .. } if settings.signups == heimdall_proto::SignupMode::Open))
         .await;
     let signup = |password: &str| Login {
         server: server.to_string(),
