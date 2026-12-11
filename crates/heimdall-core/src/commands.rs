@@ -407,7 +407,7 @@ Account: account devices lists the devices that stay logged in as you; account f
 Channel admins: channel limit SECONDS, kick NAME, ban NAME, unban NAME, admin NAME, unadmin NAME, keep DAYS HOURS or keep off, private makes it invite-only, public makes it public; each can end with in CHANNEL. channel welcome TEXT or welcome off sets the chosen channel's welcome message.
 Invitations: server invite create makes a code that lets one person sign up, even when sign-ups are closed; admins may add how many people and how many days, as in server invite create 5 30. server invite list lists those waiting; server invite revoke ID withdraws one. Members may make them only if the server allows it.
 Server: server motd says the server's message of the day again; it is said by itself when you log in only if it changed.
-Server admins: server shows sign-ups and accounts. server signups closed, approval or open. server approve NAME, reject NAME, disable NAME, enable NAME. server announce TEXT tells everyone. server motd TEXT sets the message of the day; server motd off clears it.
+Server admins: server shows sign-ups and accounts. server signups closed, approval or open. server approve NAME, reject NAME, disable NAME, enable NAME. server announce TEXT tells everyone. server motd TEXT sets the message of the day; server motd off clears it. server restart 5m REASON restarts the server in five minutes, telling everyone now and as it comes closer; the reason is optional. server restart off calls it off.
 Settings: settings list shows every setting, its value and what it does. settings get NAME; settings set NAME VALUE, as in settings set display-name Sam Jones or settings set say-listeners off.
 Sounds: sounds lists the sound packs. sounds NAME uses one; sounds built-in goes back to the built-in sounds. sounds new NAME makes a pack from the built-in sounds, to change. sounds play plays them all.
   settings report FILE saves a diagnostic report to that file, to attach to a bug report: the version, this computer's settings and the last two log files. Nothing is sent anywhere.
@@ -493,7 +493,8 @@ pub fn parse(line: &str, ctx: &Context) -> Input {
         ("server", "" | "show" | "info") => "admin",
         (
             "server",
-            "signups" | "approve" | "reject" | "disable" | "enable" | "announce" | "motd",
+            "signups" | "approve" | "reject" | "disable" | "enable" | "announce" | "motd"
+            | "restart",
         ) => sub.as_str(),
         (_, "") => {
             return Input::Say(format!(
@@ -668,6 +669,27 @@ fn command(group: &str, word: &str, rest: &str, ctx: &Context) -> Input {
             text: rest.to_string(),
         }),
         "announce" => need("the announcement"),
+        "restart" => {
+            let (wait, reason) = match rest.split_once(char::is_whitespace) {
+                Some((w, r)) => (w, r.trim()),
+                None => (rest, ""),
+            };
+            if matches!(wait.to_lowercase().as_str(), "off" | "cancel") {
+                admin(AdminRequest::CancelRestart)
+            } else if wait.is_empty() {
+                need("how long until the restart, as in 5m, or off")
+            } else {
+                match wait_seconds(wait) {
+                    Some(seconds) => admin(AdminRequest::PlanRestart {
+                        seconds,
+                        reason: (!reason.is_empty()).then(|| reason.to_string()),
+                    }),
+                    None => Input::Say(format!(
+                        "{wait} is not a wait: try 5m, 1h30m or 90s, or off."
+                    )),
+                }
+            }
+        }
         "motd" if rest.eq_ignore_ascii_case("off") => admin(AdminRequest::SetMotd { motd: None }),
         "motd" if !rest.is_empty() => admin(AdminRequest::SetMotd {
             motd: Some(rest.to_string()),
@@ -791,6 +813,16 @@ pub fn invite_made(invite: &InviteInfo, code: &str, link: &str) -> String {
         invite.id,
         crate::engine::describe_time(invite.expires_at)
     )
+}
+
+/// How long to wait, from a word: 5m, 1h30m, 90s (jiff's friendly
+/// format), or a bare number of minutes.
+pub fn wait_seconds(word: &str) -> Option<u32> {
+    let duration = match word.parse::<u32>() {
+        Ok(minutes) => jiff::SignedDuration::from_mins(i64::from(minutes)),
+        Err(_) => word.parse::<jiff::SignedDuration>().ok()?,
+    };
+    u32::try_from(duration.as_secs()).ok()
 }
 
 fn admin(request: AdminRequest) -> Input {
@@ -1807,6 +1839,31 @@ mod tests {
             Input::Engine(Command::Send(ClientMessage::Admin(AdminRequest::Approve { name }))) if name == "ana"
         ));
         assert!(matches!(run("server approve", None), Input::Say(_)));
+    }
+
+    #[test]
+    fn planning_a_restart() {
+        let plan = |line| match run(line, None) {
+            Input::Engine(Command::Send(ClientMessage::Admin(AdminRequest::PlanRestart {
+                seconds,
+                reason,
+            }))) => Some((seconds, reason)),
+            _ => None,
+        };
+        assert_eq!(plan("server restart 5m"), Some((300, None)));
+        assert_eq!(
+            plan("server restart 1h30m Updating the server."),
+            Some((5_400, Some("Updating the server.".into())))
+        );
+        assert_eq!(plan("server restart 10"), Some((600, None)), "minutes");
+        assert!(matches!(
+            run("server restart off", None),
+            Input::Engine(Command::Send(ClientMessage::Admin(
+                AdminRequest::CancelRestart
+            )))
+        ));
+        assert!(matches!(run("server restart soon", None), Input::Say(_)));
+        assert!(matches!(run("server restart", None), Input::Say(_)));
     }
 
     #[test]

@@ -358,6 +358,7 @@ Only the server's admins have this menu.
 | Accounts... | Disable or enable accounts. |
 | Send an announcement... | A message to everyone on the server. |
 | Message of the day... | A message everyone sees when they next log in, and again only when it changes. |
+| Plan a restart... | Restarts the server later: asks how long (5m, 1h30m, 90s) and, optionally, why. Everyone hears it now, ten minutes, one minute and ten seconds before. Type off to call off a planned restart. |
 | Open the admin page | The admin page, in the browser. |
 
 Admins manage accounts, never content: nothing here reads or hears a
@@ -462,6 +463,11 @@ spoken and written in the activity log. The message of the day is shown
 when you log in only if it changed since this computer last showed it to
 you, and when it changes while you are logged in. Help, Message of the
 day reads it again.
+
+When the admins plan a restart, it is said the same way ("The server
+restarts in 5 minutes: Updating."), again ten minutes, one minute and ten
+seconds before, and at login while one is planned. When it comes, the
+app says the connection was lost and reconnects by itself.
 
 ## What is kept on this computer
 

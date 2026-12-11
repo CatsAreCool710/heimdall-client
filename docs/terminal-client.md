@@ -293,6 +293,8 @@ For server admins:
 | `server disable NAME`, `server enable NAME` | Disables or enables an account. |
 | `server announce TEXT` | Tells everyone. |
 | `server motd TEXT`, `server motd off` | Sets or clears the message of the day. |
+| `server restart 5m [REASON]` | Restarts the server in five minutes (or `1h30m`, `90s`; a bare number is minutes), telling everyone now, ten minutes, one minute and ten seconds before. The reason is optional. |
+| `server restart off` | Calls off the planned restart; everyone hears that too. |
 
 ### `settings`
 

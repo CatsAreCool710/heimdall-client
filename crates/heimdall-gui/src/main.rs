@@ -122,6 +122,7 @@ const ID_ABOUT: i32 = 1083;
 const ID_GLOBAL_KEY: i32 = 1084;
 const ID_REPLY: i32 = 1086;
 const ID_REPLY_MODE: i32 = 1087;
+const ID_ADMIN_RESTART: i32 = 1088;
 
 /// The space between controls, in device-independent pixels.
 const GAP: i32 = 8;
@@ -2565,6 +2566,37 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
                     .send_msg(ClientMessage::Admin(AdminRequest::Announce { text }));
             }
         }
+        ID_ADMIN_RESTART => {
+            let question = "Restart the server in how long? For example 5m, 1h30m or 90s. \
+                Type off to call off a planned restart:";
+            let Some(wait) = ask_with(&frame, question, "Plan a restart", "5m") else {
+                return;
+            };
+            let wait = wait.trim();
+            let request = if matches!(wait.to_lowercase().as_str(), "off" | "cancel") {
+                AdminRequest::CancelRestart
+            } else if let Some(seconds) = heimdall_core::commands::wait_seconds(wait) {
+                let Some(reason) = ask_with(
+                    &frame,
+                    "Why, told to everyone (optional, not end-to-end encrypted):",
+                    "Plan a restart",
+                    "",
+                ) else {
+                    return;
+                };
+                let reason = reason.trim();
+                AdminRequest::PlanRestart {
+                    seconds,
+                    reason: (!reason.is_empty()).then(|| reason.to_string()),
+                }
+            } else {
+                app.borrow_mut().say(&format!(
+                    "{wait} is not a wait: try 5m, 1h30m or 90s, or off."
+                ));
+                return;
+            };
+            app.borrow().send_msg(ClientMessage::Admin(request));
+        }
         ID_ADMIN_MOTD => {
             let question =
                 "Message of the day, shown to everyone as they log in. Leave it empty for none:";
@@ -3798,6 +3830,11 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
                 ID_ADMIN_MOTD,
                 "&Message of the day...",
                 "Shown to everyone when they next log in, and again when it changes",
+            )
+            .append_item(
+                ID_ADMIN_RESTART,
+                "Plan a &restart...",
+                "Restart the server later, telling everyone now and as it comes closer",
             )
             .append_item(
                 ID_ADMIN_PAGE,

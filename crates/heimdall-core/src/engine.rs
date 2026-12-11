@@ -814,6 +814,23 @@ pub trait Speaker {
     fn tone(&mut self, tone: Tone);
 }
 
+/// What is said when the server plans a restart: "The server restarts in 5
+/// minutes: Updating."
+pub fn restart_planned_text(seconds: u32, reason: Option<&str>) -> String {
+    let when = heimdall_proto::duration_words(seconds);
+    match reason.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(reason) => {
+            let end = if reason.ends_with(['.', '!', '?']) {
+                ""
+            } else {
+                "."
+            };
+            format!("The server restarts in {when}: {reason}{end}")
+        }
+        None => format!("The server restarts in {when}."),
+    }
+}
+
 /// Whether a host is this computer or the local network, where a test
 /// server may run without TLS: loopback, localhost, a name under
 /// .localhost or .test, or a private IP address.
@@ -6076,6 +6093,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 self.kept.told = Some((message.clone(), std::time::Instant::now()));
                 self.say(message);
             }
+            ServerMessage::RestartPlanned { seconds, reason } => {
+                self.say(restart_planned_text(seconds, reason.as_deref()));
+            }
+            ServerMessage::RestartCancelled => {
+                self.say("The planned server restart is called off.");
+            }
             ServerMessage::Restarting { seconds } => {
                 // The server closes the connection next; the session is
                 // kept and comes back by itself ([`run`]).
@@ -6820,6 +6843,22 @@ mod tests {
         );
         assert_eq!(server_url("[::1]"), "ws://[::1]:7373/ws");
         assert_eq!(server_url("[::1]:8000"), "ws://[::1]:8000/ws");
+    }
+
+    #[test]
+    fn planned_restarts_are_said_plainly() {
+        assert_eq!(
+            crate::engine::restart_planned_text(300, Some("Updating")),
+            "The server restarts in 5 minutes: Updating."
+        );
+        assert_eq!(
+            crate::engine::restart_planned_text(60, Some("Back soon!")),
+            "The server restarts in 1 minute: Back soon!"
+        );
+        assert_eq!(
+            crate::engine::restart_planned_text(10, Some("  ")),
+            "The server restarts in 10 seconds."
+        );
     }
 
     #[test]
