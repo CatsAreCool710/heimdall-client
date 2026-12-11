@@ -2207,7 +2207,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             let prefs = self.prefs(&Target::Channel(name.clone()));
             channels.push(ChannelInfo {
                 online: self.online_in(&id),
-                can_hear: self.listeners(&id).len() as u32,
+                can_hear: self.hearing(&id).len() as u32,
                 admin: self.is_admin_of(&name),
                 private: self.is_private(&name),
                 muted: prefs.muted,
@@ -2250,7 +2250,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     Status::default()
                 },
                 verified: c.verified,
-                can_hear: self.listeners(&id).iter().any(|l| l.address == address),
+                can_hear: self.hearing(&id).iter().any(|l| l.address == address),
                 strangers: self.strangers(&id),
                 muted: prefs.muted,
                 read_aloud: prefs.read_aloud,
@@ -2603,11 +2603,16 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             return out;
         };
         let became = clean && !r.clean;
-        if r.clean != clean {
+        let changed = r.clean != clean;
+        if changed {
             tracing::debug!(room = %r.conversation_name(), clean, "room membership checked");
             r.clean = clean;
         }
         let greet = r.secured && !r.announced;
+        if changed {
+            // Who can hear follows whether talking is allowed.
+            self.lists_changed();
+        }
         if self.room_clean(id) {
             if greet {
                 out.extend(self.announce(id, None, true));
@@ -2648,6 +2653,17 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     /// Whether anything sealed for the room may go to it now (audio,
     /// text, notes, a channel's new key): everyone in it checks out,
     /// against the newest rules for a channel.
+    /// Who would hear a turn started now: the listeners, once talking
+    /// there is allowed. While the room is still being checked (after a
+    /// key change, say) talking is refused, so nobody is listed as hearing.
+    fn hearing(&mut self, id: &str) -> Vec<heimdall_e2ee::audience::Listener> {
+        if self.keys.is_ready(id) && self.room_clean(id) {
+            self.listeners(id)
+        } else {
+            Vec::new()
+        }
+    }
+
     fn room_clean(&self, id: &str) -> bool {
         self.rooms
             .get(id)
@@ -3069,7 +3085,13 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     /// Opens a note from a room: who sent it, signed by their device and
     /// fresh, or `None`.
     fn open_note(&mut self, id: &str, sealed: &[u8]) -> Option<(Note, Member)> {
-        let opened = self.keys.decrypt(id, sealed).ok()?;
+        let opened = match self.keys.decrypt(id, sealed) {
+            Ok(opened) => opened,
+            Err(e) => {
+                tracing::debug!(room = id, error = %e, "a note that does not open");
+                return None;
+            }
+        };
         let (plain, member) = (opened.payload, opened.sender?);
         let signed: SignedNote = serde_json::from_slice(&plain).ok()?;
         let signature = heimdall_proto::from_b64(&signed.signature)?;

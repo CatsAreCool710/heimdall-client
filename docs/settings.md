@@ -90,8 +90,11 @@ not changed, so going invisible looks the same as going offline.
 Each conversation in the list reads like "Testers: channel, 4 can hear, 2
 online". **Can hear** counts every other account with a device in the
 conversation's encrypted group, worked out on your computer: they get the
-keys to what is said there, online or not, visible or not. **Online** is
-who said they are there now.
+keys to what is said there, online or not, visible or not. While the app
+is still checking who is in a conversation, such as just after someone's
+keys changed, talking there waits and it says nobody can hear; the count
+comes back once the check is done, usually within a few seconds.
+**Online** is who said they are there now.
 
 - Who can hear (Ctrl+Shift+W; `channel hear`, `contact hear`) lists them
   with their display name, address, how many devices and whether you
