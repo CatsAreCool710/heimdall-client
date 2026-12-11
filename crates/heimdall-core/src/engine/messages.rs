@@ -808,6 +808,30 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         frames.sort_by_key(|(n, _)| *n);
         let frames: Vec<Vec<u8>> = frames.into_iter().map(|(_, f)| f).collect();
         let uid = to_b64(turn);
+        // The server may say it stored the turn before it is over here
+        // (playout runs behind the relay): kept then as missed, with no
+        // audio. It was heard, and this is its audio.
+        if let Ok(Some(kept)) = self.history.by_uid(id, &uid) {
+            if let ItemKind::Voice {
+                heard, downloaded, ..
+            } = kept.kind
+                && (!heard || !downloaded)
+            {
+                if !downloaded {
+                    let _ = self.history.set_frames(kept.id, &frames);
+                }
+                if !heard {
+                    let _ = self.history.set_heard(kept.id, true);
+                }
+                if let Ok(Some(item)) = self.history.item(kept.id) {
+                    self.item_changed(id, item, false);
+                }
+                if !heard {
+                    self.missed_changed();
+                }
+            }
+            return;
+        }
         self.keep(
             id,
             NewItem {
