@@ -182,22 +182,22 @@ const IPC_SHOW: &str = "show";
 const IPC_QUIT: &str = "quit";
 const QUIT_ARGUMENT: &str = "--quit";
 
-/// The keys help, after the line about the talk key.
+/// The keys help, after the line about the push-to-talk key.
 const KEYS_HELP: &str = "Ctrl+T starts talking, and Ctrl+T again stops, from anywhere in the window.\n\
 Ctrl+E selects Echo, the test contact that plays back what you say.\n\
-Ctrl+N makes a new channel, public or invite-only. Ctrl+Shift+A adds an existing channel. Ctrl+K adds a contact. Ctrl+Shift+I invites a contact to the selected channel. Ctrl+Shift+J shows contact requests and invitations waiting.\n\
-Ctrl+D removes the selected conversation. Ctrl+W says who is online in the selected channel. Ctrl+Shift+W lists who can hear the selected conversation, from its encryption, and whether each is verified. Ctrl+Shift+U mutes or unmutes its messages and nudges, and Conversations, Mute voice its voices; Ctrl+Shift+T pins it to the top of the list. Conversations, Conversation settings also sets how loud it plays, whether its messages are read out, and its pin and volume on this computer only. Ctrl+Shift+D deafens you: nobody's voice plays until you press it again. Ctrl+Shift+H turns hands-free on or off: your turn starts when you speak and ends once you stop. The Applications key or Shift+F10 on the conversation list opens its menu. Channels and contacts are on two tabs; Ctrl+Tab and Ctrl+Shift+Tab move between them, and the selected row of the tab shown is the one you talk to.\n\
+Ctrl+N creates a new channel, public or invite-only. Ctrl+Shift+A joins an existing channel. Ctrl+K adds a contact. Ctrl+Shift+I invites a contact to the selected channel. Ctrl+Shift+J shows contact requests and invites waiting.\n\
+Ctrl+D leaves the selected channel or removes the selected contact. Ctrl+W announces who is online in the selected channel. Ctrl+Shift+W lists who can hear the selected conversation, from its encryption, and whether each is verified. Ctrl+Shift+U mutes or unmutes its notifications (messages and nudges); Conversations, Mute voice mutes its voice. Ctrl+Shift+T pins it to the top of the list. Conversations, Conversation settings also sets how loud it plays, whether its messages are read aloud, and its pin and volume on this computer only. Ctrl+Shift+D deafens you: you hear no one until you press it again. Ctrl+Shift+H turns voice activity on or off: talking starts when you speak and stops when you go quiet. The Applications key or Shift+F10 on the conversation list opens its menu. Channels and contacts are on two tabs; Ctrl+Tab and Ctrl+Shift+Tab move between them, and the selected row of the tab shown is the one you talk to.\n\
 Ctrl+Shift+V shows the safety words to compare with the selected contact, to verify them.\n\
-Ctrl+M writes a message to the selected conversation. Ctrl+G nudges the selected contact, or the selected channel for its admins.\n\
-Ctrl+P plays the missed turns of the selected conversation; Ctrl+Shift+P plays the last one again; Ctrl+Shift+X stops playing. Ctrl+Shift+R reads the newest unread message.\n\
-The history list below the conversations shows what this computer kept of the selected one. Enter plays a turn or replies to a message, Escape stops playing, and the Applications key or Shift+F10 opens its menu. A reply says which message it answers, and reads as \"replying to\" with the start of that message; Ctrl+O on a reply goes to the message it answers. With a mouse, double-click an item for what Enter does, and right-click a list for its menu.\n\
+Ctrl+M writes a message to the selected conversation. Ctrl+G nudges the selected contact, or the selected channel for its staff.\n\
+Ctrl+P plays the missed voice messages of the selected conversation; Ctrl+Shift+P plays the last one again; Ctrl+Shift+X stops playing. Ctrl+Shift+R reads the newest unread message.\n\
+The history list below the conversations shows what this computer saved of the selected one. Enter plays a voice message or replies to a message, Escape stops playing, and the Applications key or Shift+F10 opens its menu. A reply says which message it answers, and reads as \"replying to\" with the start of that message; Ctrl+O on a reply goes to the message it answers. With a mouse, double-click an item for what Enter does, and right-click a list for its menu.\n\
 Ctrl+Shift+L links a new device to your account, with the code it shows.\n\
-Ctrl+Shift+K opens the Heimdall link on the clipboard: a channel link adds the channel, a login link logs in after asking, and an invitation is for creating a new account.\n\
-Ctrl+1, Ctrl+2, Ctrl+3 and Ctrl+4 set your status to available, away, busy or invisible. Ctrl+Shift+M sets a status message.\n\
+Ctrl+Shift+K opens the Heimdall link on the clipboard: a channel link joins the channel, a login link logs in after asking, and an invite link is for creating a new account.\n\
+Ctrl+1, Ctrl+2, Ctrl+3 and Ctrl+4 set your status to Available, Away, Busy or Invisible. Ctrl+Shift+M sets a status message.\n\
 Ctrl+comma opens Settings, for this computer. File, Account holds your display name, status and security.\n\
 Ctrl+Shift+S turns spoken announcements on or off. Ctrl+L logs out. Ctrl+Q quits.\n\
 Talking stops by itself when the window loses focus, such as when you switch to another window or a dialog opens.\n\
-The activity log below the buttons keeps everything that was announced.";
+The activity log below the buttons holds everything that was announced.";
 
 type Job = Box<dyn FnOnce(&mut App)>;
 
@@ -846,7 +846,7 @@ impl App {
                     (Some((_, chosen)), true) => chosen.name.clone(),
                     _ => talk_key_name(self.talk_key),
                 };
-                self.say(&format!("Talking stays on. Press {name} to stop."));
+                self.say(&format!("Talk lock on. Press {name} to stop."));
             }
             _ => {}
         }
@@ -871,7 +871,7 @@ impl App {
                 return;
             }
             if !self.logged_in() {
-                self.say("Log in first; then the global talk key talks.");
+                self.say("Log in first; then the global push-to-talk key works.");
                 return;
             }
             self.global_held = true;
@@ -953,7 +953,7 @@ impl App {
                 Err(e) => {
                     tracing::warn!("global talk key {}: {e}", chosen.hotkey);
                     self.say(&format!(
-                        "{} cannot be the global talk key: another app may be using it. Choose another in Settings, Talking.",
+                        "{} cannot be the global push-to-talk key: another app may be using it. Choose another in Settings, Talking.",
                         chosen.name
                     ));
                     return;
@@ -971,9 +971,11 @@ impl App {
             self.config.flush(false);
             self.say(&match name {
                 Some(name) => {
-                    format!("The global talk key is now {name}. Hold it to talk from any app.")
+                    format!(
+                        "The global push-to-talk key is now {name}. Hold it to talk from any app."
+                    )
                 }
-                None => "There is no global talk key now.".to_string(),
+                None => "There is no global push-to-talk key now.".to_string(),
             });
         }
     }
@@ -1011,7 +1013,7 @@ impl App {
                 if std::mem::take(&mut self.portal_asked) {
                     let name = self.global_key_name().unwrap_or_default();
                     self.say(&format!(
-                        "The global talk key is {name}. Hold it to talk from any app."
+                        "The global push-to-talk key is {name}. Hold it to talk from any app."
                     ));
                 }
             }
@@ -1274,7 +1276,7 @@ impl App {
                 // A turn a script started cannot be ended by it any more.
                 if self.engine.is_some() && self.engine_talking && self.talk_scripted {
                     self.talk_stop();
-                    self.say("Stopped the turn a script started, as scripts can no longer control Heimdall.");
+                    self.say("Stopped the talking a script started, as scripts can no longer control Heimdall.");
                 }
                 self.stop_control();
             }
@@ -1424,7 +1426,7 @@ impl App {
                 self.list().set_focus();
                 if self.signup.take().is_some() {
                     let text = format!(
-                        "Your account {} is made, and you are logged in.",
+                        "Your account {} is created, and you are logged in.",
                         self.address
                     );
                     self.say(&text);
@@ -1533,7 +1535,7 @@ impl App {
                 Clipboard::get().set_text(&link);
                 self.say(&if private {
                     format!(
-                        "Copied a link to {channel}. Anyone with it can join, until the channel moves to a new key."
+                        "Copied a link to {channel}. Anyone with it can join until the channel's key changes."
                     )
                 } else {
                     format!("Copied a link to {channel}.")
@@ -1831,7 +1833,7 @@ impl App {
             if let Some(current) = list.get_selection() {
                 list.set_selection(current, false);
             }
-            self.say("The conversation you had selected is gone from your lists. Pick another.");
+            self.say("The selected conversation is gone from your lists. Select another.");
         }
     }
 
@@ -1934,9 +1936,9 @@ impl App {
         self.read_messages = on;
         self.keep_bool("read_messages", on);
         self.say(if on {
-            "Messages are read out."
+            "Messages are read aloud."
         } else {
-            "Messages are not read out; Ctrl+Shift+R reads the newest."
+            "Messages are not read aloud; Ctrl+Shift+R reads the newest."
         });
     }
 
@@ -1993,9 +1995,9 @@ impl App {
         self.keep_bool("say_listeners", on);
         self.send(Command::SayListeners(on));
         self.say(if on {
-            "Who can hear is said as you start talking."
+            "Who can hear is announced when you start talking."
         } else {
-            "Who can hear is not said as you start talking."
+            "Who can hear is not announced when you start talking."
         });
     }
 
@@ -2010,7 +2012,7 @@ impl App {
         self.config.flush(false);
         self.send(Command::HistoryLimits(limits));
         self.say(&format!(
-            "This computer keeps at most {} messages and {} voice turns per conversation, and {} megabytes in all.",
+            "This computer keeps at most {} messages and {} voice messages per conversation, and {} megabytes in all.",
             limits.texts,
             limits.turns,
             limits.total_bytes >> 20
@@ -2053,7 +2055,7 @@ impl App {
             return;
         };
         if !self.web {
-            self.say("This server has no web pages. Manage your account from File, Account here: password, security, devices and invitations; admins use the Admin menu.");
+            self.say("This server has no web pages. Manage your account from File, Account here: password, security, devices and invites; admins use the Admin menu.");
             return;
         }
         let url = account.trim_end_matches("/account").to_string() + page;
@@ -2166,7 +2168,7 @@ fn admin_action(app: &Shared, id: i32) {
                 return;
             };
             let name = pending[i].name.clone();
-            let actions = [format!("Approve {name}"), format!("Turn {name} away")];
+            let actions = [format!("Approve {name}"), format!("Reject {name}")];
             match choose(
                 &frame,
                 &format!("What to do with {name}'s request?"),
@@ -2180,8 +2182,8 @@ fn admin_action(app: &Shared, id: i32) {
                 Some(1)
                     if confirm(
                         &frame,
-                        &format!("Turn {name} away? Their request is deleted."),
-                        "Turn away",
+                        &format!("Reject {name}? Their request is deleted."),
+                        "Reject",
                     ) =>
                 {
                     app.borrow()
@@ -2201,7 +2203,7 @@ fn admin_action(app: &Shared, id: i32) {
                 .collect();
             let Some(i) = choose(
                 &frame,
-                "Accounts asking to be marked as bots, with what each says it does:",
+                "Accounts asking for the bot label, with what each says it does:",
                 "Bot requests",
                 &rows,
                 0,
@@ -2209,10 +2211,7 @@ fn admin_action(app: &Shared, id: i32) {
                 return;
             };
             let name = bots[i].name.clone();
-            let actions = [
-                format!("Approve {name} as a bot"),
-                format!("Turn {name} down"),
-            ];
+            let actions = [format!("Approve {name} as a bot"), format!("Reject {name}")];
             match choose(
                 &frame,
                 &format!(
@@ -2253,8 +2252,8 @@ fn admin_action(app: &Shared, id: i32) {
             if account.bot
                 && confirm(
                     &frame,
-                    &format!("{name} is marked as a bot. Take the mark off?"),
-                    "Bot",
+                    &format!("{name} has the bot label. Remove it?"),
+                    "Bot label",
                 )
             {
                 app.borrow()
@@ -2265,7 +2264,7 @@ fn admin_action(app: &Shared, id: i32) {
                 app.borrow_mut().say("You cannot disable your own account.");
             } else if account.role == Some(ServerRole::Owner) && !account.disabled {
                 app.borrow_mut().say(&format!(
-                    "{name} owns the server: an owner is disabled only on the server itself."
+                    "{name} is a server owner. Owners can only be disabled from the server's command line."
                 ));
             } else if account.disabled {
                 if confirm(
@@ -2298,7 +2297,7 @@ fn action(app: &Shared, id: i32) {
     match id {
         ID_TALK => {
             let mut a = app.borrow_mut();
-            // Stops whatever is on, even a turn a script started.
+            // Stops whatever is on, even talking a script started.
             if a.any_talking() {
                 a.talk_stop();
             } else {
@@ -2354,8 +2353,8 @@ fn action(app: &Shared, id: i32) {
             }
         }
         ID_ADD_CHANNEL => {
-            let question = "Name of the channel to add, or a link to it:";
-            if let Some(text) = ask(&frame, question, "Add channel") {
+            let question = "Name or link of the channel to join:";
+            if let Some(text) = ask(&frame, question, "Join channel") {
                 if account::pasted_link(&text) {
                     account::open_link(app, &text, false);
                 } else if text.trim().to_lowercase().starts_with("heimdall:") {
@@ -2372,7 +2371,7 @@ fn action(app: &Shared, id: i32) {
             };
             if requests.is_empty() && waiting.is_empty() {
                 app.borrow_mut()
-                    .say("No invitations or contact requests waiting.");
+                    .say("No invites or contact requests waiting.");
                 return;
             }
             let mut labels: Vec<String> = requests
@@ -2392,14 +2391,19 @@ fn action(app: &Shared, id: i32) {
                 };
                 format!("{}{stranger}: {kind}{}", i.from, i.channel)
             }));
-            let Some(n) = choose(&frame, "Waiting for an answer:", "Invitations", &labels, 0)
-            else {
+            let Some(n) = choose(
+                &frame,
+                "Waiting for an answer:",
+                "Invites and requests",
+                &labels,
+                0,
+            ) else {
                 return;
             };
             if let Some(request) = requests.get(n) {
                 let answers = ["Accept".to_string(), "Decline".to_string()];
                 let question = format!(
-                    "Add {} as a contact? Declining does not tell them.",
+                    "Accept {}'s contact request? Declining does not tell them.",
                     request.address
                 );
                 match choose(&frame, &question, "Contact request", &answers, 0) {
@@ -2418,7 +2422,7 @@ fn action(app: &Shared, id: i32) {
             };
             let answers = ["Join".to_string(), "Decline".to_string()];
             let question = format!("Join {}?", invitation.channel);
-            match choose(&frame, &question, "Invitation", &answers, 0) {
+            match choose(&frame, &question, "Invite", &answers, 0) {
                 Some(0) => app
                     .borrow()
                     .send(Command::AcceptInvitation(invitation.id.clone())),
@@ -2454,16 +2458,22 @@ fn action(app: &Shared, id: i32) {
                 None => app.borrow_mut().say("Nothing is selected."),
                 Some(item) => {
                     let name = item.name().to_string();
-                    let question = match &item {
-                        Item::Contact(c) if is_echo(&c.name) => format!(
-                            "Remove {name}, the test contact? Adding a contact named echo brings it back."
+                    let (question, title) = match &item {
+                        Item::Contact(c) if is_echo(&c.name) => (
+                            format!(
+                                "Remove {name}, the test contact? Adding a contact named echo brings it back."
+                            ),
+                            "Remove contact",
                         ),
-                        Item::Channel(_) => format!("Remove {name} from your list?"),
-                        Item::Contact(_) => format!(
-                            "Remove {name} from your contacts? Your conversation with them is closed for both of you."
+                        Item::Channel(_) => (format!("Leave {name}?"), "Leave channel"),
+                        Item::Contact(_) => (
+                            format!(
+                                "Remove {name} from your contacts? Your conversation with them is closed for both of you."
+                            ),
+                            "Remove contact",
                         ),
                     };
-                    if confirm(&frame, &question, "Remove") {
+                    if confirm(&frame, &question, title) {
                         app.borrow().send(Command::Remove(item.target()));
                     }
                 }
@@ -2507,7 +2517,7 @@ fn action(app: &Shared, id: i32) {
             let at = AWAY_MINUTES.iter().position(|m| *m == now).unwrap_or(2);
             if let Some(i) = choose(
                 &frame,
-                "Show as away when nobody has used this computer for how long? Only while your status is available; your other devices in use still show you available.",
+                "Show as away after how many minutes of not using this computer? Only while your status is Available; your other devices in use still show you as Available.",
                 "Away when idle",
                 &rows,
                 at,
@@ -2570,7 +2580,7 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
             if !app.borrow().logged_in() {
                 return;
             }
-            let question = "Make a new recovery key? The words you have now stop working.";
+            let question = "Create a new recovery key? Your current one stops working.";
             if confirm(&frame, question, "Recovery key") {
                 app.borrow().send(Command::SetUpRecovery);
             }
@@ -2594,7 +2604,7 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
             if !wipes
                 || confirm(
                     &frame,
-                    "Log out for good? This computer's encryption keys and history for the account are deleted too, so using the account here again needs another of your devices or your recovery key. To keep them, choose No and close the window instead.",
+                    "Log out? This computer's encryption keys and history for the account are deleted too, so using the account here again needs another of your devices or your recovery key. To keep them, choose No and close the window instead.",
                     "Log out",
                 )
             {
@@ -2740,7 +2750,7 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
                 ID_KEEP => {
                     if let Target::Channel(_) = target {
                         app.borrow_mut().say(
-                            "A channel's admins decide how long it is kept: see the Channel menu.",
+                            "A channel's staff decide how long it is kept: see Channel, Channel settings.",
                         );
                     } else if let Some(r) = retention_dialog(&frame, engine::target_name(&target)) {
                         app.borrow().send(Command::SetRetention(target, r));
@@ -2786,7 +2796,7 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
         }
         ID_KEYS => {
             let help = format!(
-                "Hold {}, to talk to the selected conversation, and let go to stop. File, Settings, Talking changes it, and sets a global talk key that works from any app.\n{KEYS_HELP}",
+                "Hold {}, to talk to the selected conversation, and let go to stop. File, Settings, Talking changes it, and sets a global push-to-talk key that works from any app.\n{KEYS_HELP}",
                 talk_key_name(app.borrow().talk_key)
             );
             MessageDialog::builder(&frame, &help, "Keys")
@@ -2813,8 +2823,8 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
         }
         ID_ADMIN_RESTART => {
             let question = "Restart the server in how long? For example 5m, 1h30m or 90s. \
-                Type off to call off a planned restart:";
-            let Some(wait) = ask_with(&frame, question, "Plan a restart", "5m") else {
+                Type off to cancel a planned restart:";
+            let Some(wait) = ask_with(&frame, question, "Schedule a restart", "5m") else {
                 return;
             };
             let wait = wait.trim();
@@ -2823,8 +2833,8 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
             } else if let Some(seconds) = commands::wait_seconds(wait) {
                 let Some(reason) = ask_with(
                     &frame,
-                    "Why, told to everyone (optional, not end-to-end encrypted):",
-                    "Plan a restart",
+                    "Reason, shown to everyone (optional, not end-to-end encrypted):",
+                    "Schedule a restart",
                     "",
                 ) else {
                     return;
@@ -2836,7 +2846,7 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
                 }
             } else {
                 app.borrow_mut().say(&format!(
-                    "{wait} is not a wait: try 5m, 1h30m or 90s, or off."
+                    "{wait} is not a valid time: try 5m, 1h30m or 90s, or off."
                 ));
                 return;
             };
@@ -2876,8 +2886,8 @@ fn moderate_command(app: &Shared, parent: &dyn WxWidget, channel: &str, id: i32)
         ID_CH_INFO => Some(Moderate::Show),
         ID_CH_LIMIT => ask(
             frame,
-            &format!("Longest turn in {channel}, in seconds. 0 uses the server's limit."),
-            "Longest turn",
+            &format!("Talk time limit in {channel}, in seconds. 0 uses the server's limit."),
+            "Talk time limit",
         )
         .and_then(|t| match t.trim().parse::<u32>() {
             Ok(n) => Some(Moderate::TalkLimit(n)),
@@ -2887,7 +2897,7 @@ fn moderate_command(app: &Shared, parent: &dyn WxWidget, channel: &str, id: i32)
             }
         }),
         ID_CH_KICK => person(
-            &format!("Who to put out of {channel}? Their name, or name@server. They can come back."),
+            &format!("Who to kick from {channel}? Their name, or name@server. They can rejoin."),
             "Kick",
         )
         .map(Moderate::Kick),
@@ -2897,13 +2907,13 @@ fn moderate_command(app: &Shared, parent: &dyn WxWidget, channel: &str, id: i32)
         )
         .map(Moderate::Ban),
         ID_CH_UNBAN => {
-            person(&format!("Who to let back into {channel}?"), "Unban").map(Moderate::Unban)
+            person(&format!("Who to unban from {channel}?"), "Unban").map(Moderate::Unban)
         }
         ID_CH_KEEP => retention_dialog(frame, &channel).map(Moderate::History),
         ID_CH_QUALITY => quality_dialog(frame, &channel).map(Moderate::Quality),
         ID_CH_WELCOME => ask_with(
             frame,
-            &format!("What people joining {channel} are told. Leave it empty for nothing:"),
+            &format!("What people joining {channel} are shown. Leave it empty for none:"),
             "Welcome message",
             "",
         )
@@ -2911,7 +2921,7 @@ fn moderate_command(app: &Shared, parent: &dyn WxWidget, channel: &str, id: i32)
         ID_CH_PRIVATE => confirm(
             frame,
             &format!(
-                "Make {channel} invite-only? Its members move to a new key, the server forgets its name, and others can join only by invitation or link."
+                "Make {channel} invite-only? The channel gets a new key, the server forgets its name, and others can join only with an invite or link."
             ),
             "Make invite-only",
         )
@@ -2927,9 +2937,9 @@ fn moderate_command(app: &Shared, parent: &dyn WxWidget, channel: &str, id: i32)
         ID_CH_CLOSE => confirm(
             frame,
             &format!(
-                "Close {channel} for everyone? Its history and settings are deleted on the server, and this cannot be undone."
+                "Delete {channel} for everyone? Its history and settings are deleted on the server, and this cannot be undone."
             ),
-            "Close channel",
+            "Delete channel",
         )
         .then_some(Moderate::Close),
         _ => None,
@@ -2943,7 +2953,7 @@ fn moderate_command(app: &Shared, parent: &dyn WxWidget, channel: &str, id: i32)
 /// The choices for how long the server keeps history, shortest first.
 fn retention_presets() -> [(&'static str, Retention); 5] {
     [
-        ("Keep nothing", Retention::NONE),
+        ("Keep no history", Retention::NONE),
         (
             "A day of messages, an hour of voice",
             Retention {
@@ -2980,7 +2990,7 @@ fn quality_dialog(frame: &dyn WxWidget, name: &str) -> Option<Option<QualityRang
     choices.extend(VoiceQuality::ALL.iter().map(words));
     let lowest = choose(
         frame,
-        &format!("The lowest quality members send at in {name}. Members' apps keep to it."),
+        &format!("Lowest voice quality members send in {name}. Their apps follow it."),
         "Voice quality",
         &choices,
         0,
@@ -2996,7 +3006,7 @@ fn quality_dialog(frame: &dyn WxWidget, name: &str) -> Option<Option<QualityRang
     let names: Vec<String> = higher.iter().map(words).collect();
     let highest = choose(
         frame,
-        &format!("The highest quality members send at in {name}."),
+        &format!("Highest voice quality members send in {name}."),
         "Voice quality",
         &names,
         names.len() - 1,
@@ -3011,9 +3021,9 @@ fn retention_dialog(frame: &dyn WxWidget, name: &str) -> Option<Retention> {
     let presets = retention_presets();
     let choices: Vec<String> = presets.iter().map(|(l, _)| l.to_string()).collect();
     let question = format!(
-        "How long the server keeps {name}'s messages and voice for those who miss them. For a contact, the shorter of your two choices counts."
+        "How long the server keeps {name}'s messages and voice for members who are offline. For a contact, the shorter of your two choices counts."
     );
-    choose(frame, &question, "Keep history", &choices, 2).map(|i| presets[i].1)
+    choose(frame, &question, "Server history", &choices, 2).map(|i| presets[i].1)
 }
 
 /// A command from the history list's menu, for its selected item.
@@ -3041,7 +3051,7 @@ fn history_command(app: &Shared, frame: &Frame, id: i32) {
                 .iter()
                 .map(|(emoji, meaning)| {
                     if mine(emoji) {
-                        format!("{emoji} {meaning}, yours: take it back")
+                        format!("{emoji} {meaning}, yours: remove it")
                     } else {
                         format!("{emoji} {meaning}")
                     }
@@ -3128,7 +3138,7 @@ fn conversation_menu(app: &Shared) {
         )
         .append_item(
             ID_PLAY_MISSED,
-            "&Play missed turns\tCtrl+P",
+            "&Play missed voice messages\tCtrl+P",
             "Play what you missed",
         )
         .append_separator()
@@ -3140,9 +3150,9 @@ fn conversation_menu(app: &Shared) {
         .append_item(
             ID_MUTE,
             if muted {
-                "Unmut&e\tCtrl+Shift+U"
+                "Unmut&e notifications\tCtrl+Shift+U"
             } else {
-                "Mut&e\tCtrl+Shift+U"
+                "Mut&e notifications\tCtrl+Shift+U"
             },
             if matches!(item, Item::Contact(_)) {
                 "Their messages and nudges make no sound and are not spoken"
@@ -3152,12 +3162,16 @@ fn conversation_menu(app: &Shared) {
         )
         .append_item(
             ID_MUTE_VOICE,
-            match (&item, voice_muted) {
-                (_, true) => "Unmute v&oice",
-                (Item::Contact(_), false) => "Mute their v&oice",
-                (Item::Channel(_), false) => "Mute its v&oices",
+            if voice_muted {
+                "Unmute v&oice"
+            } else {
+                "Mute v&oice"
             },
-            "Their voice does not play, here or in channels; a channel's voices do not play there",
+            if matches!(item, Item::Contact(_)) {
+                "Their voice is not heard anywhere, channels included"
+            } else {
+                "Nobody in this channel is heard"
+            },
         )
         .append_item(
             ID_PIN,
@@ -3171,7 +3185,7 @@ fn conversation_menu(app: &Shared) {
         .append_item(
             ID_CONVERSATION_SWITCHES,
             "Conversation settin&gs...",
-            "Its pin, mute, voice, volume, and whether its messages are read out, on every device or this one",
+            "Pin, notifications, voice, volume and read aloud, on every device or only this one",
         );
     if let Item::Contact(c) = &item
         && !is_echo(&c.name)
@@ -3195,8 +3209,16 @@ fn conversation_menu(app: &Shared) {
     }
     menu = menu.append_separator().append_item(
         ID_REMOVE,
-        "&Remove...\tCtrl+D",
-        "Remove it from your list",
+        if matches!(item, Item::Channel(_)) {
+            "&Leave channel...\tCtrl+D"
+        } else {
+            "&Remove contact...\tCtrl+D"
+        },
+        if matches!(item, Item::Channel(_)) {
+            "Leave this channel"
+        } else {
+            "Remove this contact"
+        },
     );
     let mut menu = menu.build();
     frame.popup_menu(&mut menu, None);
@@ -3215,12 +3237,12 @@ fn history_menu(app: &Shared) {
     match &item.kind {
         ItemKind::Voice { heard, .. } => {
             menu = menu
-                .append_item(ID_H_PLAY, "&Play\tEnter", "Play this turn")
+                .append_item(ID_H_PLAY, "&Play\tEnter", "Play this voice message")
                 .append_item(ID_STOP_PLAYING, "&Stop playing\tEscape", "Stop playing")
                 .append_item(
                     ID_H_REPLY,
                     "Reply in te&xt",
-                    "Write a message that answers this turn",
+                    "Write a message that answers this voice message",
                 )
                 .append_item(
                     ID_H_HEARD,
@@ -3253,17 +3275,17 @@ fn history_menu(app: &Shared) {
         .append_item(
             ID_H_REACT,
             "Re&act...",
-            "React with an emoji, or take your reaction back",
+            "React with an emoji, or remove your reaction",
         )
         .append_item(ID_TALK, "Reply by &talking", "Talk to this conversation")
         .append_separator()
         .append_item(
             ID_H_DELETE,
             "&Delete from this computer",
-            "Only this computer forgets it",
+            "Deletes it from this computer only",
         );
     if !item.own {
-        // P plays a turn; R replies to a message.
+        // P plays a voice message; R replies to a message.
         let label = match item.kind {
             ItemKind::Voice { .. } => "&Report...",
             ItemKind::Text { .. } => "Re&port...",
@@ -3284,7 +3306,7 @@ fn history_menu(app: &Shared) {
     menu = menu.append_item(
         ID_CLEAR_HISTORY,
         "C&lear this conversation's history...",
-        "Delete everything this computer kept of it",
+        "Delete its history from this computer",
     );
     let mut menu = menu.build();
     frame.popup_menu(&mut menu, None);
@@ -3434,13 +3456,13 @@ fn safety_words_dialog(app: &Shared, contact: &str, words: &[heimdall_core::engi
         a.send(Command::SetVerified(contact.to_string(), false));
         drop(a);
         app.borrow_mut().say(&format!(
-            "The words did not match, so {contact} is not verified. If you expected them to match, someone may be in between."
+            "The words did not match, so {contact} is not verified. If you expected them to match, someone may be listening in between."
         ));
     }
 }
 
 fn talk_key_name(code: i32) -> String {
-    talk_key::check(code).unwrap_or_else(|_| "the talk key".into())
+    talk_key::check(code).unwrap_or_else(|_| "the push-to-talk key".into())
 }
 
 /// A conversation list's label: what is in it, and the talk key. The
@@ -3500,10 +3522,10 @@ fn choose_global_key(app: &Shared) {
         (a.w.frame, a.pause_global_key())
     };
     let now = match &current {
-        Some(c) => format!("The global talk key is {}.", c.name),
-        None => "There is no global talk key.".to_string(),
+        Some(c) => format!("The global push-to-talk key is {}.", c.name),
+        None => "There is no global push-to-talk key.".to_string(),
     };
-    let dialog = Dialog::builder(&frame, "Global talk key").build();
+    let dialog = Dialog::builder(&frame, "Global push-to-talk key").build();
     let sizer = BoxSizer::builder(Orientation::Vertical).build();
     let prompt = StaticText::builder(&dialog)
         .with_label(&format!(
@@ -3603,10 +3625,10 @@ fn choose_portal_key(app: &Shared) {
         (a.w.frame, a.global_key_name())
     };
     let now = match &now {
-        Some(name) => format!("The global talk key is {name}."),
-        None => "There is no global talk key.".to_string(),
+        Some(name) => format!("The global push-to-talk key is {name}."),
+        None => "There is no global push-to-talk key.".to_string(),
     };
-    let dialog = Dialog::builder(&frame, "Global talk key").build();
+    let dialog = Dialog::builder(&frame, "Global push-to-talk key").build();
     let sizer = BoxSizer::builder(Orientation::Vertical).build();
     let prompt = StaticText::builder(&dialog)
         .with_label(&format!(
@@ -3667,7 +3689,7 @@ fn choose_portal_key(app: &Shared) {
             a.global_held = false;
             a.config.write_bool("portal_talk_key", false);
             a.config.flush(false);
-            a.say("There is no global talk key now.");
+            a.say("There is no global push-to-talk key now.");
         }
         None => {}
     }
@@ -3678,11 +3700,11 @@ fn choose_talk_key(app: &Shared) {
         let a = app.borrow();
         (a.w.frame, a.talk_key)
     };
-    let dialog = Dialog::builder(&frame, "Talk key").build();
+    let dialog = Dialog::builder(&frame, "Push-to-talk key").build();
     let sizer = BoxSizer::builder(Orientation::Vertical).build();
     let prompt = StaticText::builder(&dialog)
         .with_label(&format!(
-            "The talk key is {}. Press the key you want to hold to talk instead, or Escape to keep it.",
+            "The push-to-talk key is {}. Press the key you want to hold to talk instead, or Escape to keep it.",
             talk_key_name(current)
         ))
         .build();
@@ -3733,7 +3755,7 @@ fn choose_talk_key(app: &Shared) {
             }
             let result = talk_key::check(code).and_then(|name| {
                 if key.control_down() || key.alt_down() {
-                    Err("Control and Alt combinations cannot be the talk key. Press one key.")
+                    Err("Control and Alt combinations cannot be the push-to-talk key. Press one key.")
                 } else {
                     Ok(name)
                 }
@@ -3778,7 +3800,7 @@ fn choose_talk_key(app: &Shared) {
         label.set_label(&list_label_text(tab, code));
     }
     let name = talk_key_name(code);
-    a.say(&format!("The talk key is now {name}."));
+    a.say(&format!("The push-to-talk key is now {name}."));
 }
 
 /// The history limits kept in the settings, or the usual ones.
@@ -3840,12 +3862,12 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
         .append_item(
             ID_ACCOUNT,
             "&Account...",
-            "Your display name and status, invitations, password, security and devices: on every device",
+            "Your display name and status, invites, password, security and devices: on every device",
         )
         .append_item(
             ID_SETTINGS,
             "&Settings...\tCtrl+,",
-            "Talk key, speech, sounds, history, scripting and the log: on this computer",
+            "Push-to-talk key, speech, sounds, history, scripting and the log: on this computer",
         )
         .append_check_item(
             ID_SPEAK,
@@ -3856,12 +3878,12 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
         .append_item(
             ID_PASTE_LINK,
             "&Paste a link\tCtrl+Shift+K",
-            "Open the Heimdall link on the clipboard: a channel, a login or an invitation",
+            "Open the Heimdall link on the clipboard: a channel, login or invite link",
         )
         .append_item(
             ID_PHONE_LOGIN,
             "Log in on a p&hone...",
-            "A QR code your phone scans to log in as you",
+            "A QR code your phone scans to log in to your account",
         )
         .append_item(
             ID_LINK_DEVICE,
@@ -3889,7 +3911,7 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
         )
         .append_check_item(
             ID_REPLY_MODE,
-            "Reply &mode: the talk key talks to whoever talked last",
+            "Reply m&ode: the push-to-talk key talks to whoever talked last",
             "Talking goes to the conversation you last heard, or the selected one until someone talks",
         )
         .append_item(
@@ -3904,13 +3926,13 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
         )
         .append_check_item(
             ID_DEAFEN,
-            "&Deafen: hear nobody\tCtrl+Shift+D",
-            "No voices play, from anyone, until you turn it off; turns are still said",
+            "&Deafen\tCtrl+Shift+D",
+            "You hear no one until you turn it off; who is talking is still announced",
         )
         .append_check_item(
             ID_VOX,
-            "&Hands-free: talk when I speak\tCtrl+Shift+H",
-            "VOX: your turn starts when you speak and ends once you stop",
+            "&Voice activity\tCtrl+Shift+H",
+            "Talk when you speak, with no key; stops when you go quiet",
         )
         .append_separator()
         .append_item(
@@ -3921,27 +3943,27 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
         .append_item(
             ID_NUDGE,
             "&Nudge\tCtrl+G",
-            "Get the selected contact's attention, or a channel's for its admins",
+            "Get the selected contact's attention, or a channel's for its staff",
         )
         .append_item(
             ID_PLAY_MISSED,
-            "&Play missed turns\tCtrl+P",
+            "&Play missed voice messages\tCtrl+P",
             "Play what you missed in the selected conversation",
         )
         .append_item(
             ID_PLAY_AGAIN,
-            "Play the last turn &again\tCtrl+Shift+P",
-            "Play the last turn played again",
+            "Play &again\tCtrl+Shift+P",
+            "Play the last voice message again",
         )
         .append_item(
             ID_STOP_PLAYING,
             "Stop pla&ying\tCtrl+Shift+X",
-            "Stop playing a turn",
+            "Stop playing a voice message",
         )
         .append_item(
             ID_READ_UNREAD,
-            "&Read the newest unread message\tCtrl+Shift+R",
-            "Read out the newest message not read out",
+            "Read the newest &unread message\tCtrl+Shift+R",
+            "Read aloud the newest message not yet read",
         )
         .build();
     let mut channel = Menu::builder().append_item(
@@ -3969,16 +3991,16 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
         channel = channel.append_separator().append_item(
             ID_CH_SETTINGS,
             "Channel &settings...",
-            "Its staff, and what your level lets you do: kick, ban, settings, closing it",
+            "Its staff, and what your level lets you do: kick, ban, settings, deleting it",
         );
     }
     let channel = channel.build();
     let lists = Menu::builder()
-        .append_item(ID_NEW_CHANNEL, "&New channel...\tCtrl+N", "Make a channel")
+        .append_item(ID_NEW_CHANNEL, "&New channel...\tCtrl+N", "Create a channel")
         .append_item(
             ID_ADD_CHANNEL,
-            "&Add channel...\tCtrl+Shift+A",
-            "Add an existing channel to your list",
+            "&Join channel...\tCtrl+Shift+A",
+            "Join an existing channel by name or link",
         )
         .append_item(
             ID_ADD_CONTACT,
@@ -3987,13 +4009,13 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
         )
         .append_item(
             ID_INVITATIONS,
-            "&Invitations...\tCtrl+Shift+J",
-            "Answer contact requests and invitations to channels",
+            "&Invites and requests...\tCtrl+Shift+J",
+            "Answer contact requests and channel invites",
         )
         .append_item(
             ID_REMOVE,
-            "&Remove selected...\tCtrl+D",
-            "Remove the selected conversation from your list",
+            "Leave or &remove...\tCtrl+D",
+            "Leave the selected channel, or remove the selected contact",
         )
         .append_item(
             ID_VERIFY,
@@ -4002,13 +4024,13 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
         )
         .append_item(
             ID_KEEP,
-            "How long the server &keeps history...",
+            "Server his&tory...",
             "How long the server keeps the selected contact's messages and voice",
         )
         .append_item(
             ID_CLEAR_HISTORY,
             "Clear &history...",
-            "Delete what this computer kept of the selected conversation",
+            "Delete the selected conversation's history from this computer",
         )
         .append_separator()
         .append_item(
@@ -4023,23 +4045,23 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
         )
         .append_check_item(
             ID_MUTE,
-            "&Mute\tCtrl+Shift+U",
+            "&Mute notifications\tCtrl+Shift+U",
             "The selected conversation's messages and nudges make no sound and are not spoken",
         )
         .append_check_item(
             ID_MUTE_VOICE,
             "Mute v&oice",
-            "The selected conversation's voices do not play: a contact's nowhere, a channel's there",
+            "Nobody in the selected conversation is heard: a contact anywhere, a channel's members in that channel",
         )
         .append_check_item(
             ID_PIN,
-            "Pi&n to the top\tCtrl+Shift+T",
+            "&Pin to the top\tCtrl+Shift+T",
             "Keep the selected conversation at the top of the list",
         )
         .append_item(
             ID_CONVERSATION_SWITCHES,
             "Conversation settin&gs...",
-            "The selected conversation's pin, mute, voice, volume, and whether its messages are read out, on every device or this one",
+            "The selected conversation's pin, notifications, voice, volume and read aloud, on every device or only this one",
         )
         .append_item(ID_CLEAR, "C&lear activity log", "Empty the activity log")
         .build();
@@ -4077,7 +4099,7 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
         .append_item(
             ID_MOTD,
             "&Message of the day",
-            "Say the server's message of the day again",
+            "Announce the server's message of the day again",
         )
         .append_separator()
         .append_item(
@@ -4116,7 +4138,7 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
             .append_item(
                 ID_ADMIN_CHANNELS,
                 "&Channels...",
-                "The server's channels: close one, or keep someone out of one",
+                "The server's channels: delete one, or block someone from one",
             );
         if role >= ServerRole::Admin {
             admin_menu = admin_menu
@@ -4124,12 +4146,12 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
                 .append_item(
                     ID_ADMIN_SIGNUPS,
                     "Sign-&up requests...",
-                    "Approve or turn away people asking for an account",
+                    "Approve or reject sign-up requests",
                 )
                 .append_item(
                     ID_ADMIN_BOTS,
                     "&Bot requests...",
-                    "Read what each bot does, and approve it or turn it down",
+                    "Read what each bot does, and approve or reject it",
                 )
                 .append_item(
                     ID_ADMIN_ACCOUNTS,
@@ -4144,7 +4166,7 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
                 .append_item(
                     ID_ADMIN_BLOCKED,
                     "B&locked channel names...",
-                    "Public channel names nobody may make",
+                    "Public channel names nobody can create",
                 )
                 .append_separator()
                 .append_item(
@@ -4164,17 +4186,17 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
                 .append_item(
                     ID_ADMIN_SETTINGS,
                     "&Server settings...",
-                    "The server's name, who may sign up, the longest turn, history kept, invitations, announcements and channels",
+                    "Server name, who can sign up, talk time limit, history, invites, announcements and channels",
                 )
                 .append_item(
                     ID_ADMIN_ADMINS,
                     "S&taff...",
-                    "Make accounts moderators or admins, or take their role",
+                    "Make accounts moderators or admins, or remove their role",
                 )
                 .append_item(
                     ID_ADMIN_RESTART,
-                    "Plan a r&estart...",
-                    "Restart the server later, telling everyone now and as it comes closer",
+                    "Schedule a r&estart...",
+                    "Restart the server later, warning everyone now and as it gets closer",
                 );
         }
         let admin_menu = admin_menu
@@ -4688,15 +4710,15 @@ fn main() {
             let defs: &[(&str, i32)] = if tab == CHANNELS {
                 &[
                     ("New channel...", ID_NEW_CHANNEL),
-                    ("Add channel...", ID_ADD_CHANNEL),
+                    ("Join channel...", ID_ADD_CHANNEL),
                     ("Invite someone...", ID_CH_INVITE),
-                    ("Remove channel", ID_REMOVE),
+                    ("Who is online", ID_WHO),
+                    ("Leave channel", ID_REMOVE),
                 ]
             } else {
                 &[
                     ("Add contact...", ID_ADD_CONTACT),
-                    ("Invitations...", ID_INVITATIONS),
-                    ("Who is online", ID_WHO),
+                    ("Invites and requests...", ID_INVITATIONS),
                     ("Remove contact", ID_REMOVE),
                 ]
             };

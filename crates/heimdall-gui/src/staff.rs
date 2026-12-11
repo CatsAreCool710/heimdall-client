@@ -27,13 +27,13 @@ const LIST_WIDTH: i32 = 520;
 pub(crate) fn level_words(channel: &str, level: Level) -> String {
     match level {
         Level::Moderator => format!(
-            "You are a moderator of {channel}: you may put people out, delete messages and talk over others. Its admins and owners do the rest."
+            "You are a moderator of {channel}: you can kick people, delete messages and interrupt whoever is talking. Its admins and owners do the rest."
         ),
         Level::Admin => format!(
-            "You are an admin of {channel}: you may also ban people, change its settings and choose its moderators. Only its owners choose admins and owners, make it invite-only or public, or close it."
+            "You are an admin of {channel}: you can also ban people, change its settings and choose its moderators. Only its owners choose admins and owners, make it invite-only or public, or delete it."
         ),
         Level::Owner => format!(
-            "You are an owner of {channel}: you may do everything, including choosing its admins and owners, making it invite-only or public, and closing it."
+            "You are an owner of {channel}: you can do everything, including choosing its admins and owners, making it invite-only or public, and deleting it."
         ),
     }
 }
@@ -61,9 +61,9 @@ pub(crate) fn may_change(mine: Level, theirs: Level) -> bool {
 /// A level as a choice reads.
 fn level_choice(level: Option<Level>) -> &'static str {
     match level {
-        Some(Level::Owner) => "Owner: everything, closing the channel too",
+        Some(Level::Owner) => "Owner: everything, including deleting the channel",
         Some(Level::Admin) => "Admin: bans, settings and moderators",
-        Some(Level::Moderator) => "Moderator: puts people out, deletes messages",
+        Some(Level::Moderator) => "Moderator: kicks people, deletes messages",
         None => "Not on the staff",
     }
 }
@@ -86,7 +86,7 @@ pub(crate) const ROLES_TO_GIVE: [Option<ServerRole>; 3] =
 fn role_choice(role: Option<ServerRole>) -> &'static str {
     match role {
         Some(ServerRole::Moderator) => {
-            "Moderator: reports, the server's channels, keeping someone out of one"
+            "Moderator: reports, the server's channels, blocking someone from one"
         }
         Some(ServerRole::Admin) => {
             "Admin: that, and accounts, sign-ups, bots, announcements and blocked channel names"
@@ -117,9 +117,11 @@ pub(crate) fn account_row(a: &AccountInfo) -> String {
 pub(crate) fn new_reports_words(new: usize) -> Option<String> {
     match new {
         0 => None,
-        1 => Some("A new report waits for the server's moderators: see Admin, Reports.".into()),
+        1 => {
+            Some("A new report is waiting for the server's moderators: see Admin, Reports.".into())
+        }
         n => Some(format!(
-            "{n} new reports wait for the server's moderators: see Admin, Reports."
+            "{n} new reports are waiting for the server's moderators: see Admin, Reports."
         )),
     }
 }
@@ -364,10 +366,13 @@ pub(crate) fn channel_settings_dialog(app: &Shared) {
         ));
         let row = button_row(&dialog, &sizer);
         actions.push((
-            button(&dialog, &row, "&Longest turn..."),
+            button(&dialog, &row, "Talk time li&mit..."),
             crate::ID_CH_LIMIT,
         ));
-        actions.push((button(&dialog, &row, "&History kept..."), crate::ID_CH_KEEP));
+        actions.push((
+            button(&dialog, &row, "Server &history..."),
+            crate::ID_CH_KEEP,
+        ));
         actions.push((
             button(&dialog, &row, "Voice &quality..."),
             crate::ID_CH_QUALITY,
@@ -391,7 +396,7 @@ pub(crate) fn channel_settings_dialog(app: &Shared) {
             )
         });
         actions.push((
-            button(&dialog, &row, "&Close channel..."),
+            button(&dialog, &row, "&Delete channel..."),
             crate::ID_CH_CLOSE,
         ));
     }
@@ -443,7 +448,7 @@ pub(crate) fn channel_settings_dialog(app: &Shared) {
             let rows: Vec<String> = levels.iter().map(|l| level_choice(*l).into()).collect();
             let Some(i) = choose(
                 &dialog,
-                &format!("What {who} may do in {channel}:"),
+                &format!("What {who} can do in {channel}:"),
                 "Add to staff",
                 &rows,
                 rows.len() - 1,
@@ -467,7 +472,7 @@ pub(crate) fn channel_settings_dialog(app: &Shared) {
                     .as_ref()
                     .and_then(|v| v.selected().cloned());
                 let Some(member) = member.filter(|m| may_change(mine, m.level)) else {
-                    tell(&app, "Select someone on the staff you may change.", false);
+                    tell(&app, "Select someone on the staff you can change.", false);
                     return;
                 };
                 let levels = levels_to_give(mine);
@@ -478,7 +483,7 @@ pub(crate) fn channel_settings_dialog(app: &Shared) {
                     .unwrap_or(0);
                 let Some(i) = choose(
                     &dialog,
-                    &format!("What {} may do in {channel}:", member.name),
+                    &format!("What {} can do in {channel}:", member.name),
                     "Change level",
                     &rows,
                     now,
@@ -502,13 +507,13 @@ pub(crate) fn channel_settings_dialog(app: &Shared) {
                 .as_ref()
                 .and_then(|v| v.selected().cloned());
             let Some(member) = member.filter(|m| may_change(mine, m.level)) else {
-                tell(&app, "Select someone on the staff you may change.", false);
+                tell(&app, "Select someone on the staff you can change.", false);
                 return;
             };
             if confirm(
                 &dialog,
                 &format!(
-                    "Take {} off the staff of {channel}? They stay a member.",
+                    "Remove {} from the staff of {channel}? They stay a member.",
                     member.name
                 ),
                 "Remove from staff",
@@ -637,17 +642,17 @@ pub(crate) fn channels_dialog(app: &Shared) {
     text(
         &dialog,
         &sizer,
-        "Each channel's name (invite-only ones have none the server knows), owners, members, who is in it now, and who is kept out. What is said in them stays end-to-end encrypted.",
+        "Each channel's name (the server does not know the names of invite-only ones), owners, members, who is in it now, and who is blocked. What is said in them stays end-to-end encrypted.",
     );
     let list = labelled_list(&dialog, &sizer, "&Channels", 180);
     let row = button_row(&dialog, &sizer);
-    let close = button(&dialog, &row, "&Close channel...");
-    let remove = button(&dialog, &row, "&Keep someone out...");
-    let allow = button(&dialog, &row, "&Let someone back in...");
+    let close = button(&dialog, &row, "&Delete channel...");
+    let remove = button(&dialog, &row, "&Block someone...");
+    let allow = button(&dialog, &row, "&Unblock someone...");
     let refresh = button(&dialog, &row, "R&efresh");
     cancel_button(&dialog, &row, "Done");
     finish(&dialog, sizer);
-    fill(&list, &[], "Asking the server...");
+    fill(&list, &[], "Loading...");
     app.borrow_mut().channels_view = Some(ToolView { list });
 
     let ask_channels = |app: &Shared| {
@@ -675,10 +680,10 @@ pub(crate) fn channels_dialog(app: &Shared) {
             if confirm(
                 &dialog,
                 &format!(
-                    "Close {} for everyone? Its history and settings are deleted on the server, and this cannot be undone.",
+                    "Delete {} for everyone? Its history and settings are deleted on the server, and this cannot be undone.",
                     shown(&c)
                 ),
-                "Close channel",
+                "Delete channel",
             ) {
                 app.borrow()
                     .send(Command::ServerChannel(ServerChannelAction::Close, c.room));
@@ -695,10 +700,10 @@ pub(crate) fn channels_dialog(app: &Shared) {
             let Some(name) = ask(
                 &dialog,
                 &format!(
-                    "Who to keep out of {}? Their account's name. They are put out now and cannot open it again until let back in.",
+                    "Who to block from {}? Their account's name. They are removed now and cannot open it again until unblocked.",
                     shown(&c)
                 ),
-                "Keep someone out",
+                "Block someone",
             ) else {
                 return;
             };
@@ -718,14 +723,14 @@ pub(crate) fn channels_dialog(app: &Shared) {
             let name = if c.removed.is_empty() {
                 ask(
                     &dialog,
-                    &format!("Who to let back into {}? Their account's name.", shown(&c)),
-                    "Let someone back in",
+                    &format!("Who to unblock from {}? Their account's name.", shown(&c)),
+                    "Unblock someone",
                 )
             } else {
                 choose(
                     &dialog,
-                    &format!("Who to let back into {}:", shown(&c)),
-                    "Let someone back in",
+                    &format!("Who to unblock from {}:", shown(&c)),
+                    "Unblock someone",
                     &c.removed,
                     0,
                 )
@@ -759,7 +764,7 @@ pub(crate) fn blocked_dialog(app: &Shared) {
     text(
         &dialog,
         &sizer,
-        "Nobody may make a public channel with one of these names. A channel that has one already stays until it is closed.",
+        "Nobody can create a public channel with one of these names. A channel that already has one stays until it is deleted.",
     );
     let list = labelled_list(&dialog, &sizer, "&Blocked names", 140);
     let row = button_row(&dialog, &sizer);
@@ -817,7 +822,7 @@ pub(crate) fn staff_dialog(app: &Shared, accounts: &[AccountInfo], me: &str) {
     let rows: Vec<String> = others.iter().map(|a| account_row(a)).collect();
     let Some(i) = choose(
         &frame,
-        "The server's staff: moderators handle reports and channels; admins also accounts and announcements. Owners are made on the server itself. Choose an account:",
+        "The server's staff: moderators handle reports and channels; admins also handle accounts and announcements. Owners are made on the server itself. Choose an account:",
         "Staff",
         &rows,
         0,
