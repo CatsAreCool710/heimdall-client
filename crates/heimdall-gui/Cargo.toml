@@ -13,14 +13,22 @@ path = "src/main.rs"
 [dependencies]
 heimdall-core = { path = "../heimdall-core" }
 heimdall-proto = { path = "../../protocol/crates/heimdall-proto" }
-# No image formats, printing, tray icon or stock icons: the app uses none,
-# and leaving them out keeps the Linux build off libraries whose versions
-# differ between distributions (libtiff 5 or 6).
+# No image formats, printing or stock icons: the app uses none. (On Linux
+# wxWidgets links the system's libjpeg and libtiff all the same.)
 wxdragon = { version = "0.9.25", default-features = false, features = ["wx-asserts", "wx-regex"] }
 tts = { version = "0.26.3", features = ["tolk"] }
 webbrowser = "1.2.8"
+global-hotkey = "0.11.0"
 anyhow = "1.0.105"
 tracing = "0.1.44"
+
+# The notification area icon on Linux goes through Ayatana AppIndicator,
+# which current desktops show; the older tray most do not.
+[target.'cfg(target_os = "linux")'.dependencies]
+wxdragon = { version = "0.9.25", default-features = false, features = ["wx-asserts", "wx-regex", "appindicator"] }
+ashpd = { version = "0.12", default-features = false, features = ["tokio"] }
+tokio = { version = "1.54.1", features = ["rt", "macros", "sync"] }
+futures-util = "0.3.34"
 
 [build-dependencies]
 pkg-config = "0.3.34"

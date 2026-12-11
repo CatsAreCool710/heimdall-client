@@ -71,6 +71,11 @@ pub fn allowed(command: &Command) -> bool {
         command,
         Command::TalkStart(_)
             | Command::TalkStop
+            | Command::Talk
+            | Command::TalkToggle
+            | Command::TalkReply
+            | Command::Select(_)
+            | Command::SetTalkMode(_)
             | Command::AddChannel(_)
             | Command::CreateChannel(_)
             | Command::CreatePrivateChannel(_)
@@ -371,6 +376,7 @@ impl State {
             Event::Invitations { .. } => "4 invitations",
             Event::Missed(_) => "5 missed",
             Event::Talking { .. } => "6 talking",
+            Event::TalkTargets { .. } => "6 targets",
             Event::Motd(_) => "7 motd",
             Event::Keep(_) => "8 keep",
             // What `NeedsLink` becomes for the socket.
@@ -1173,6 +1179,27 @@ mod tests {
             r#"{"TalkStart":{"kind":"channel","name":"Lobby"}}"#
         );
         assert_eq!(line(&Command::TalkStop), r#""TalkStop""#);
+        assert_eq!(line(&Command::Talk), r#""Talk""#);
+        assert_eq!(line(&Command::TalkToggle), r#""TalkToggle""#);
+        assert_eq!(line(&Command::TalkReply), r#""TalkReply""#);
+        assert_eq!(
+            line(&Command::Select(Some(Target::Channel("Lobby".into())))),
+            r#"{"Select":{"kind":"channel","name":"Lobby"}}"#
+        );
+        assert_eq!(
+            line(&Command::SetTalkMode(crate::engine::TalkMode::LastHeard)),
+            r#"{"SetTalkMode":"last_heard"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Event::TalkTargets {
+                mode: crate::engine::TalkMode::Selected,
+                selected: Some(Target::Channel("Lobby".into())),
+                last_heard: None,
+            })
+            .unwrap(),
+            r#"{"TalkTargets":{"mode":"selected","selected":{"kind":"channel","name":"Lobby"},"last_heard":null}}"#
+        );
+        assert!(allowed(&Command::Talk) && allowed(&Command::SetTalkMode(Default::default())));
         assert_eq!(
             line(&Command::SendMessage {
                 to: Target::Contact("sam@example.org".into()),

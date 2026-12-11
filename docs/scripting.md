@@ -63,6 +63,29 @@ The commands are the ones the apps themselves send. A conversation is
 {"SendMessage":{"to":{"kind":"channel","name":"Lobby"},"text":"Yes.","reply_to":41}}
 ```
 
+Talking where the program running Heimdall says, as a key binding does:
+
+```json
+"Talk"
+"TalkToggle"
+"TalkReply"
+{"Select":{"kind":"channel","name":"Lobby"}}
+{"SetTalkMode":"last_heard"}
+{"SetTalkMode":"selected"}
+```
+
+`Talk` talks to the conversation chosen in the program running Heimdall,
+or with `SetTalkMode` `last_heard`, to whoever talked last (the chosen
+one until someone has). `TalkToggle` stops a turn that is on, else is
+`Talk`. `TalkReply` talks to whoever talked last, whatever the mode.
+`Select` chooses a conversation in that program, as if picked there; the
+desktop app and terminal clients move to it. They send `TalkTargets`
+when any of this changes, and on connecting, to know where talking goes:
+
+```json
+{"TalkTargets":{"mode":"selected","selected":{"kind":"channel","name":"Lobby"},"last_heard":{"kind":"contact","name":"kim@example.org"}}}
+```
+
 `reply_to` makes the message a reply. Its value is the `id` of an item of
 that conversation as this computer numbers it, taken from an `Item` or
 `History` event; an item's `reply` field says what it answers in turn.
@@ -105,6 +128,19 @@ heimdall-cli talk Lobby
 sleep 3
 heimdall-cli stop
 ```
+
+`heimdall-cli talk status` says whether a turn is on and where talking
+goes, one `name: value` line each:
+
+```sh
+if heimdall-cli talk status | grep -q '^talking: no$'; then
+    echo "Not talking."
+fi
+```
+
+See [talk commands](terminal-client.md#talk-commands), and
+[talking with your desktop's keys](terminal-client.md#talking-with-your-desktops-keys)
+for binding keys under Wayland.
 
 See [one-shot commands](terminal-client.md#one-shot-commands). With the
 systemd user socket enabled, the first use starts `heimdall-cli daemon`

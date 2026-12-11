@@ -16,7 +16,7 @@ use heimdall_core::engine::{
 };
 use heimdall_core::terminal::Saved;
 use heimdall_core::{links, sounds};
-use heimdall_proto::{AdminRequest, ClientMessage};
+use heimdall_proto::{AdminRequest, ClientMessage, Target};
 use parking_lot::Mutex;
 
 use crate::app::{
@@ -48,8 +48,10 @@ struct Heard {
     /// The command was turned down: only the program running Heimdall
     /// may do it.
     refused: bool,
-    /// What the engine last said of talking, after the command went.
+    /// What the engine last said of talking, after the command went, and
+    /// to which conversation.
     talking: Option<bool>,
+    talking_to: Option<Target>,
 }
 
 /// Runs the command given after the program's name through the Heimdall
@@ -120,7 +122,10 @@ pub(crate) fn one_shot(args: &Args) -> ExitCode {
                         h.refused = true
                     }
                     Event::Closed(reason) => h.closed = Some(reason.clone()),
-                    Event::Talking { on, .. } if !quiet => h.talking = Some(*on),
+                    Event::Talking { on, to, .. } if !quiet => {
+                        h.talking = Some(*on);
+                        h.talking_to = to.clone();
+                    }
                     _ => {}
                 }
             }
@@ -210,6 +215,7 @@ pub(crate) fn one_shot(args: &Args) -> ExitCode {
     let here = matches!(
         input,
         Input::Help
+            | Input::TalkStatus
             | Input::Sounds(_)
             | Input::Log(_)
             | Input::Say(_)
@@ -227,6 +233,9 @@ pub(crate) fn one_shot(args: &Args) -> ExitCode {
         return code;
     }
     let mut talk_to = None;
+    // A talk command that names no conversation: said where it went.
+    let mut check_talk = false;
+    let mut toggled = false;
     match input {
         Input::Toggle => fail(&mut code, "Say who to talk to: heimdall-cli talk NAME."),
         Input::TalkTo(target) => {
@@ -235,7 +244,25 @@ pub(crate) fn one_shot(args: &Args) -> ExitCode {
             wait = true;
         }
         Input::Stop => remote.send(Command::TalkStop),
-        Input::Go(_) => fail(&mut code, "To talk, type heimdall-cli talk NAME."),
+        // Chooses it in the program running Heimdall: talk on, and key
+        // bindings that name no conversation, go there.
+        Input::Go(target) => {
+            remote.send(Command::Select(Some(target.clone())));
+            out!(
+                "Talking goes to {}.",
+                printable(engine::target_name(&target))
+            );
+        }
+        Input::TalkStatus => {
+            let s = state.lock();
+            out!("{}", printable(&s.talk.describe(s.connected)));
+        }
+        Input::Engine(command @ (Command::Talk | Command::TalkToggle | Command::TalkReply)) => {
+            toggled = command == Command::TalkToggle;
+            check_talk = true;
+            remote.send(command);
+            wait = true;
+        }
         Input::List => {
             // Nothing is chosen for a single command.
             let mut s = state.lock();
@@ -359,6 +386,16 @@ pub(crate) fn one_shot(args: &Args) -> ExitCode {
         let h = heard.lock();
         if h.refused || h.closed.is_some() {
             code = ExitCode::FAILURE;
+        }
+        if check_talk {
+            match (h.talking, &h.talking_to) {
+                (Some(true), to) => out!(
+                    "Talking to {}. heimdall-cli talk off ends the turn.",
+                    printable(to.as_ref().map_or("a conversation", engine::target_name))
+                ),
+                (Some(false), _) if toggled => out!("Stopped talking."),
+                _ => fail(&mut code, "Could not start talking."),
+            }
         }
         if let Some(target) = &talk_to {
             if h.talking == Some(true) {

@@ -104,10 +104,40 @@ Terminals do not report a key being let go, so talking is a toggle.
   you said.
 - `go NAME` or `go NUMBER` chooses one; a name can be shortened if only
   one conversation starts that way.
-- `talk NAME` chooses one and starts talking; `stop` stops.
+- `talk NAME` chooses one and starts talking; `stop` stops. For a
+  conversation called on, off or the like, `talk to NAME`.
 
 Every command that acts on a conversation acts on the chosen one unless
 you name another.
+
+The chosen conversation is shared: choosing one here chooses it in the
+desktop app or terminal UI running Heimdall, and the other way round.
+
+## Talk commands
+
+| Command | What it does |
+|---------|--------------|
+| `talk on` | Starts talking where talking goes (see `talk mode`). |
+| `talk off` | Stops talking, whoever started it. |
+| `talk toggle` | Stops talking if a turn is on, else as `talk on`. |
+| `talk reply` | Talks to whoever talked to you last. |
+| `talk mode selected` | Talking goes to the chosen conversation. The way it starts. |
+| `talk mode reply` | Talking goes to whoever talked to you last; the chosen conversation until someone has. The desktop app's Talk, Reply mode is the same setting. |
+| `talk status` | Says whether you are talking, and where talking goes. |
+
+`talk status` prints one `name: value` line each, for people and scripts
+alike:
+
+```text
+connected: yes
+talking: no
+mode: selected
+selected: Lobby
+last heard: kim@example.org
+```
+
+`talking` is the conversation of the turn on, or `no`; `selected` and
+`last heard` are `none` when there is none.
 
 ## Everyday commands
 
@@ -300,6 +330,10 @@ else going on meanwhile, and ends.
 ```sh
 heimdall-cli talk Lobby
 heimdall-cli stop
+heimdall-cli go Lobby
+heimdall-cli talk on
+heimdall-cli talk off
+heimdall-cli talk status
 heimdall-cli msg Sam: running late
 heimdall-cli status away at lunch
 heimdall-cli --yes contact remove sam@example.org
@@ -318,6 +352,35 @@ would see them or they show secrets: recovery words, login links and
 invitations. Linking a device, new keys, recovery, changing the password,
 logging out a device and logging out are done in the program running
 Heimdall. `account paste` asks for its link unseen.
+
+## Talking with your desktop's keys
+
+A key your desktop binds can run one-shot commands, so it talks from any
+app. Under Wayland this is the way when the desktop app's global talk key
+cannot be had (see [the desktop app](desktop-app.md#talking)). Bind
+`heimdall-cli talk on` to the key going down and `heimdall-cli talk off`
+to it coming up, to hold it to talk; or `heimdall-cli talk toggle` alone,
+to press once to start and again to stop. `heimdall-cli talk reply`
+answers whoever talked last.
+
+In sway, in its configuration file:
+
+```text
+bindsym --no-repeat Control+Mod1+t exec heimdall-cli talk on
+bindsym --release Control+Mod1+t exec heimdall-cli talk off
+```
+
+In Hyprland, `bind` runs on the press and `bindr` on the release:
+
+```text
+bind = CTRL ALT, T, exec, heimdall-cli talk on
+bindr = CTRL ALT, T, exec, heimdall-cli talk off
+```
+
+Desktops whose keyboard settings run a command only on the press, as KDE
+Plasma and GNOME do, take `heimdall-cli talk toggle`. Talking goes to the
+conversation chosen in the program running Heimdall, or in reply mode to
+whoever talked last.
 
 ## When the connection drops
 

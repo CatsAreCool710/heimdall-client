@@ -23,10 +23,15 @@ use heimdall_core::links;
 use heimdall_core::logs;
 use heimdall_core::sounds;
 mod account;
+mod global_key;
+#[cfg(target_os = "linux")]
+mod portal_key;
 mod scripting;
 mod settings;
 mod speech;
 mod talk_key;
+#[cfg(any(windows, target_os = "linux"))]
+mod tray;
 
 use heimdall_proto::{
     AccountInfo, AdminRequest, Availability, ChannelInfo, ClientMessage, ContactInfo,
@@ -114,6 +119,9 @@ const ID_H_ORIGINAL: i32 = 1080;
 const ID_MOTD: i32 = 1081;
 const ID_REPORT: i32 = 1082;
 const ID_ABOUT: i32 = 1083;
+const ID_GLOBAL_KEY: i32 = 1084;
+const ID_REPLY: i32 = 1086;
+const ID_REPLY_MODE: i32 = 1087;
 
 /// The space between controls, in device-independent pixels.
 const GAP: i32 = 8;
@@ -247,6 +255,17 @@ fn pump() {
 fn wake_pump() {
     wxdragon::app::call_after(Box::new(pump));
     wxdragon::app::wake_up_idle();
+}
+
+/// Where the window goes instead of closing or minimising.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TraySettings {
+    /// Closing the window (Alt+F4) hides it there; File, Quit quits.
+    pub close: bool,
+    /// Minimising hides it there.
+    pub minimize: bool,
+    /// Starting with a saved login starts there.
+    pub start: bool,
 }
 
 /// The conversation tabs, in order.
@@ -428,6 +447,10 @@ struct App {
     read_messages: bool,
     /// Say who can hear as a turn starts.
     say_listeners: bool,
+    /// Talking goes to the conversation last heard from.
+    reply_mode: bool,
+    /// The conversation last heard from, as the engine says.
+    last_heard: Option<Target>,
     /// How much this computer keeps of its history.
     history_limits: heimdall_core::history::Limits,
     /// Our display name, as the engine last said.
@@ -456,6 +479,38 @@ struct App {
     /// The Devices and Invite dialogs, while open.
     devices_view: Option<account::DevicesView>,
     invites_view: Option<account::InvitesView>,
+    /// File, Quit (or another copy, or Setup, asking): closing the window
+    /// then quits even when it would go to the notification area.
+    quitting: bool,
+    /// What the window does in the notification area (Windows only).
+    tray_settings: TraySettings,
+    /// The notification area icon, while there is one.
+    #[cfg(any(windows, target_os = "linux"))]
+    tray: Option<TaskBarIcon>,
+    /// The window is hidden in the notification area.
+    hidden: bool,
+    /// The system's global keys; `None` where there are none, as under
+    /// Wayland.
+    global: Option<global_hotkey::GlobalHotKeyManager>,
+    /// The global talk key registered, if one is chosen.
+    global_key: Option<(global_hotkey::hotkey::HotKey, global_key::Chosen)>,
+    /// Under Wayland: the desktop's global shortcuts portal, and its words
+    /// for the key once set; and whether the person just asked for it, so
+    /// the outcome is said.
+    #[cfg(target_os = "linux")]
+    portal: Option<portal_key::PortalKey>,
+    portal_name: Option<String>,
+    #[cfg(target_os = "linux")]
+    portal_asked: bool,
+    /// The global talk key is down.
+    global_held: bool,
+    /// The turn on was started by the global talk key: it goes on with
+    /// the window in the background.
+    talk_global: bool,
+    /// The conversation last told to the engine as chosen, for talking
+    /// from scripts, key bindings and the terminal clients; `None` before
+    /// this engine was told anything.
+    told_selected: Option<Option<Target>>,
 }
 
 type Shared = Rc<RefCell<App>>;
@@ -488,6 +543,7 @@ impl App {
             &self.w.frame,
             Menus {
                 speak: self.speech.enabled,
+                reply_mode: self.reply_mode,
                 admin: self.admin.is_some(),
                 channel_admin: self.channel_admin,
                 channel_private: self.channel_private,
@@ -527,6 +583,20 @@ impl App {
         }
         if self.logged_in() {
             self.show_history_of_selection();
+        }
+        self.tell_selected();
+    }
+
+    /// Tells the engine the conversation selected now, if it changed:
+    /// where `heimdall-cli talk` and other talk commands that name none go.
+    fn tell_selected(&mut self) {
+        if self.engine.is_none() {
+            return;
+        }
+        let now = self.selected().map(Item::target);
+        if self.told_selected.as_ref() != Some(&now) {
+            self.told_selected = Some(now.clone());
+            self.send(Command::Select(now));
         }
     }
 
@@ -579,10 +649,69 @@ impl App {
             self.say("Log in first.");
             return;
         }
-        let Some(target) = self.selected().map(Item::target) else {
+        let Some(target) = self.talk_target() else {
             self.say("Pick a conversation first.");
             return;
         };
+        self.talk_to_target(target);
+    }
+
+    /// Where the talk key talks: in reply mode, whoever talked last; else,
+    /// or until someone talks, the selected conversation.
+    fn talk_target(&self) -> Option<Target> {
+        let last = self.last_heard.clone().filter(|_| self.reply_mode);
+        last.or_else(|| self.selected().map(Item::target))
+    }
+
+    fn talk_mode_now(&self) -> engine::TalkMode {
+        if self.reply_mode {
+            engine::TalkMode::LastHeard
+        } else {
+            engine::TalkMode::Selected
+        }
+    }
+
+    /// Reply: talk to whoever talked last.
+    fn talk_reply(&mut self) {
+        if self.talking {
+            return;
+        }
+        if self.engine.is_none() {
+            self.say("Log in first.");
+            return;
+        }
+        match self.last_heard.clone() {
+            Some(target) => self.talk_to_target(target),
+            None => self.say(engine::NO_ONE_HEARD),
+        }
+    }
+
+    fn set_reply_mode(&mut self, on: bool) {
+        if self.reply_mode != on {
+            self.reply_mode = on;
+            self.keep_bool("reply_mode", on);
+            self.send(Command::SetTalkMode(self.talk_mode_now()));
+        }
+        if let Some(bar) = self.w.frame.get_menu_bar() {
+            bar.check_item(ID_REPLY_MODE, on);
+        }
+    }
+
+    /// Selects a conversation a script chose, as if picked here.
+    fn select_target(&mut self, target: &Target) {
+        for tab in [CHANNELS, CONTACTS] {
+            if let Some(i) = self.items[tab].iter().position(|i| i.target() == *target) {
+                if self.tab() != tab {
+                    self.w.tabs.change_selection(tab);
+                }
+                self.w.lists[tab].set_selection(i as u32, true);
+                self.selection_changed();
+                return;
+            }
+        }
+    }
+
+    fn talk_to_target(&mut self, target: Target) {
         self.talking = true;
         self.talk_to = Some(engine::target_name(&target).to_string());
         self.send(Command::TalkStart(target));
@@ -598,6 +727,7 @@ impl App {
     fn talk_stop(&mut self) {
         self.latch.reset();
         self.tap_timer.stop();
+        self.talk_global = false;
         if self.any_talking() {
             self.talking = false;
             self.send(Command::TalkStop);
@@ -609,33 +739,223 @@ impl App {
     fn release_held(&mut self) {
         if self.key_held {
             self.key_held = false;
-            match self.latch.up(self.talk_mode, Instant::now()) {
-                talk_key::Do::Stop => self.talk_stop(),
-                talk_key::Do::Wait => {
-                    self.tap_timer
-                        .start(talk_key::DOUBLE_TAP.as_millis() as i32, true);
-                }
-                _ => {}
-            }
+            self.latch_up();
         }
     }
 
     /// The talk key went down: start, stop or lock the turn.
     fn talk_key_down(&mut self) {
         self.key_held = true;
-        match self
-            .latch
-            .down(self.talk_mode, self.talking, Instant::now())
-        {
-            talk_key::Do::Start => self.talk_start(),
+        self.latch_down(false);
+    }
+
+    /// A talk key, the app's or the global one, went down.
+    fn latch_down(&mut self, global: bool) {
+        let now = Instant::now();
+        match self.latch.down(self.talk_mode, self.talking, now) {
+            talk_key::Do::Start => {
+                self.talk_start();
+                self.talk_global = global && self.talking;
+            }
             talk_key::Do::Stop => self.talk_stop(),
             talk_key::Do::Lock => {
                 self.tap_timer.stop();
-                let name = talk_key_name(self.talk_key);
+                let name = match (&self.global_key, global) {
+                    (Some((_, chosen)), true) => chosen.name.clone(),
+                    _ => talk_key_name(self.talk_key),
+                };
                 self.say(&format!("Talking stays on. Press {name} to stop."));
             }
             _ => {}
         }
+    }
+
+    /// A talk key, the app's or the global one, was let go.
+    fn latch_up(&mut self) {
+        match self.latch.up(self.talk_mode, Instant::now()) {
+            talk_key::Do::Stop => self.talk_stop(),
+            talk_key::Do::Wait => {
+                self.tap_timer
+                    .start(talk_key::DOUBLE_TAP.as_millis() as i32, true);
+            }
+            _ => {}
+        }
+    }
+
+    /// The global talk key went down or up, wherever the focus is.
+    fn global_key_event(&mut self, pressed: bool) {
+        if pressed {
+            if self.global_held {
+                return;
+            }
+            if !self.logged_in() {
+                self.say("Log in first; then the global talk key talks.");
+                return;
+            }
+            self.global_held = true;
+            self.latch_down(true);
+        } else if self.global_held {
+            self.global_held = false;
+            self.latch_up();
+        }
+    }
+
+    /// Puts the notification area icon there while a setting asks for it
+    /// or the window is hidden, and takes it away otherwise.
+    #[cfg(any(windows, target_os = "linux"))]
+    fn tray_changed(&mut self) {
+        let want = self.hidden || self.tray_settings != TraySettings::default();
+        if want && self.tray.is_none() {
+            self.tray = tray::make();
+        } else if !want && let Some(icon) = self.tray.take() {
+            icon.remove_icon();
+            icon.destroy();
+        }
+    }
+
+    /// Hides the window in the notification area, if there is one here.
+    fn hide_to_tray(&mut self) {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            self.stop_talking_because("Heimdall went to the notification area.");
+            self.hidden = true;
+            self.tray_changed();
+            if self.tray.is_none() {
+                self.hidden = false;
+                self.say("Heimdall could not put its icon in the notification area, so the window stays.");
+                return;
+            }
+            self.w.frame.show(false);
+            self.say("Heimdall is in the notification area. Start Heimdall again, or choose its icon there, to bring the window back.");
+        }
+    }
+
+    fn set_tray_settings(&mut self, settings: TraySettings) {
+        self.tray_settings = settings;
+        self.config.write_bool("tray_close", settings.close);
+        self.config.write_bool("tray_minimize", settings.minimize);
+        self.config.write_bool("tray_start", settings.start);
+        self.config.flush(false);
+        #[cfg(any(windows, target_os = "linux"))]
+        self.tray_changed();
+    }
+
+    /// Registers `chosen` as the global talk key, in place of any other,
+    /// or none. Saved and said when `save`; on start, it is only said
+    /// if it cannot be registered.
+    fn set_global_key(&mut self, chosen: Option<global_key::Chosen>, save: bool) {
+        self.global_held = false;
+        let Some(manager) = &self.global else {
+            if chosen.is_some() {
+                self.say(global_key::UNAVAILABLE);
+            }
+            return;
+        };
+        if let Some((old, _)) = self.global_key.take() {
+            let _ = manager.unregister(old);
+        }
+        let name = chosen.as_ref().map(|c| c.name.clone());
+        if let Some(chosen) = chosen {
+            let registered = chosen
+                .hotkey
+                .parse::<global_hotkey::hotkey::HotKey>()
+                .map_err(|e| e.to_string())
+                .and_then(|hotkey| {
+                    manager
+                        .register(hotkey)
+                        .map(|()| hotkey)
+                        .map_err(|e| e.to_string())
+                });
+            match registered {
+                Ok(hotkey) => self.global_key = Some((hotkey, chosen)),
+                Err(e) => {
+                    tracing::warn!("global talk key {}: {e}", chosen.hotkey);
+                    self.say(&format!(
+                        "{} cannot be the global talk key: another app may be using it. Choose another in Settings, Talking.",
+                        chosen.name
+                    ));
+                    return;
+                }
+            }
+        }
+        if save {
+            let (hotkey, spoken) = self
+                .global_key
+                .as_ref()
+                .map(|(_, c)| (c.hotkey.as_str(), c.name.as_str()))
+                .unwrap_or(("", ""));
+            self.config.write_string("global_talk_key", hotkey);
+            self.config.write_string("global_talk_key_name", spoken);
+            self.config.flush(false);
+            self.say(&match name {
+                Some(name) => {
+                    format!("The global talk key is now {name}. Hold it to talk from any app.")
+                }
+                None => "There is no global talk key now.".to_string(),
+            });
+        }
+    }
+
+    /// The global talk key's name, if there is one.
+    pub(crate) fn global_key_name(&self) -> Option<String> {
+        if let Some(name) = &self.portal_name {
+            return Some(if name.is_empty() {
+                "set in your desktop".to_string()
+            } else {
+                name.clone()
+            });
+        }
+        self.global_key.as_ref().map(|(_, c)| c.name.clone())
+    }
+
+    /// Under Wayland, binds the global talk key through the desktop, which
+    /// asks for the key the first time. `asked`: the person chose to, so
+    /// what comes of it is said.
+    #[cfg(target_os = "linux")]
+    fn start_portal(&mut self, asked: bool) {
+        self.portal_asked = asked;
+        self.portal = Some(portal_key::start(|note| {
+            account::soon(move |app| with_app(app, move |a| a.portal_note(note)));
+        }));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn portal_note(&mut self, note: portal_key::Note) {
+        match note {
+            portal_key::Note::Bound(name) => {
+                self.portal_name = Some(name);
+                self.config.write_bool("portal_talk_key", true);
+                self.config.flush(false);
+                if std::mem::take(&mut self.portal_asked) {
+                    let name = self.global_key_name().unwrap_or_default();
+                    self.say(&format!(
+                        "The global talk key is {name}. Hold it to talk from any app."
+                    ));
+                }
+            }
+            portal_key::Note::Pressed(pressed) => self.global_key_event(pressed),
+            portal_key::Note::Failed(why) => {
+                self.portal = None;
+                self.portal_name = None;
+                self.global_held = false;
+                if std::mem::take(&mut self.portal_asked) {
+                    self.say(&format!(
+                        "Your desktop did not give Heimdall a global key ({why}). Instead, bind keys in your desktop's keyboard settings to run heimdall-cli talk on when pressed and heimdall-cli talk off when let go."
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Lets the global talk key go for a while, as when choosing another,
+    /// so pressing it reaches the dialog. [`App::set_global_key`] takes
+    /// it back.
+    fn pause_global_key(&mut self) -> Option<global_key::Chosen> {
+        let (hotkey, chosen) = self.global_key.take()?;
+        if let Some(manager) = &self.global {
+            let _ = manager.unregister(hotkey);
+        }
+        Some(chosen)
     }
 
     /// The wait after a quick tap ended with no second tap.
@@ -657,6 +977,11 @@ impl App {
     /// Ctrl+T still stops it.
     fn stop_talking_because(&mut self, why: &str) {
         self.key_held = false;
+        // The global talk key's turn is meant for when Heimdall is in the
+        // background: the keyboard and focus leaving do not end it.
+        if self.talk_global {
+            return;
+        }
         self.latch.reset();
         self.tap_timer.stop();
         if self.any_talking() && !self.talk_scripted {
@@ -815,6 +1140,7 @@ impl App {
         });
         // This computer's settings the engine uses.
         handle.send(Command::SayListeners(self.say_listeners));
+        handle.send(Command::SetTalkMode(self.talk_mode_now()));
         handle.send(Command::HistoryLimits(self.history_limits));
         self.engine = Some(handle);
         self.show_state();
@@ -889,7 +1215,35 @@ impl App {
     /// Handles an engine event. Returns it back if it needs a dialog,
     /// which is shown once the app is no longer borrowed.
     fn handle(&mut self, event: Event) -> Option<Event> {
+        // A new session starts with nothing chosen: told again with the
+        // lists. A resumed one kept it.
+        if matches!(event, Event::Connected { resumed: false, .. }) {
+            self.told_selected = None;
+        }
         match event {
+            Event::TalkTargets {
+                mode,
+                selected,
+                last_heard,
+            } => {
+                self.last_heard = last_heard;
+                // A script may change these: the app follows.
+                let reply = mode == engine::TalkMode::LastHeard;
+                if reply != self.reply_mode {
+                    self.set_reply_mode(reply);
+                    self.say(if reply {
+                        "Reply mode on: talking goes to whoever talked last."
+                    } else {
+                        "Reply mode off: talking goes to the selected conversation."
+                    });
+                }
+                if self.told_selected.as_ref() != Some(&selected) {
+                    self.told_selected = Some(selected.clone());
+                    if let Some(target) = &selected {
+                        self.select_target(target);
+                    }
+                }
+            }
             // A new token while logged in comes with a changed password.
             // It replaces the saved one, if this computer stays logged in;
             // a session not remembered keeps nothing.
@@ -1345,6 +1699,11 @@ impl App {
     }
 
     fn set_lists(&mut self, channels: Vec<ChannelInfo>, contacts: Vec<ContactInfo>) {
+        self.fill_lists(channels, contacts);
+        self.tell_selected();
+    }
+
+    fn fill_lists(&mut self, channels: Vec<ChannelInfo>, contacts: Vec<ContactInfo>) {
         let keep = self.selected().map(Item::target);
         let first = self.items.iter().all(Vec::is_empty);
         self.fill(CHANNELS, channels.into_iter().map(Item::Channel).collect());
@@ -1775,6 +2134,24 @@ fn action(app: &Shared, id: i32) {
             }
         }
         ID_ECHO => app.borrow_mut().select_echo(),
+        ID_REPLY => {
+            let mut a = app.borrow_mut();
+            if a.any_talking() {
+                a.talk_stop();
+            } else {
+                a.talk_reply();
+            }
+        }
+        ID_REPLY_MODE => {
+            let mut a = app.borrow_mut();
+            let on = !a.reply_mode;
+            a.set_reply_mode(on);
+            a.say(if on {
+                "Reply mode on: talking goes to whoever talked last."
+            } else {
+                "Reply mode off: talking goes to the selected conversation."
+            });
+        }
         ID_NEW_CHANNEL => {
             let Some(name) = ask(&frame, "Name of the new channel:", "New channel") else {
                 return;
@@ -2020,8 +2397,10 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
         ID_SERVER_INVITE => account::invite_dialog(app),
         ID_PASTE_LINK => account::paste_link(app),
         ID_QUIT => {
+            app.borrow_mut().quitting = true;
             frame.close(false);
         }
+        ID_GLOBAL_KEY => choose_global_key(app),
         ID_REPORT => save_report(app),
         ID_LOG_FOLDER => match logs::dir() {
             Some(dir) => {
@@ -2165,7 +2544,7 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
         }
         ID_KEYS => {
             let help = format!(
-                "Hold {}, to talk to the selected conversation, and let go to stop. File, Settings, Talking changes it.\n{KEYS_HELP}",
+                "Hold {}, to talk to the selected conversation, and let go to stop. File, Settings, Talking changes it, and sets a global talk key that works from any app.\n{KEYS_HELP}",
                 talk_key_name(app.borrow().talk_key)
             );
             MessageDialog::builder(&frame, &help, "Keys")
@@ -2671,6 +3050,223 @@ fn list_label_text(tab: usize, code: i32) -> String {
 
 /// Asks for a new talk key: the next key pressed, unless it is one the
 /// screen reader or moving around needs. Escape cancels.
+/// Listens for the global talk key, and registers the one saved, if any.
+fn start_global_keys(app: &Shared) {
+    use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+    // Under Wayland, the desktop's portal, if a key was set through it.
+    #[cfg(target_os = "linux")]
+    if portal_key::wayland() {
+        let mut a = app.borrow_mut();
+        if a.config.read_bool("portal_talk_key", false) {
+            a.start_portal(false);
+        }
+        return;
+    }
+    match GlobalHotKeyManager::new() {
+        Ok(manager) => {
+            GlobalHotKeyEvent::set_event_handler(Some(|event: GlobalHotKeyEvent| {
+                let pressed = event.state == HotKeyState::Pressed;
+                account::soon(move |app| with_app(app, move |a| a.global_key_event(pressed)));
+            }));
+            app.borrow_mut().global = Some(manager);
+        }
+        Err(e) => tracing::info!("no global keys here: {e}"),
+    }
+    let mut a = app.borrow_mut();
+    let hotkey = a.config.read_string("global_talk_key", "");
+    let name = a.config.read_string("global_talk_key_name", "");
+    if !hotkey.is_empty() {
+        a.set_global_key(Some(global_key::Chosen { hotkey, name }), false);
+    }
+}
+
+/// Settings, Talking, Global talk key: the next key pressed with Control,
+/// Alt or Windows (or F13 to F24, Pause or Scroll Lock alone), or Clear
+/// for none.
+fn choose_global_key(app: &Shared) {
+    #[cfg(target_os = "linux")]
+    if portal_key::wayland() {
+        return choose_portal_key(app);
+    }
+    let (frame, current) = {
+        let mut a = app.borrow_mut();
+        // Let go while choosing, so pressing it again reaches the dialog.
+        (a.w.frame, a.pause_global_key())
+    };
+    let now = match &current {
+        Some(c) => format!("The global talk key is {}.", c.name),
+        None => "There is no global talk key.".to_string(),
+    };
+    let dialog = Dialog::builder(&frame, "Global talk key").build();
+    let sizer = BoxSizer::builder(Orientation::Vertical).build();
+    let prompt = StaticText::builder(&dialog)
+        .with_label(&format!(
+            "{now} It talks from any app, even with Heimdall in the background. Press the key you want to hold, with Control, Alt or both, as in Control+Alt+T; or F13 to F24, Pause or Scroll Lock alone. Escape keeps it as it is."
+        ))
+        .build();
+    let prompt_width = dialog.from_dip_int(360);
+    prompt.wrap(prompt_width);
+    let border = dialog.from_dip_int(12);
+    sizer.add(&prompt, 0, SizerFlag::Expand | SizerFlag::All, border);
+    let row = BoxSizer::builder(Orientation::Horizontal).build();
+    // No underlined letters: Alt with a letter is a key to choose here.
+    let clear = Button::builder(&dialog).with_label("No global key").build();
+    let cancel = Button::builder(&dialog)
+        .with_id(ID_CANCEL)
+        .with_label("Cancel")
+        .build();
+    row.add(&clear, 0, SizerFlag::All, border / 2);
+    row.add(&cancel, 0, SizerFlag::All, border / 2);
+    sizer.add_sizer(&row, 0, SizerFlag::AlignRight | SizerFlag::All, border / 2);
+    dialog.set_sizer_and_fit(sizer, true);
+    dialog.centre();
+
+    // Some(None) is "no global key".
+    let chosen = Rc::new(RefCell::new(None::<Option<global_key::Chosen>>));
+    {
+        let chosen = chosen.clone();
+        clear.on_click(move |_| {
+            *chosen.borrow_mut() = Some(None);
+            dialog.end_modal(ID_OK);
+        });
+    }
+    {
+        let chosen = chosen.clone();
+        let app = app.clone();
+        dialog.on_char_hook(move |event| {
+            let WindowEventData::Keyboard(key) = &event else {
+                event.skip(true);
+                return;
+            };
+            let Some(code) = key.get_key_code() else {
+                event.skip(true);
+                return;
+            };
+            let mods = global_key::Mods {
+                ctrl: key.control_down(),
+                alt: key.alt_down(),
+                shift: key.shift_down(),
+                win: false,
+            };
+            let plain = !mods.ctrl && !mods.alt;
+            // Keys that work the dialog, and modifiers on their way to a
+            // combination, pass.
+            if talk_key::is_modifier(code)
+                || (plain
+                    && matches!(
+                        code,
+                        WXK_ESCAPE | WXK_TAB | WXK_SPACE | WXK_RETURN | WXK_NUMPAD_ENTER
+                    ))
+                || (mods.alt && !mods.ctrl && code == WXK_F4)
+            {
+                event.skip(true);
+                return;
+            }
+            match global_key::choose(code, mods) {
+                Ok(c) => {
+                    *chosen.borrow_mut() = Some(Some(c));
+                    dialog.end_modal(ID_OK);
+                }
+                Err(reason) => {
+                    prompt.set_label(&format!("{reason} Press another, or Escape."));
+                    prompt.wrap(prompt_width);
+                    dialog.fit();
+                    with_app(&app, move |a| a.answer(reason, false));
+                }
+            }
+        });
+    }
+    cancel.set_focus();
+    dialog.show_modal();
+    dialog.destroy();
+    let picked = chosen.borrow_mut().take();
+    let mut a = app.borrow_mut();
+    match picked {
+        Some(new) => a.set_global_key(new, true),
+        // Cancelled: the one there was, back.
+        None => a.set_global_key(current, false),
+    }
+}
+
+/// Settings, Talking, Global talk key under Wayland: the desktop sets
+/// the key, so this asks it to, or takes the key away.
+#[cfg(target_os = "linux")]
+fn choose_portal_key(app: &Shared) {
+    let (frame, now) = {
+        let a = app.borrow();
+        (a.w.frame, a.global_key_name())
+    };
+    let now = match &now {
+        Some(name) => format!("The global talk key is {name}."),
+        None => "There is no global talk key.".to_string(),
+    };
+    let dialog = Dialog::builder(&frame, "Global talk key").build();
+    let sizer = BoxSizer::builder(Orientation::Vertical).build();
+    let prompt = StaticText::builder(&dialog)
+        .with_label(&format!(
+            "{now} It talks from any app, even with Heimdall in the background. Under Wayland your desktop sets it: Set in the desktop asks it for the key, in a window of its own. If your desktop cannot, bind keys in its keyboard settings to run heimdall-cli talk on when pressed and heimdall-cli talk off when let go."
+        ))
+        .build();
+    prompt.wrap(dialog.from_dip_int(360));
+    let border = dialog.from_dip_int(12);
+    sizer.add(&prompt, 0, SizerFlag::Expand | SizerFlag::All, border);
+    let row = BoxSizer::builder(Orientation::Horizontal).build();
+    let set = Button::builder(&dialog)
+        .with_label("&Set in the desktop...")
+        .build();
+    let clear = Button::builder(&dialog)
+        .with_label("&No global key")
+        .build();
+    let cancel = Button::builder(&dialog)
+        .with_id(ID_CANCEL)
+        .with_label("Cancel")
+        .build();
+    for b in [&set, &clear, &cancel] {
+        row.add(b, 0, SizerFlag::All, border / 2);
+    }
+    sizer.add_sizer(&row, 0, SizerFlag::AlignRight | SizerFlag::All, border / 2);
+    dialog.set_sizer_and_fit(sizer, true);
+    dialog.centre();
+    let picked = Rc::new(RefCell::new(None::<bool>));
+    {
+        let picked = picked.clone();
+        set.on_click(move |_| {
+            *picked.borrow_mut() = Some(true);
+            dialog.end_modal(ID_OK);
+        });
+    }
+    {
+        let picked = picked.clone();
+        clear.on_click(move |_| {
+            *picked.borrow_mut() = Some(false);
+            dialog.end_modal(ID_OK);
+        });
+    }
+    set.set_focus();
+    dialog.show_modal();
+    dialog.destroy();
+    let picked = picked.borrow_mut().take();
+    let mut a = app.borrow_mut();
+    match picked {
+        Some(true) if a.portal.is_some() && a.portal_name.is_some() => {
+            a.portal_asked = true;
+            if let Some(portal) = &a.portal {
+                portal.configure();
+            }
+        }
+        Some(true) => a.start_portal(true),
+        Some(false) => {
+            a.portal = None;
+            a.portal_name = None;
+            a.global_held = false;
+            a.config.write_bool("portal_talk_key", false);
+            a.config.flush(false);
+            a.say("There is no global talk key now.");
+        }
+        None => {}
+    }
+}
+
 fn choose_talk_key(app: &Shared) {
     let (frame, current) = {
         let a = app.borrow();
@@ -2867,6 +3463,8 @@ fn saved_limits(config: &Config) -> heimdall_core::history::Limits {
 /// account may do.
 struct Menus<'a> {
     speak: bool,
+    /// Talking goes to whoever talked last.
+    reply_mode: bool,
     /// A server admin: the Admin menu.
     admin: bool,
     /// The selected channel is one this device administers.
@@ -2885,6 +3483,7 @@ struct Menus<'a> {
 fn build_menus(frame: &Frame, menus: Menus<'_>) {
     let Menus {
         speak,
+        reply_mode,
         admin,
         channel_admin,
         channel_private,
@@ -2930,7 +3529,17 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
         .append_item(
             ID_TALK,
             "&Talk or stop talking\tCtrl+T",
-            "Talk to the selected conversation",
+            "Talk to the selected conversation, or whoever talked last in reply mode",
+        )
+        .append_item(
+            ID_REPLY,
+            "&Reply: talk to whoever talked last\tCtrl+R",
+            "Talk to the conversation you last heard",
+        )
+        .append_check_item(
+            ID_REPLY_MODE,
+            "Reply &mode: the talk key talks to whoever talked last",
+            "Talking goes to the conversation you last heard, or the selected one until someone talks",
         )
         .append_item(
             ID_ECHO,
@@ -3203,6 +3812,7 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
     if let Some(bar) = frame.get_menu_bar() {
         bar.check_item(ID_SPEAK, speak);
         bar.check_item(ID_MUTE, muted);
+        bar.check_item(ID_REPLY_MODE, reply_mode);
     }
     check_status(frame, status);
 }
@@ -3339,6 +3949,42 @@ fn wants_quit(mut args: impl Iterator<Item = String>) -> bool {
     args.any(|a| a.trim().eq_ignore_ascii_case(QUIT_ARGUMENT))
 }
 
+/// Stops a close that may be stopped, saying whether it was. Windows
+/// shutting down cannot be.
+fn veto_close(event: &WindowEventData) -> bool {
+    let can = match event {
+        WindowEventData::General(e) => e.can_veto(),
+        WindowEventData::Session(e) => e.can_veto(),
+        _ => false,
+    };
+    if can {
+        match event {
+            WindowEventData::General(e) => e.veto(),
+            WindowEventData::Session(e) => e.veto(),
+            _ => {}
+        }
+    }
+    can
+}
+
+/// Brings the window back: from the notification area, minimised, or
+/// behind other windows.
+pub(crate) fn show_window(app: &Shared) {
+    let frame = app.borrow().w.frame;
+    if frame.is_iconized() {
+        frame.iconize(false);
+    }
+    frame.show(true);
+    frame.raise();
+    with_app(app, |a| {
+        if a.hidden {
+            a.hidden = false;
+            #[cfg(any(windows, target_os = "linux"))]
+            a.tray_changed();
+        }
+    });
+}
+
 /// Handles a message from another copy of the app, or a link the app was
 /// started with: any Heimdall link, or a request to come to the front.
 fn incoming(app: &Shared, text: &str) {
@@ -3346,14 +3992,11 @@ fn incoming(app: &Shared, text: &str) {
     if text == IPC_QUIT {
         // As File, Quit: a talk turn ends with the session, and the
         // saved login is kept.
+        app.borrow_mut().quitting = true;
         frame.close(false);
         return;
     }
-    if frame.is_iconized() {
-        frame.iconize(false);
-    }
-    frame.show(true);
-    frame.raise();
+    show_window(app);
     if text == IPC_SHOW || text.is_empty() {
         return;
     }
@@ -3501,6 +4144,12 @@ fn main() {
         frame.set_status_text("Not logged in", 0);
         let read_messages = config.read_bool("read_messages", true);
         let say_listeners = config.read_bool("say_listeners", true);
+        let reply_mode = config.read_bool("reply_mode", false);
+        let tray_settings = TraySettings {
+            close: config.read_bool("tray_close", false),
+            minimize: config.read_bool("tray_minimize", false),
+            start: config.read_bool("tray_start", false),
+        };
         let talk_mode = talk_key::Mode::from_saved(&config.read_string("talk_mode", ""));
         let tap_timer = Timer::new(&frame);
         let history_limits = saved_limits(&config);
@@ -3509,6 +4158,7 @@ fn main() {
             &frame,
             Menus {
                 speak,
+                reply_mode,
                 admin: false,
                 channel_admin: false,
                 channel_private: false,
@@ -3754,6 +4404,8 @@ fn main() {
             solo_on: None,
             read_messages,
             say_listeners,
+            reply_mode,
+            last_heard: None,
             history_limits,
             display_name: String::new(),
             control_socket,
@@ -3766,8 +4418,40 @@ fn main() {
             browser_temporary: false,
             devices_view: None,
             invites_view: None,
+            quitting: false,
+            tray_settings,
+            #[cfg(any(windows, target_os = "linux"))]
+            tray: None,
+            hidden: false,
+            global: None,
+            global_key: None,
+            global_held: false,
+            talk_global: false,
+            told_selected: None,
+            #[cfg(target_os = "linux")]
+            portal: None,
+            portal_name: None,
+            #[cfg(target_os = "linux")]
+            portal_asked: false,
         }));
         APP.with(|a| *a.borrow_mut() = Rc::downgrade(&app));
+        start_global_keys(&app);
+        #[cfg(any(windows, target_os = "linux"))]
+        app.borrow_mut().tray_changed();
+        // Minimising goes to the notification area, with that setting on.
+        {
+            let app = app.clone();
+            frame.on_size(move |event| {
+                if frame.is_iconized() {
+                    with_app(&app, |a| {
+                        if a.tray_settings.minimize && !a.hidden {
+                            a.hide_to_tray();
+                        }
+                    });
+                }
+                event.skip(true);
+            });
+        }
         {
             let app = app.clone();
             app.clone()
@@ -4029,8 +4713,27 @@ fn main() {
                 // Closing keeps a saved login; only Log out forgets it.
                 {
                     let mut a = app.borrow_mut();
+                    // Alt+F4 or the close button, with that setting on:
+                    // to the notification area instead. File, Quit, and
+                    // Windows shutting down, still quit.
+                    if cfg!(any(windows, target_os = "linux"))
+                        && !a.quitting
+                        && a.tray_settings.close
+                        && veto_close(&event)
+                    {
+                        // Vetoed.
+                        a.hide_to_tray();
+                        return;
+                    }
                     a.give_back_browser_login();
                     a.engine = None;
+                    a.global = None;
+                    // The icon would keep the app running.
+                    #[cfg(any(windows, target_os = "linux"))]
+                    if let Some(icon) = a.tray.take() {
+                        icon.remove_icon();
+                        icon.destroy();
+                    }
                 }
                 PUMP.with(|p| {
                     if let Ok(mut p) = p.try_borrow_mut() {
@@ -4056,6 +4759,9 @@ fn main() {
             } else {
                 password.set_focus();
             }
+        } else if app.borrow().tray_settings.start {
+            // Logging in by itself, with nothing to ask: out of the way.
+            app.borrow_mut().hide_to_tray();
         }
         if let Some(link) = link {
             let _ = start_link.send(link);

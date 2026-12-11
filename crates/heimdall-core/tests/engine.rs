@@ -74,6 +74,74 @@ async fn echo_round_trip() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn talk_goes_to_the_chosen_conversation_or_whoever_talked_last() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+
+    // Nothing chosen, no one heard: said, not talked.
+    kim.send(Command::Talk);
+    kim.wait_say("No conversation is chosen").await;
+    kim.send(Command::TalkReply);
+    kim.wait_say("No one has talked to you yet").await;
+
+    // Chosen: told back for scripts, and talk goes there.
+    kim.send(Command::Select(Some(echo())));
+    let targets = kim.wait(|e| matches!(e, Event::TalkTargets { .. })).await;
+    assert_eq!(
+        targets,
+        Event::TalkTargets {
+            mode: engine::TalkMode::Selected,
+            selected: Some(echo()),
+            last_heard: None,
+        }
+    );
+    kim.send(Command::TalkToggle);
+    assert_eq!(kim.wait(is_talking).await, talking(true, &echo()));
+    kim.send(Command::TalkToggle);
+    assert_eq!(kim.wait(is_talking).await, talking(false, &echo()));
+
+    // Echo's turn coming back makes it the one last heard: reply goes there.
+    let heard = kim
+        .wait(|e| {
+            matches!(
+                e,
+                Event::TalkTargets {
+                    last_heard: Some(_),
+                    ..
+                }
+            )
+        })
+        .await;
+    assert!(
+        matches!(&heard, Event::TalkTargets { last_heard: Some(t), .. } if *t == echo()),
+        "{heard:?}"
+    );
+    kim.wait_say("Echo done").await;
+    kim.send(Command::SetTalkMode(engine::TalkMode::LastHeard));
+    kim.wait(|e| {
+        matches!(
+            e,
+            Event::TalkTargets {
+                mode: engine::TalkMode::LastHeard,
+                ..
+            }
+        )
+    })
+    .await;
+    kim.send(Command::Scripted(Box::new(Command::TalkReply)));
+    assert_eq!(
+        kim.wait(is_talking).await,
+        Event::Talking {
+            on: true,
+            to: Some(echo()),
+            scripted: true,
+        }
+    );
+    kim.send(Command::TalkStop);
+    kim.wait(is_talking).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn without_a_server_the_address_needs_a_domain() {
     let mut c = Client::start("", "kim", PASSWORD);
     let Event::Closed(reason) = c.wait(|e| matches!(e, Event::Closed(_))).await else {

@@ -30,12 +30,13 @@ Settings:
 
 | Category | What is in it |
 |----------|---------------|
-| Talking | The talk key; whether you hold it to talk (tap twice quickly to keep talking) or press it to start and stop; say who can hear when you start talking (on by default). |
+| Talking | The talk key; a global talk key that works from any app (none at first); whether you hold it to talk (tap twice quickly to keep talking) or press it to start and stop; say who can hear when you start talking (on by default). |
 | Speech | Speak announcements (also Ctrl+Shift+S); read messages out as they come. |
 | Sounds | The sound pack (see [sounds](sounds.md)). |
 | History | Most messages and voice turns kept per conversation, and most space in all (10,000, 1,000 and 200 MB unless you change them); clear all history. |
 | Scripting | Let scripts and other programs control Heimdall (see [scripting](scripting.md)). |
 | Diagnostics | The diagnostic log (off, normal, detailed or everything) and its folder. Everything lasts until Heimdall next starts. |
+| Window | Whether closing, minimising or starting puts Heimdall in the notification area (all off at first). |
 
 The Status menu (Ctrl+1 to Ctrl+4, Ctrl+Shift+M) and the Conversations
 menu's Mute (Ctrl+Shift+U) and Mute and read aloud are shortcuts to the

@@ -316,6 +316,25 @@ pub(crate) async fn find_server(
     Ok(doc.websocket)
 }
 
+/// Said when talking to the chosen conversation with none chosen.
+pub const NOTHING_SELECTED: &str = "No conversation is chosen to talk to. Choose one in Heimdall, or name it, as in heimdall-cli talk Lobby.";
+
+/// Said when replying with no one heard from yet.
+pub const NO_ONE_HEARD: &str =
+    "No one has talked to you yet since Heimdall connected, so there is no one to reply to.";
+
+/// Where talking that names no conversation goes ([`Command::Talk`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TalkMode {
+    /// The conversation chosen in the program running Heimdall.
+    #[default]
+    Selected,
+    /// The conversation last heard from, so talking answers it; the
+    /// chosen one until someone talks.
+    LastHeard,
+}
+
 /// From the UI to the engine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Command {
@@ -323,6 +342,20 @@ pub enum Command {
     TalkStart(Target),
     /// Stop talking (key or button let go).
     TalkStop,
+    /// Start talking where the [`TalkMode`] says: for a key binding or
+    /// script that names no conversation.
+    Talk,
+    /// Stop talking if a turn is on, else as [`Command::Talk`].
+    TalkToggle,
+    /// Start talking to the conversation last heard from, whatever the
+    /// [`TalkMode`].
+    TalkReply,
+    /// The conversation chosen in the program running Heimdall, where
+    /// [`Command::Talk`] goes in [`TalkMode::Selected`]. A script setting
+    /// it moves the choice in that program too.
+    Select(Option<Target>),
+    /// Where [`Command::Talk`] goes.
+    SetTalkMode(TalkMode),
     /// Add a channel that exists to the list.
     AddChannel(String),
     /// Make a new channel and add it.
@@ -583,6 +616,14 @@ pub enum Event {
         on: bool,
         to: Option<Target>,
         scripted: bool,
+    },
+    /// Where talking that names no conversation goes: the mode, the
+    /// conversation chosen in the program running Heimdall, and the one
+    /// last heard from. Sent when any of them changes.
+    TalkTargets {
+        mode: TalkMode,
+        selected: Option<Target>,
+        last_heard: Option<Target>,
     },
     /// This device is not linked to the account yet. Show `code`, to be
     /// typed on a device the account has ([`Command::LinkDevice`]), or
@@ -1395,6 +1436,11 @@ struct Session<'a, M: Mic, S: Speaker> {
     /// for [`Event::Talking`].
     talk_target: Option<Target>,
     talk_scripted: bool,
+    /// The conversation chosen in the program running Heimdall.
+    selected: Option<Target>,
+    /// The conversation last heard from, for replying.
+    last_heard: Option<Target>,
+    talk_mode: TalkMode,
     my_stream: Option<u32>,
     /// Incoming turns by stream. Echo's and rooms' never share a number:
     /// the server sets `ECHO_STREAM` on Echo's.
@@ -1659,7 +1705,11 @@ impl Kept {
     fn is_setting(command: &Command) -> bool {
         matches!(
             command,
-            Command::SayListeners(_) | Command::HistoryLimits(_) | Command::Solo(_)
+            Command::SayListeners(_)
+                | Command::HistoryLimits(_)
+                | Command::Solo(_)
+                | Command::Select(_)
+                | Command::SetTalkMode(_)
         )
     }
 
@@ -1740,6 +1790,10 @@ fn offline_command<S: Speaker>(
     match command {
         Command::Quit => return Some(LOGGED_OUT.into()),
         ref setting if Kept::is_setting(setting) => kept.keep_setting(setting),
+        Command::Talk | Command::TalkToggle | Command::TalkReply => {
+            speaker.tone(Tone::Busy);
+            events(Event::Say(NOT_CONNECTED.into()));
+        }
         Command::Log(level) => crate::logs::set_level(level),
         Command::TalkStart(to) => {
             speaker.tone(Tone::Busy);
@@ -2394,6 +2448,9 @@ async fn session<M: Mic, S: Speaker>(
         seq: 0,
         talk_to: None,
         talk_target: None,
+        selected: None,
+        last_heard: None,
+        talk_mode: TalkMode::Selected,
         talk_scripted: false,
         my_stream: None,
         streams: HashMap::new(),
@@ -4596,6 +4653,52 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
 
     /// Asks for the floor in `to`; `scripted` when a program connected
     /// through the control socket asked.
+    fn emit_talk_targets(&mut self) {
+        self.emit(Event::TalkTargets {
+            mode: self.talk_mode,
+            selected: self.selected.clone(),
+            last_heard: self.last_heard.clone(),
+        });
+    }
+
+    /// Talks where the [`TalkMode`] says.
+    fn talk(&mut self, scripted: bool) -> Vec<Out> {
+        let to = match self.talk_mode {
+            TalkMode::LastHeard => self.last_heard.clone().or_else(|| self.selected.clone()),
+            TalkMode::Selected => self.selected.clone(),
+        };
+        match to {
+            Some(to) => self.talk_start(to, scripted),
+            None => {
+                self.speaker.tone(Tone::Busy);
+                self.say(NOTHING_SELECTED);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Talks to the conversation last heard from.
+    fn talk_reply(&mut self, scripted: bool) -> Vec<Out> {
+        match self.last_heard.clone() {
+            Some(to) => self.talk_start(to, scripted),
+            None => {
+                self.speaker.tone(Tone::Busy);
+                self.say(NO_ONE_HEARD);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Stops the turn on, or starts one as [`Command::Talk`] does.
+    fn talk_toggle(&mut self, scripted: bool) -> Vec<Out> {
+        if matches!(self.talk, Talk::Requesting | Talk::Talking) {
+            self.release();
+            Vec::new()
+        } else {
+            self.talk(scripted)
+        }
+    }
+
     fn talk_start(&mut self, to: Target, scripted: bool) -> Vec<Out> {
         // Not talking after all: says so, for the press that asked.
         let refuse = |s: &mut Self, why: String| {
@@ -4897,6 +5000,14 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     ) {
         let span = self.new_turn_span(Some(&source));
         let _turn = span.clone().entered();
+        let heard = match &source {
+            Source::Echo => Some(Target::Contact(heimdall_proto::ECHO.into())),
+            Source::Room(id) => self.rooms.get(id).map(|r| r.conversation.clone()),
+        };
+        if heard.is_some() && heard != self.last_heard {
+            self.last_heard = heard;
+            self.emit_talk_targets();
+        }
         self.streams.insert(
             stream,
             Incoming {
@@ -5343,8 +5454,28 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     Vec::new()
                 }
                 Command::TalkStart(to) => self.talk_start(to, true),
+                Command::Talk => self.talk(true),
+                Command::TalkToggle => self.talk_toggle(true),
+                Command::TalkReply => self.talk_reply(true),
                 other => Box::pin(self.command(other)).await?,
             },
+            Command::Talk => self.talk(false),
+            Command::TalkToggle => self.talk_toggle(false),
+            Command::TalkReply => self.talk_reply(false),
+            Command::Select(chosen) => {
+                if self.selected != chosen {
+                    self.selected = chosen;
+                    self.emit_talk_targets();
+                }
+                Vec::new()
+            }
+            Command::SetTalkMode(mode) => {
+                if self.talk_mode != mode {
+                    self.talk_mode = mode;
+                    self.emit_talk_targets();
+                }
+                Vec::new()
+            }
             Command::TalkStop => {
                 self.release();
                 Vec::new()

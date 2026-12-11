@@ -4,16 +4,18 @@
 //! it can be tested anywhere.
 
 use std::collections::HashSet;
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use heimdall_core::commands::{self, Context, Input, Item};
 use heimdall_core::control;
 use heimdall_core::engine::{
-    self, Command, Event, InvitationInfo, LoginLink, Refusal, describe_status, printable,
+    self, Command, Event, InvitationInfo, LoginLink, Refusal, TalkMode, describe_status, printable,
 };
 use heimdall_core::history::{HistoryItem, ItemKind};
 use heimdall_core::links::{self, HeimdallLink};
 use heimdall_core::logs::Level;
+use heimdall_core::talk_latch::{Do, Latch, Mode};
 use heimdall_proto::{AdminRequest, ClientMessage, DeviceInfo, Status, Target, is_echo};
 
 /// Lines kept in the activity log.
@@ -33,7 +35,7 @@ Keys: Tab and Shift+Tab move between the conversation list, the history, the act
 In a list, the Up and Down arrows, Home, End, Page Up and Page Down move. In the conversation list, a letter moves to the next conversation starting with it.
 Enter on a conversation chooses it: talking goes there, and its history is shown.
 Enter on a voice turn in the history plays it; on a message, it starts a reply to that message on the command line (history reply and its number; type your answer after it). Control+O on a reply goes to the message it answers.
-F1 or Control+T starts talking to the chosen conversation; press again to stop. Terminals do not say when a key is let go, so it is a toggle.
+F1 talks to the chosen conversation. In a terminal that says when a key is let go (kitty, foot, WezTerm, Ghostty, Alacritty), hold it to talk and let go to stop; tap it twice quickly to keep talking, and press again to stop. In other terminals, and with Control+T, press to start and again to stop.
 F2 goes to the command line. Up and Down there bring back commands typed before. Enter on an empty command line starts or stops talking, as F1 does.
 Escape stops playback, or closes this help or the settings. F12 shows or hides this help. F9 shows or hides the settings: Up and Down move, and Enter on one puts settings set and its name on the command line, to type its new value.
 F10, Control+Q or Control+C quits.
@@ -425,6 +427,9 @@ pub enum Action {
     },
     /// Log in with a login link pasted.
     LoginLink(LoginLink),
+    /// A quick tap of F1 was let go: call [`Model::tap_over`] after
+    /// the double-tap wait, in case a second tap keeps talking on.
+    TapWait,
     /// Make an account, then log in.
     Signup {
         address: String,
@@ -498,6 +503,12 @@ pub struct Model {
     /// Talking, as the engine last said, and where.
     pub engine_talking: bool,
     pub talk_to: Option<Target>,
+    /// Talking as the engine last told it, for `talk status`.
+    pub talk: commands::TalkState,
+    /// The terminal says when a key is let go (the kitty keyboard
+    /// protocol): F1 is held to talk, and a double tap keeps talking.
+    pub releases: bool,
+    latch: Latch,
     pub connected: bool,
     /// The connection is down and the engine is getting it back. Still
     /// `connected`: commands go to the engine, which says so.
@@ -557,6 +568,9 @@ impl Model {
             talking: false,
             engine_talking: false,
             talk_to: None,
+            talk: commands::TalkState::default(),
+            releases: false,
+            latch: Latch::default(),
             connected: false,
             reconnecting: false,
             ever_connected: false,
@@ -824,6 +838,13 @@ impl Model {
     // --- keys ---------------------------------------------------------------
 
     pub fn key(&mut self, key: KeyEvent) -> Vec<Action> {
+        if key.code == KeyCode::F(1) && self.releases && self.screen == Screen::Main {
+            return match key.kind {
+                KeyEventKind::Press => self.f1_down(),
+                KeyEventKind::Release => self.f1_up(),
+                KeyEventKind::Repeat => Vec::new(),
+            };
+        }
         if key.kind == KeyEventKind::Release {
             return Vec::new();
         }
@@ -1415,17 +1436,66 @@ impl Model {
 
     /// F1: start or stop talking.
     pub fn toggle(&mut self) -> Vec<Action> {
+        self.latch.reset();
         if !self.connected {
             self.say("Not connected. Type account login.");
             return Vec::new();
         }
         if self.talking {
-            // Stopped here at once, so a quick second press is not lost
-            // while the engine's event is on its way.
-            self.talking = false;
-            return vec![Action::Engine(Command::TalkStop)];
+            return self.stop_now();
         }
-        match self.current.clone() {
+        self.start_now()
+    }
+
+    /// Stopped here at once, so a quick second press is not lost while
+    /// the engine's event is on its way.
+    fn stop_now(&mut self) -> Vec<Action> {
+        self.talking = false;
+        vec![Action::Engine(Command::TalkStop)]
+    }
+
+    /// F1 pressed, where the terminal says when it is let go.
+    fn f1_down(&mut self) -> Vec<Action> {
+        if !self.connected {
+            self.say("Not connected. Type account login.");
+            return Vec::new();
+        }
+        match self.latch.down(Mode::Hold, self.talking, Instant::now()) {
+            Do::Start => self.start_now(),
+            Do::Stop => self.stop_now(),
+            Do::Lock => {
+                self.say("Talking stays on. F1 stops.");
+                Vec::new()
+            }
+            Do::Wait | Do::Nothing => Vec::new(),
+        }
+    }
+
+    /// F1 let go.
+    fn f1_up(&mut self) -> Vec<Action> {
+        match self.latch.up(Mode::Hold, Instant::now()) {
+            Do::Stop => self.stop_now(),
+            Do::Wait => vec![Action::TapWait],
+            _ => Vec::new(),
+        }
+    }
+
+    /// The wait for a second tap is over.
+    pub fn tap_over(&mut self) -> Vec<Action> {
+        match self.latch.wait_over() {
+            Do::Stop if self.talking => self.stop_now(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Starts talking: to the chosen conversation, or in reply mode to
+    /// whoever talked last.
+    fn start_now(&mut self) -> Vec<Action> {
+        let to = match self.talk.mode {
+            TalkMode::LastHeard => self.talk.last_heard.clone().or(self.current.clone()),
+            TalkMode::Selected => self.current.clone(),
+        };
+        match to {
             Some(target) => {
                 self.talking = true;
                 vec![Action::Engine(Command::TalkStart(target))]
@@ -1590,6 +1660,12 @@ impl Model {
                 return vec![Action::Engine(Command::TalkStop)];
             }
             Input::Go(target) => return self.choose(target),
+            Input::TalkStatus => {
+                let text = self.talk.describe(self.connected);
+                for line in text.lines() {
+                    self.say(line);
+                }
+            }
             Input::TalkTo(target) => {
                 let mut actions = self.choose(target.clone());
                 if self.connected {
@@ -1731,8 +1807,21 @@ impl Model {
     // --- the engine's events ----------------------------------------------------
 
     pub fn event(&mut self, event: Event) {
+        self.talk.event(&event);
+        // Another program, or a script, chose a conversation: talking
+        // here goes there too.
+        if let Event::TalkTargets {
+            selected: Some(t), ..
+        } = &event
+            && self.current.as_ref() != Some(t)
+            && let Some(i) = self.items.iter().position(|i| &i.target() == t)
+        {
+            self.list.selected = i;
+            self.current = Some(t.clone());
+            self.say(format!("Talking goes to {}.", engine::target_name(t)));
+        }
         match event {
-            Event::DeviceToken(_) | Event::Secured(_) | Event::Linked => {}
+            Event::DeviceToken(_) | Event::Secured(_) | Event::Linked | Event::TalkTargets { .. } => {}
             // The connection is down; the engine has said so, and gets it
             // back by itself. The status line shows it meanwhile.
             Event::Reconnecting => {
@@ -1925,6 +2014,9 @@ impl Model {
             // The engine says these itself.
             Event::Nudged { .. } | Event::Announcement { .. } | Event::Motd(_) | Event::Keep(_) => {}
             Event::Talking { on, to, scripted } => {
+                if !on {
+                    self.latch.reset();
+                }
                 let was = std::mem::replace(&mut self.engine_talking, on);
                 // Our own key press already set it off; otherwise the
                 // engine ended the turn and says why itself.

@@ -226,7 +226,8 @@ installer and the portable zip to `dist\`.
 
 `scripts/install-deps.sh` installs what the build needs with pacman, apt,
 dnf or zypper: GTK 3, ALSA, OpenAL, Speech Dispatcher, OpenSSL, OpenGL,
-clang, cmake, ninja and pkg-config, and Rust if there is none. Then:
+libjpeg, libtiff, Ayatana AppIndicator, clang, cmake, ninja and pkg-config, and Rust if
+there is none. Then:
 
 ```sh
 cargo build --release -p heimdall-gui

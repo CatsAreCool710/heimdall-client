@@ -341,7 +341,7 @@ pub(crate) fn availability_name(a: Availability) -> &'static str {
 
 /// File, Settings: what this computer does.
 pub(crate) fn settings_dialog(app: &Shared) {
-    let (frame, speak, read, say_listeners, control_socket, limits, talk_mode) = {
+    let (frame, speak, read, say_listeners, control_socket, limits, talk_mode, tray, global) = {
         let a = app.borrow();
         (
             a.w.frame,
@@ -351,6 +351,8 @@ pub(crate) fn settings_dialog(app: &Shared) {
             a.control_socket,
             a.history_limits,
             a.talk_mode,
+            a.tray_settings,
+            a.global_key_name(),
         )
     };
     let paged = Paged::new(
@@ -363,6 +365,8 @@ pub(crate) fn settings_dialog(app: &Shared) {
             "History",
             "Scripting",
             "Diagnostics",
+            #[cfg(any(windows, target_os = "linux"))]
+            "Window",
         ],
     );
     paged.command(0, "&Talk key...", app, crate::ID_TALK_KEY);
@@ -376,6 +380,14 @@ pub(crate) fn settings_dialog(app: &Shared) {
         &modes,
         usize::from(talk_mode == crate::talk_key::Mode::Toggle),
     );
+    paged.text(
+        0,
+        &match global {
+            Some(name) => format!("Global talk key: {name}. It talks from any app, with Heimdall in the background too."),
+            None => "No global talk key: the talk key works only in Heimdall's window.".to_string(),
+        },
+    );
+    paged.command(0, "&Global talk key...", app, crate::ID_GLOBAL_KEY);
     let listeners = paged.check(
         0,
         "Say &who can hear when I talk, as in To Testers, 4 can hear",
@@ -448,9 +460,46 @@ pub(crate) fn settings_dialog(app: &Shared) {
     );
     paged.command(5, "Open the log &folder", app, crate::ID_LOG_FOLDER);
 
+    #[cfg(any(windows, target_os = "linux"))]
+    let tray_checks = {
+        paged.text(
+            6,
+            "Heimdall can keep running in the notification area, beside the clock, with its window hidden. Starting Heimdall again, or choosing its icon there, brings the window back; File, Quit closes it.",
+        );
+        (
+            paged.check(
+                6,
+                "&Closing the window (Alt+F4) puts Heimdall in the notification area",
+                tray.close,
+            ),
+            paged.check(
+                6,
+                "&Minimising puts Heimdall in the notification area",
+                tray.minimize,
+            ),
+            paged.check(
+                6,
+                "&Start in the notification area when the login is saved",
+                tray.start,
+            ),
+        )
+    };
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let _ = tray;
     let app = app.clone();
     paged.run(move || {
         let mut a = app.borrow_mut();
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            let wanted = crate::TraySettings {
+                close: tray_checks.0.get_value(),
+                minimize: tray_checks.1.get_value(),
+                start: tray_checks.2.get_value(),
+            };
+            if wanted != a.tray_settings {
+                a.set_tray_settings(wanted);
+            }
+        }
         let wanted_mode = if mode.get_selection() == Some(1) {
             crate::talk_key::Mode::Toggle
         } else {

@@ -33,7 +33,7 @@ build() {
 package_heimdall-desktop() {
     pkgdesc="Privacy-first push-to-talk app: channels and contacts, end-to-end encrypted, screen reader friendly"
     depends=('gtk3' 'alsa-lib' 'speech-dispatcher' 'openssl' 'sdl3' 'mesa' 'glu' 'libsm'
-             'libice' 'gcc-libs' 'glibc')
+             'libice' 'libjpeg-turbo' 'libtiff' 'libayatana-appindicator' 'gcc-libs' 'glibc')
     optdepends=('heimdall-cli: terminal clients, a background service and scripting from a shell'
                 'openal: sound through PipeWire or PulseAudio'
                 'orca: screen reader'

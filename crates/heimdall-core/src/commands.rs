@@ -1,7 +1,7 @@
 //! What the user types in a terminal client, turned into what to do: the
 //! line client, its one-shot commands and the terminal UI share it.
 
-use crate::engine::{Command, InvitationInfo, Moderate, describe_status};
+use crate::engine::{Command, Event, InvitationInfo, Moderate, TalkMode, describe_status};
 use heimdall_proto::{
     AdminRequest, ChannelInfo, ClientMessage, ContactInfo, DeviceInfo, InviteInfo, InviteRequest,
     Retention, SecurityEvent, SecurityRequest, SignupMode, Status, Target, is_echo,
@@ -121,8 +121,65 @@ pub enum Input {
     PasteLink,
     Login,
     Quit,
+    /// Say whether talking is on, and where talking goes (`talk status`).
+    TalkStatus,
     /// Something to tell the user instead.
     Say(String),
+}
+
+/// Talking as the engine last told it: for `talk status`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TalkState {
+    /// The conversation of the turn on, if one is.
+    pub talking_to: Option<Target>,
+    pub mode: TalkMode,
+    pub selected: Option<Target>,
+    pub last_heard: Option<Target>,
+}
+
+impl TalkState {
+    /// Takes in what an engine event says about talking.
+    pub fn event(&mut self, event: &Event) {
+        match event {
+            Event::Talking { on, to, .. } => {
+                self.talking_to = if *on { to.clone() } else { None };
+            }
+            Event::TalkTargets {
+                mode,
+                selected,
+                last_heard,
+            } => {
+                self.mode = *mode;
+                self.selected = selected.clone();
+                self.last_heard = last_heard.clone();
+            }
+            Event::Reconnecting | Event::Closed(_) => self.talking_to = None,
+            _ => {}
+        }
+    }
+
+    /// One line each, `name: value`, for people and scripts alike.
+    pub fn describe(&self, connected: bool) -> String {
+        let name = |t: &Option<Target>| {
+            t.as_ref().map_or("none".to_string(), |t| {
+                crate::engine::target_name(t).to_string()
+            })
+        };
+        format!(
+            "connected: {}\ntalking: {}\nmode: {}\nselected: {}\nlast heard: {}",
+            if connected { "yes" } else { "no" },
+            self.talking_to
+                .as_ref()
+                .map_or("no".to_string(), |t| crate::engine::target_name(t)
+                    .to_string()),
+            match self.mode {
+                TalkMode::Selected => "selected",
+                TalkMode::LastHeard => "reply",
+            },
+            name(&self.selected),
+            name(&self.last_heard),
+        )
+    }
 }
 
 /// Which item of the history `history reply` and `history original` mean.
@@ -335,6 +392,7 @@ pub struct Context<'a> {
 
 pub const HELP: &str = "\
 Talking: F1, or Enter on an empty line, starts talking to the chosen conversation; press again to stop. stop also stops.
+  talk NAME talks to a conversation; talk to NAME if it is called on, off or the like. talk on starts talking where talking goes; talk off stops; talk toggle does either. talk reply talks to whoever talked last. talk mode reply makes talking go to whoever talked last, talk mode selected to the chosen conversation. talk status says whether you are talking and where talking goes.
 Everyday: list (or l) numbers the conversations; go NAME or go NUMBER chooses one, and a name can be shortened. msg TEXT writes to the chosen conversation, msg NAME: TEXT to another. nudge [NAME] gets a contact's attention, or a channel's admins'.
   play [NAME] plays missed turns; play again repeats the last; play stop stops; missed says where turns wait. solo [NAME] hears only that conversation; solo off hears them all. status available, away, busy or invisible, and a message if you like. Invisible shows you offline to your contacts; the server still knows you are connected, and members of your conversations still see you in them.
 Commands come in groups: channel, contact, history, account, server, sounds, settings. Each acts on the chosen conversation unless you name one.
@@ -459,10 +517,35 @@ fn command(group: &str, word: &str, rest: &str, ctx: &Context) -> Input {
     };
     let need = |what: &str| Input::Say(format!("Type {shown} followed by {what}."));
     match word {
-        "talk" | "t" if !rest.is_empty() => match find(rest, ctx.items) {
-            Ok(item) => Input::TalkTo(item.target()),
-            Err(e) => Input::Say(e),
-        },
+        "talk" | "t" if !rest.is_empty() => {
+            let (sub, more) = split_word(rest);
+            match sub.as_str() {
+                "on" | "start" if more.is_empty() => Input::Engine(Command::Talk),
+                "off" | "stop" if more.is_empty() => Input::Stop,
+                "toggle" if more.is_empty() => Input::Engine(Command::TalkToggle),
+                "reply" if more.is_empty() => Input::Engine(Command::TalkReply),
+                "status" if more.is_empty() => Input::TalkStatus,
+                "mode" => match more.to_lowercase().as_str() {
+                    "" => Input::TalkStatus,
+                    "selected" | "chosen" => Input::Engine(Command::SetTalkMode(TalkMode::Selected)),
+                    "reply" | "last" | "last-heard" => {
+                        Input::Engine(Command::SetTalkMode(TalkMode::LastHeard))
+                    }
+                    _ => Input::Say(
+                        "Type talk mode selected, to talk to the chosen conversation, or talk mode reply, to talk to whoever talked last."
+                            .into(),
+                    ),
+                },
+                "to" if !more.is_empty() => match find(more, ctx.items) {
+                    Ok(item) => Input::TalkTo(item.target()),
+                    Err(e) => Input::Say(e),
+                },
+                _ => match find(rest, ctx.items) {
+                    Ok(item) => Input::TalkTo(item.target()),
+                    Err(e) => Input::Say(e),
+                },
+            }
+        }
         "" | "talk" | "t" => Input::Toggle,
         "stop" | "s" => Input::Stop,
         "list" | "l" | "ls" => Input::List,
@@ -1373,6 +1456,57 @@ mod tests {
         assert!(matches!(run("", None), Input::Toggle));
         assert!(matches!(run("  talk ", None), Input::Toggle));
         assert!(matches!(run("stop", None), Input::Stop));
+    }
+
+    #[test]
+    fn talk_subcommands() {
+        assert!(matches!(run("talk on", None), Input::Engine(Command::Talk)));
+        assert!(matches!(run("talk off", None), Input::Stop));
+        assert!(matches!(
+            run("talk toggle", None),
+            Input::Engine(Command::TalkToggle)
+        ));
+        assert!(matches!(
+            run("talk reply", None),
+            Input::Engine(Command::TalkReply)
+        ));
+        assert!(matches!(run("talk status", None), Input::TalkStatus));
+        assert!(matches!(
+            run("talk mode reply", None),
+            Input::Engine(Command::SetTalkMode(TalkMode::LastHeard))
+        ));
+        assert!(matches!(
+            run("talk mode selected", None),
+            Input::Engine(Command::SetTalkMode(TalkMode::Selected))
+        ));
+        assert!(matches!(run("talk mode sideways", None), Input::Say(_)));
+        assert!(
+            matches!(run("talk lobby", None), Input::TalkTo(Target::Channel(n)) if n == "Lobby")
+        );
+        assert!(
+            matches!(run("talk to lobby", None), Input::TalkTo(Target::Channel(n)) if n == "Lobby")
+        );
+    }
+
+    #[test]
+    fn talk_status_lines() {
+        let mut t = TalkState::default();
+        t.event(&Event::TalkTargets {
+            mode: TalkMode::LastHeard,
+            selected: Some(Target::Channel("Lobby".into())),
+            last_heard: Some(Target::Contact("kim@example.org".into())),
+        });
+        t.event(&Event::Talking {
+            on: true,
+            to: Some(Target::Channel("Lobby".into())),
+            scripted: false,
+        });
+        assert_eq!(
+            t.describe(true),
+            "connected: yes\ntalking: Lobby\nmode: reply\nselected: Lobby\nlast heard: kim@example.org"
+        );
+        t.event(&Event::Reconnecting);
+        assert!(t.describe(false).contains("talking: no"));
     }
 
     #[test]

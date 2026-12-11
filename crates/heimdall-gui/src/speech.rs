@@ -28,8 +28,12 @@ impl Speech {
     }
 
     /// Whether a screen reader is running, to pick the default for
-    /// speaking events. Only Windows can tell; elsewhere this is false.
+    /// speaking events: on Windows as Tolk finds one, on Linux whether
+    /// Orca is running. Elsewhere this is false.
     pub fn screen_reader_running() -> bool {
+        if cfg!(target_os = "linux") {
+            return orca_running();
+        }
         Tts::screen_reader_available()
     }
 
@@ -66,4 +70,25 @@ impl Speech {
             wxdragon::app::wake_up_idle();
         });
     }
+}
+
+/// Whether Orca, the Linux screen reader, is running: a process named
+/// `orca` (Orca is a Python program, so its name is also looked for on
+/// the command line).
+fn orca_running() -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let dir = entry.path();
+        let named = |file: &str| {
+            std::fs::read(dir.join(file)).is_ok_and(|bytes| {
+                bytes
+                    .split(|b| *b == 0 || *b == b'\n')
+                    .take(3)
+                    .any(|part| part == b"orca" || part.ends_with(b"/orca"))
+            })
+        };
+        named("comm") || named("cmdline")
+    })
 }

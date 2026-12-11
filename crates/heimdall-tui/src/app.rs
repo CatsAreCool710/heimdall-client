@@ -8,14 +8,19 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
-use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
+use crossterm::event::{
+    DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use crossterm::execute;
 use heimdall_core::control::{self, Hub, Remote};
 use heimdall_core::engine::{self, Command, CommandSender, Event, Handle, Login, Refusal, Secret};
 use heimdall_core::oauth::{self, DeviceLogin};
+use heimdall_core::talk_latch::DOUBLE_TAP;
 use heimdall_core::terminal::Saved;
 use heimdall_core::{links, logs, sounds};
 use heimdall_proto::ClientMessage;
+use heimdall_proto::Target;
 
 use crate::model::{Action, LoginField, LoginMode, Model, Screen};
 use crate::view;
@@ -61,6 +66,8 @@ enum Msg {
     Paste(String),
     /// The terminal changed size.
     Redraw,
+    /// The wait for a second tap of F1 is over.
+    TapOver,
     /// An event from the engine, or the program running it, tagged with
     /// the session it belongs to. Boxed: an event is far bigger than a key.
     Engine(u64, Box<Event>),
@@ -145,6 +152,9 @@ struct App {
     browser_try: u64,
     browser: Option<Arc<AtomicBool>>,
     done: bool,
+    /// The conversation last told to the engine as chosen, where talk
+    /// commands that name none go; `None` before this engine was told.
+    told_selected: Option<Option<Target>>,
 }
 
 pub fn main() -> ExitCode {
@@ -176,6 +186,19 @@ pub fn main() -> ExitCode {
         }
     };
     let _ = execute!(stdout(), EnableBracketedPaste);
+    // Terminals that speak the kitty keyboard protocol say when a key is
+    // let go: F1 is then held to talk, as in the desktop app.
+    let releases = matches!(
+        crossterm::terminal::supports_keyboard_enhancement(),
+        Ok(true)
+    ) && execute!(
+        stdout(),
+        PushKeyboardEnhancementFlags(
+            KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+        )
+    )
+    .is_ok();
     let (tx, rx) = mpsc::channel();
     {
         // Keys on a thread of their own, so the loop below waits on one
@@ -210,8 +233,10 @@ pub fn main() -> ExitCode {
         browser_try: 0,
         browser: None,
         done: false,
+        told_selected: None,
     };
     app.model.settings = Saved::load().settings();
+    app.model.releases = releases;
     app.start();
     for problem in problems {
         app.model.say(problem);
@@ -237,6 +262,9 @@ pub fn main() -> ExitCode {
         }
     }
     app.finish(&rx);
+    if releases {
+        let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
+    }
     let _ = execute!(stdout(), DisableBracketedPaste);
     ratatui::restore();
     match result {
@@ -409,6 +437,34 @@ impl App {
     }
 
     fn handle(&mut self, msg: Msg) {
+        let typed = matches!(msg, Msg::Key(_) | Msg::Paste(_));
+        self.handle_msg(msg);
+        self.tell_selected(typed);
+    }
+
+    /// Tells the engine the conversation chosen here, if it changed. The
+    /// engine run here is told any change; one in another program only
+    /// what is chosen by a key here, so attaching does not move its
+    /// choice.
+    fn tell_selected(&mut self, typed: bool) {
+        let now = self.model.current.clone();
+        if self.told_selected.as_ref() == Some(&now) {
+            return;
+        }
+        match &self.link {
+            Link::Hosted(_) if self.model.connected => {}
+            Link::Attached(_) if typed => {}
+            Link::Attached(_) => {
+                self.told_selected = Some(now);
+                return;
+            }
+            _ => return,
+        }
+        self.told_selected = Some(now.clone());
+        self.send(Command::Select(now));
+    }
+
+    fn handle_msg(&mut self, msg: Msg) {
         let actions = match msg {
             Msg::Key(key) => self.model.key(key),
             Msg::Paste(text) => {
@@ -416,6 +472,7 @@ impl App {
                 Vec::new()
             }
             Msg::Redraw => Vec::new(),
+            Msg::TapOver => self.model.tap_over(),
             Msg::Engine(session, event) => {
                 if session == self.session {
                     self.engine_event(*event);
@@ -466,6 +523,10 @@ impl App {
     }
 
     fn engine_event(&mut self, event: Event) {
+        // A new session starts with nothing chosen.
+        if matches!(event, Event::Connected { resumed: false, .. }) {
+            self.told_selected = None;
+        }
         let remember = self.remember();
         if let Link::Hosted(hosted) = &mut self.link {
             match &event {
@@ -552,6 +613,13 @@ impl App {
     fn act(&mut self, action: Action) {
         match action {
             Action::Engine(command) => self.send(command),
+            Action::TapWait => {
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(DOUBLE_TAP);
+                    let _ = tx.send(Msg::TapOver);
+                });
+            }
             Action::Login {
                 address,
                 password: None,

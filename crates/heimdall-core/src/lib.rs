@@ -17,6 +17,7 @@ pub mod report;
 pub mod secret;
 pub mod settings;
 pub mod sounds;
+pub mod talk_latch;
 pub mod terminal;
 pub mod transport;
 

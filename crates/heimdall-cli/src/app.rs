@@ -231,6 +231,21 @@ pub(crate) struct State {
     /// The account's own display name and status, as the engine last said.
     pub(crate) display_name: String,
     pub(crate) status: heimdall_proto::Status,
+    /// Talking as the engine last told it, for `talk status`.
+    pub(crate) talk: commands::TalkState,
+    /// The conversation last told to the engine as chosen; `None` before
+    /// this engine was told anything.
+    pub(crate) told_selected: Option<Option<Target>>,
+}
+
+/// The conversation chosen here, to tell the engine, if it changed since
+/// it was last told.
+pub(crate) fn selection_to_tell(s: &mut State) -> Option<Command> {
+    if !s.connected || s.told_selected.as_ref() == Some(&s.current) {
+        return None;
+    }
+    s.told_selected = Some(s.current.clone());
+    Some(Command::Select(s.current.clone()))
 }
 
 /// Answers a `settings` line: lists, reads or changes a setting. The
@@ -463,6 +478,14 @@ fn not_connected(s: &State) -> &'static str {
         "The Heimdall running here is not connected to its server now."
     } else {
         "Not connected. Type account login."
+    }
+}
+
+/// Tells the engine the conversation chosen here, if it changed.
+fn tell_selected(state: &Mutex<State>, engine: &Engine) {
+    let tell = selection_to_tell(&mut state.lock());
+    if let Some(command) = tell {
+        send(engine, command);
     }
 }
 
@@ -1085,6 +1108,13 @@ fn hosted(
                     _ => None,
                 };
                 on_event(event, &typed, &state, &printer, &closed_tx);
+                // The engine run here talks where this terminal chose.
+                let tell = selection_to_tell(&mut state.lock());
+                if let Some(command) = tell
+                    && let Some(s) = sender.lock().as_ref()
+                {
+                    s.send(command);
+                }
                 if ready == Some(Ready::In) {
                     // The channel from a link given before logging in.
                     let join = join_after.lock().take();
@@ -1263,6 +1293,12 @@ fn attached(
         control::connect(move |event| {
             let connected = matches!(event, Event::Connected { .. });
             on_event(event, "", &state, &printer, &closed_tx);
+            // Working another Heimdall: its choice stands until one is
+            // made here.
+            {
+                let mut s = state.lock();
+                s.told_selected = Some(s.current.clone());
+            }
             if connected {
                 let _ = ready_tx.send(());
             }
@@ -1399,7 +1435,12 @@ fn input_loop(
                     s.current = Some(target);
                     s.talking = false;
                 }
+                tell_selected(&state, &engine);
                 toggle(&state, &engine, printer);
+            }
+            Input::TalkStatus => {
+                let s = state.lock();
+                out!("{}", printable(&s.talk.describe(s.connected)));
             }
             Input::Stop => {
                 state.lock().talking = false;
@@ -1411,6 +1452,7 @@ fn input_loop(
                     printable(engine::target_name(&target))
                 );
                 state.lock().current = Some(target);
+                tell_selected(&state, &engine);
             }
             Input::List => list(&state.lock()),
             Input::Help => {
@@ -1887,7 +1929,31 @@ pub(crate) fn on_event(
     closed: &mpsc::Sender<()>,
 ) {
     let say = |text: String| print(printer, text);
+    {
+        let mut s = state.lock();
+        s.talk.event(&event);
+        if matches!(event, Event::Connected { resumed: false, .. }) {
+            s.told_selected = None;
+        }
+        // Another program, or a script, chose a conversation: this
+        // terminal follows, so talking here goes there too.
+        if let Event::TalkTargets {
+            selected: Some(t), ..
+        } = &event
+            && s.current.as_ref() != Some(t)
+            && s.items.iter().any(|i| &i.target() == t)
+        {
+            s.current = Some(t.clone());
+            s.told_selected = Some(Some(t.clone()));
+            drop(s);
+            say(format!(
+                "Talking goes to {}.",
+                printable(engine::target_name(t))
+            ));
+        }
+    }
     match event {
+        Event::TalkTargets { .. } => {}
         Event::DeviceToken(token) => state.lock().new_token = Some(token),
         // The connection is down; the engine has said so, and gets it
         // back by itself. Commands still go to it: it refuses out loud

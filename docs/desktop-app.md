@@ -123,6 +123,22 @@ A right-click acts on the row that is selected, so select the row first.
   after you let go; it says "Talking stays on", and the next press stops.
   In File, Settings, Talking, "When the talk key is pressed" can instead
   make it press to start and press again to stop.
+- **The global talk key**, if you choose one in File, Settings, Talking,
+  talks to the selected conversation from any app, even with Heimdall in
+  the background or in the notification area. There is none at first.
+  It works as the talk key does, double tap and press-to-start included.
+  It needs Control, Alt or both with the key, as in Control+Alt+T, or one
+  of F13 to F24, Pause or Scroll Lock alone, since every other app stops
+  getting it. Under Wayland, where apps may not watch keys, your desktop
+  sets it instead, through its global shortcuts portal (KDE Plasma,
+  GNOME 48 and later, Hyprland and others): Settings, Talking, Global
+  talk key, Set in the desktop asks it for the key. Where the desktop has
+  no such portal, bind keys to `heimdall-cli talk on` and `talk off`; see
+  [talking with your desktop's keys](terminal-client.md#talking-with-your-desktops-keys).
+- **Ctrl+R** (Talk, Reply) talks to whoever talked to you last; again
+  stops. **Talk, Reply mode** makes the talk key, the global talk key and
+  Ctrl+T talk to whoever talked last too, or to the selected
+  conversation until someone has.
 - **Ctrl+T**, the Talk button or Talk, Talk or stop talking starts
   talking; the same again stops.
 - While you talk, the right part of the status bar says "Talking to" and
@@ -135,7 +151,29 @@ A right-click acts on the row that is selected, so select the row first.
 - Talking stops by itself, and says so, when the window loses focus
   (switching to another window, minimising, a dialog opening). A held
   talk key's turn also stops when a menu opens. The microphone is never
-  left on behind your back.
+  left on behind your back. A turn the global talk key started is the
+  exception: it is meant for when you are in another app, and goes on
+  until you let go, or press it again after a double tap.
+
+### The notification area
+
+Heimdall can keep running in the notification area (the system tray,
+beside the clock on Windows; on Linux, the panel's status icons, through
+Ayatana AppIndicator), with its window hidden, so it stays logged in and
+plays incoming turns. In File, Settings, Window:
+
+- "Closing the window (Alt+F4) puts Heimdall in the notification area".
+  File, Quit (Ctrl+Q) still quits.
+- "Minimising puts Heimdall in the notification area".
+- "Start in the notification area when the login is saved": Heimdall
+  logs in by itself and stays out of the way.
+
+All are off at first. Going there says so. To bring the window back,
+start Heimdall again (from the Start menu or a shortcut), or use its
+icon's menu: Show Heimdall, Talk or stop talking, and Quit. On Windows,
+Windows+B moves to the notification area; Enter on Heimdall's icon shows
+the window, and the Applications key opens its menu. On Linux the icon
+has only the menu.
 - In a channel, an admin who talks while someone else is talking takes
   the floor.
 
@@ -225,7 +263,7 @@ lists them.
 |------|----------|--------------|
 | Account... | | Your display name, status, invitations, security, keys and devices. See [the Account dialog](#the-account-dialog). |
 | Settings... | Ctrl+, | What this computer does. See [the Settings dialog](#the-settings-dialog). |
-| Speak announcements | Ctrl+Shift+S | A tick box: whether announcements go through your screen reader. On at first when a screen reader is running. |
+| Speak announcements | Ctrl+Shift+S | A tick box: whether announcements are spoken: through your screen reader on Windows, through Speech Dispatcher on Linux. On at first when a screen reader is running (on Linux, Orca). |
 | Paste a link | Ctrl+Shift+K | Opens the Heimdall link on the clipboard: a channel link adds the channel, a login link logs in after asking, an invitation is for a new account. |
 | Link a device... | Ctrl+Shift+L | Gives a new device your account's keys, with the code it shows. See [keys and devices](keys-and-devices.md). |
 | Log out | Ctrl+L | Logs out. If this computer stays logged in, it asks first: logging out then also deletes this computer's encryption keys and history for the account, so using the account here again needs another of your devices or your recovery key. |
@@ -235,7 +273,9 @@ lists them.
 
 | Item | Shortcut | What it does |
 |------|----------|--------------|
-| Talk or stop talking | Ctrl+T | Talks to the selected conversation. |
+| Talk or stop talking | Ctrl+T | Talks to the selected conversation, or in reply mode to whoever talked last. |
+| Reply: talk to whoever talked last | Ctrl+R | Talks to the conversation you last heard; again stops. |
+| Reply mode | | A tick box: the talk keys talk to whoever talked last. Off at first. |
 | Select Echo test | Ctrl+E | Selects Echo, which plays back what you say. |
 | Solo: hear only the selected conversation | Ctrl+Shift+O | A tick box. While on, only that conversation is heard and only its messages are read out; the rest count as missed. |
 | Write a message... | Ctrl+M | |
@@ -383,18 +423,25 @@ the Account dialog.
 
 | Category | What is in it |
 |----------|---------------|
-| Talking | Talk key; when the talk key is pressed: hold to talk with a double tap to keep talking, or press to start and stop; "Say who can hear when I talk". |
+| Talking | Talk key; the global talk key (none at first); when the talk key is pressed: hold to talk with a double tap to keep talking, or press to start and stop; "Say who can hear when I talk". |
 | Speech | "Speak announcements through the screen reader"; "Read messages out as they come". |
 | Sounds | The sound pack. See [sounds](sounds.md). |
 | History | Most messages per conversation (10,000 at first), most voice turns per conversation (1,000), most space in all (200 megabytes); Clear all history. |
 | Scripting | "Let scripts and other programs control Heimdall". See [scripting](scripting.md). |
 | Diagnostics | The diagnostic log: off, normal, detailed, or "Everything (trace), until Heimdall next starts"; Open the log folder. |
+| Window | Closing, minimising or starting puts Heimdall in [the notification area](#the-notification-area). Windows and Linux. |
 
 **Talk key** asks you to press the key you want. Keys that a screen
 reader or moving around needs are turned down, with the reason: Insert,
 Caps Lock, Tab, Enter, Space, Escape, the arrows, Home, End, Page Up,
 Page Down, letters and digits, F1, F10, lock keys and modifier keys on
 their own. Escape cancels.
+
+**Global talk key** asks the same way, for a key with Control, Alt or
+both (Shift may be added), or F13 to F24, Pause or Scroll Lock alone.
+Insert and Caps Lock are turned down, and so is a key alone that typing
+needs. "No global key" takes it away; Escape keeps what there was. A key
+another app has taken already is said to be in use.
 
 ## Verifying a contact
 

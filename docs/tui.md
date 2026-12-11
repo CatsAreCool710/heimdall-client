@@ -105,7 +105,8 @@ reverse. The screen is redrawn only when a key or an event comes.
 | Enter, on a voice turn in the history | Plays it. |
 | Enter, on a message in the history | Starts a reply to that message: the command line gets `history reply` and the message's number, and you type your answer after it. |
 | Control+O, on a reply in the history | Goes to the message it answers. If the history shown does not have it, the activity log says what is known of it. |
-| F1 or Control+T | Starts talking to the chosen conversation; press again to stop. Terminals do not say when a key is let go, so it is a toggle. |
+| F1 | In a terminal that says when a key is let go (one with the kitty keyboard protocol, such as kitty, foot, WezTerm, Ghostty or Alacritty): hold to talk to the chosen conversation, and let go to stop. Tap it twice quickly (let go and pressed again within 200 milliseconds) to keep talking after you let go; it says "Talking stays on", and the next press stops. In other terminals, it starts talking, and pressing again stops. |
+| Control+T | Starts talking; pressing again stops, in any terminal. |
 | F2 | Goes to the command line. |
 | Up, Down, on the command line | Bring back commands typed before. |
 | Enter, on an empty command line | Starts or stops talking, as F1 does. |
