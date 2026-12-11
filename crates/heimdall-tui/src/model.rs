@@ -1717,6 +1717,12 @@ impl Model {
             Input::Sounds(arg) => return vec![Action::Sounds(arg)],
             Input::Settings(ask) => return self.settings_ask(ask),
             Input::Reply { item, text } => return self.reply(item, text),
+            Input::React { item, emoji } => {
+                match commands::reaction(self.history_of.clone(), item.of(&self.history), &emoji) {
+                    Ok(command) => return self.engine_command(command),
+                    Err(e) => self.say(e),
+                }
+            }
             Input::Original(item) => match item.of(&self.history).map(|i| i.id) {
                 Ok(id) => {
                     if let Some(at) = self.history.iter().position(|i| i.id == id) {
@@ -2332,6 +2338,7 @@ mod tests {
             own: false,
             kind: ItemKind::Text { text: text.into() },
             reply: None,
+            reactions: Vec::new(),
         }
     }
 

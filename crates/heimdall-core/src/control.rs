@@ -109,6 +109,7 @@ pub fn allowed(command: &Command) -> bool {
             | Command::StopPlaying
             | Command::MarkHeard { .. }
             | Command::DeleteItem { .. }
+            | Command::React { .. }
             | Command::ClearHistory(_)
             | Command::SetRetention(..)
             | Command::HistoryLimits(_)

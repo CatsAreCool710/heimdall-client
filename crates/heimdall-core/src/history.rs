@@ -151,6 +151,27 @@ pub fn excerpt(text: &str) -> String {
     short
 }
 
+/// Longest reaction, in characters: an emoji or a short word.
+pub const MAX_REACTION_CHARS: usize = 32;
+
+/// Most different reactions one person keeps on one item.
+pub const MAX_REACTIONS_EACH: usize = 10;
+
+/// One person's reaction to an item.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Reaction {
+    /// Who reacted: their address.
+    pub from: String,
+    /// Who reacted, as the user knows them ("You" for one's own). Filled
+    /// in by the engine.
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub own: bool,
+    /// The emoji, or a short word.
+    pub emoji: String,
+}
+
 /// One item of a conversation's history.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HistoryItem {
@@ -172,9 +193,39 @@ pub struct HistoryItem {
     /// For a message that answers another: which, and what is known of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<Reply>,
+    /// Reactions to it, in the order they came.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<Reaction>,
 }
 
 impl HistoryItem {
+    /// The reactions, said in a sentence: "Reactions: 👍 from Sam and
+    /// You; ❤️ from Kim". `None` for none.
+    pub fn reactions_words(&self) -> Option<String> {
+        let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+        for r in &self.reactions {
+            match groups.iter_mut().find(|(e, _)| *e == r.emoji) {
+                Some((_, names)) => names.push(&r.name),
+                None => groups.push((&r.emoji, vec![&r.name])),
+            }
+        }
+        if groups.is_empty() {
+            return None;
+        }
+        let parts: Vec<String> = groups
+            .into_iter()
+            .map(|(emoji, names)| format!("{emoji} from {}", and_list(&names)))
+            .collect();
+        Some(format!("Reactions: {}", parts.join("; ")))
+    }
+
+    /// Whether `from` reacted with `emoji`.
+    pub fn has_reaction(&self, from: &str, emoji: &str) -> bool {
+        self.reactions
+            .iter()
+            .any(|r| r.from == from && r.emoji == emoji)
+    }
+
     pub fn is_missed(&self) -> bool {
         matches!(self.kind, ItemKind::Voice { heard: false, .. })
     }
@@ -210,8 +261,17 @@ impl HistoryItem {
 
     /// How it reads in a list: "Kim, 14:02: on my way", "Kim, 14:02,
     /// replying to Sam, "where are you": on my way", or "Kim, 14:02,
-    /// voice, 8 seconds, missed".
+    /// voice, 8 seconds, missed"; then its reactions, if any: "Kim,
+    /// 14:02: on my way. Reactions: 👍 from Sam".
     pub fn line(&self) -> String {
+        let line = self.bare_line();
+        match self.reactions_words() {
+            Some(reactions) => format!("{line}. {reactions}"),
+            None => line,
+        }
+    }
+
+    fn bare_line(&self) -> String {
         let when = when(self.at);
         match &self.kind {
             ItemKind::Text { text } => match &self.reply {
@@ -425,6 +485,15 @@ fn unix_now() -> i64 {
 /// Runs a database call from code that is not async, as the key store does.
 fn block<F: std::future::Future>(task: F) -> F::Output {
     tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(task))
+}
+
+/// "Sam", "Sam and You", "Kim, Sam and You".
+fn and_list(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
 }
 
 fn codec() -> LengthDelimitedCodec {
@@ -728,6 +797,7 @@ impl History {
                 downloaded: body.is_some(),
             }
         };
+        let reactions = self.open_reactions(&room, &uid, row.get("reactions"));
         Some(HistoryItem {
             id: row.get("id"),
             room,
@@ -743,10 +813,80 @@ impl History {
                 uid,
                 original: Original::Unknown,
             }),
+            reactions,
         })
     }
 
-    const COLUMNS: &str = "id, room, seq, uid, at, kind, own, who, body, millis, heard, reply";
+    const COLUMNS: &str =
+        "id, room, seq, uid, at, kind, own, who, body, millis, heard, reply, reactions";
+
+    /// An item's reactions as kept: who and what, sealed together.
+    fn open_reactions(&self, room: &str, uid: &str, sealed: Option<Vec<u8>>) -> Vec<Reaction> {
+        sealed
+            .and_then(|s| self.open_sealed(&aad(room, uid, "reactions"), &s))
+            .and_then(|plain| serde_json::from_slice::<Vec<(String, String)>>(&plain).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(from, emoji)| Reaction {
+                from,
+                name: String::new(),
+                own: false,
+                emoji,
+            })
+            .collect()
+    }
+
+    /// Adds `from`'s reaction `emoji` to the item `uid` (`on`), or takes
+    /// it away. Returns the item if it changed; `None` if it is not kept
+    /// here, or nothing changed.
+    pub fn react(
+        &mut self,
+        room: &str,
+        uid: &str,
+        from: &str,
+        emoji: &str,
+        on: bool,
+    ) -> anyhow::Result<Option<HistoryItem>> {
+        let row: Option<(i64, Option<Vec<u8>>)> = block(
+            sqlx::query_as("SELECT id, reactions FROM items WHERE room = ? AND uid = ?")
+                .bind(room)
+                .bind(uid)
+                .fetch_optional(&mut self.conn),
+        )?;
+        let Some((id, sealed)) = row else {
+            return Ok(None);
+        };
+        let mut pairs: Vec<(String, String)> = self
+            .open_reactions(room, uid, sealed)
+            .into_iter()
+            .map(|r| (r.from, r.emoji))
+            .collect();
+        let had = pairs.iter().position(|(f, e)| f == from && e == emoji);
+        match (on, had) {
+            (true, None) => {
+                if pairs.iter().filter(|(f, _)| f == from).count() >= MAX_REACTIONS_EACH {
+                    return Ok(None);
+                }
+                pairs.push((from.to_string(), emoji.to_string()));
+            }
+            (false, Some(at)) => {
+                pairs.remove(at);
+            }
+            _ => return Ok(None),
+        }
+        let sealed = if pairs.is_empty() {
+            None
+        } else {
+            Some(self.seal(&aad(room, uid, "reactions"), &serde_json::to_vec(&pairs)?)?)
+        };
+        block(
+            sqlx::query("UPDATE items SET reactions = ? WHERE id = ?")
+                .bind(sealed)
+                .bind(id)
+                .execute(&mut self.conn),
+        )?;
+        self.item(id)
+    }
 
     /// Fills in what a reply answers, as far as this device has it: the
     /// message itself, that it was deleted, or nothing.
@@ -1106,15 +1246,15 @@ impl History {
     /// The work of [`History::move_room`], inside its transaction: a few
     /// hundred items at a time, so a long history is never all in memory.
     fn move_items(&mut self, from: &str, to: &str) -> anyhow::Result<()> {
-        // Id, uid, sealed sender and sealed body.
-        type Row = (i64, String, Vec<u8>, Option<Vec<u8>>);
+        // Id, uid, sealed sender, sealed body and sealed reactions.
+        type Row = (i64, String, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
         const BATCH: i64 = 200;
         let welcome = self.welcome(from)?;
         let mut after = i64::MIN;
         loop {
             let rows: Vec<Row> = block(
                 sqlx::query_as(
-                    "SELECT id, uid, who, body FROM items WHERE room = ? AND id > ? ORDER BY id LIMIT ?",
+                    "SELECT id, uid, who, body, reactions FROM items WHERE room = ? AND id > ? ORDER BY id LIMIT ?",
                 )
                 .bind(from)
                 .bind(after)
@@ -1125,7 +1265,7 @@ impl History {
                 break;
             };
             after = last;
-            for (id, uid, who, body) in rows {
+            for (id, uid, who, body, reactions) in rows {
                 let Some(body) = body else { continue };
                 let (Some(who), Some(body)) = (
                     self.open_sealed(&aad(from, &uid, "who"), &who),
@@ -1135,13 +1275,20 @@ impl History {
                 };
                 let who = self.seal(&aad(to, &uid, "who"), &who)?;
                 let body = self.seal(&aad(to, &uid, "body"), &body)?;
+                let reactions = match reactions
+                    .and_then(|r| self.open_sealed(&aad(from, &uid, "reactions"), &r))
+                {
+                    Some(plain) => Some(self.seal(&aad(to, &uid, "reactions"), &plain)?),
+                    None => None,
+                };
                 block(
                     sqlx::query(
-                        "UPDATE OR IGNORE items SET room = ?, seq = 0, epoch = 0, who = ?, body = ? WHERE id = ?",
+                        "UPDATE OR IGNORE items SET room = ?, seq = 0, epoch = 0, who = ?, body = ?, reactions = ? WHERE id = ?",
                     )
                     .bind(to)
                     .bind(who)
                     .bind(body)
+                    .bind(reactions)
                     .bind(id)
                     .execute(&mut self.conn),
                 )?;
@@ -1635,6 +1782,67 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(h.welcome("new").unwrap().as_deref(), Some(b"hi".as_slice()));
         assert!(h.welcome("old").unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reactions_are_kept_counted_and_moved() {
+        let mut h = open().await;
+        h.add(text("old", "a", 1, "one")).unwrap();
+        let kim = "kim@example.org";
+        assert!(h.react("old", "a", kim, "👍", true).unwrap().is_some());
+        // The same twice changes nothing; nor does taking back one not there.
+        assert!(h.react("old", "a", kim, "👍", true).unwrap().is_none());
+        assert!(h.react("old", "a", kim, "❤️", false).unwrap().is_none());
+        // Each person keeps at most so many on one item.
+        for i in 1..MAX_REACTIONS_EACH {
+            assert!(
+                h.react("old", "a", kim, &i.to_string(), true)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        assert!(
+            h.react("old", "a", kim, "one more", true)
+                .unwrap()
+                .is_none()
+        );
+        // Nor on an item not kept here.
+        assert!(h.react("old", "zz", kim, "👍", true).unwrap().is_none());
+        h.move_room("old", "new").unwrap();
+        let items = h.items("new", 10).unwrap();
+        assert_eq!(items[0].reactions.len(), MAX_REACTIONS_EACH);
+        assert!(items[0].has_reaction(kim, "👍"));
+        let item = h.react("new", "a", kim, "👍", false).unwrap().unwrap();
+        assert!(!item.has_reaction(kim, "👍"));
+    }
+
+    #[test]
+    fn reactions_read_by_emoji_then_who() {
+        let r = |name: &str, emoji: &str| Reaction {
+            from: name.to_lowercase(),
+            name: name.into(),
+            own: name == "You",
+            emoji: emoji.into(),
+        };
+        let mut item = HistoryItem {
+            id: 1,
+            room: "r".into(),
+            seq: 0,
+            uid: "u".into(),
+            at: 0,
+            from: "kim@example.org".into(),
+            name: "Kim".into(),
+            own: false,
+            kind: ItemKind::Text { text: "hi".into() },
+            reply: None,
+            reactions: vec![r("Sam", "👍"), r("Bo", "❤️"), r("You", "👍")],
+        };
+        assert_eq!(
+            item.reactions_words().unwrap(),
+            "Reactions: 👍 from Sam and You; ❤️ from Bo"
+        );
+        item.reactions.clear();
+        assert!(item.reactions_words().is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]

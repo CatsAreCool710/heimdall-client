@@ -177,6 +177,7 @@ turns heard, sent or missed, sealed with a key only it has.
 | `history reply N TEXT` | Answers item N of the history last shown. The message says which item it answers, sealed with it, and those who get it hear "replying to" and the start of that item. |
 | `history reply last TEXT` | Answers the newest message from someone else in the history last shown, counting those that came since. |
 | `history original N` | Shows the message that item N answers. |
+| `history react N EMOJI` | Reacts to item N of the history last shown with an emoji or a short word; the same again takes it back. The reaction is sealed like a message, so the server does not learn who reacted to what. |
 | `history clear [NAME]` | Deletes a conversation's history from this computer, after asking. |
 | `history clear all` | Deletes every conversation's history from this computer, after asking. |
 | `history keep [NAME] DAYS HOURS` | Sets how long the server keeps a conversation's messages (days) and voice (hours). |

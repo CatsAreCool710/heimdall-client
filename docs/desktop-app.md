@@ -202,9 +202,16 @@ is at the top and the list opens at the newest. Lines read like:
 
 The item's menu has Play and Stop playing and Mark heard or unheard (a
 voice turn), Reply and Copy text (a message), Reply in text (a voice
-turn), Go to the original (a reply), Reply by talking, Delete from this
+turn), Go to the original (a reply), React, Reply by talking, Delete from this
 computer, Delete for everyone (your own items, or any item for a
 channel's admins) and Clear this conversation's history.
+
+React offers common emoji, each with what it means, and Something else
+for any emoji or short word; one you already gave says so, and choosing
+it takes it back. Reactions read at the end of the item, such as
+"Reactions: 👍 from Sam and You", and a reaction to your own message is
+said as it comes. They are sealed like messages: the server does not
+learn who reacted to what.
 
 Deleting for everyone sends a signed note. Other devices delete their
 copy only if the note comes from the item's sender or one of the

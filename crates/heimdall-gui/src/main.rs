@@ -126,6 +126,19 @@ const ID_DEAFEN: i32 = 1089;
 const ID_MUTE_VOICE: i32 = 1090;
 const ID_PIN: i32 = 1091;
 const ID_ADMIN_BOTS: i32 = 1092;
+const ID_H_REACT: i32 = 1093;
+
+/// The reactions offered first, with what each means.
+const REACTIONS: [(&str, &str); 8] = [
+    ("👍", "thumbs up"),
+    ("❤️", "heart"),
+    ("😂", "laughing"),
+    ("😮", "surprised"),
+    ("😢", "sad"),
+    ("🙏", "thank you"),
+    ("👎", "thumbs down"),
+    ("✅", "done"),
+];
 
 /// The space between controls, in device-independent pixels.
 const GAP: i32 = 8;
@@ -2718,7 +2731,7 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
                 app.borrow().send(Command::ClearHistory(None));
             }
         }
-        ID_H_PLAY | ID_H_COPY | ID_H_HEARD | ID_H_DELETE | ID_H_DELETE_ALL => {
+        ID_H_PLAY | ID_H_COPY | ID_H_HEARD | ID_H_REACT | ID_H_DELETE | ID_H_DELETE_ALL => {
             history_command(app, &frame, id)
         }
         ID_TALK_KEY => choose_talk_key(app),
@@ -2928,6 +2941,37 @@ fn history_command(app: &Shared, frame: &Frame, id: i32) {
             }),
             ItemKind::Text { .. } => action(app, ID_H_REPLY),
         },
+        ID_H_REACT => {
+            let mine = |emoji: &str| item.reactions.iter().any(|r| r.own && r.emoji == emoji);
+            let mut rows: Vec<String> = REACTIONS
+                .iter()
+                .map(|(emoji, meaning)| {
+                    if mine(emoji) {
+                        format!("{emoji} {meaning}, yours: take it back")
+                    } else {
+                        format!("{emoji} {meaning}")
+                    }
+                })
+                .collect();
+            rows.push("Something else...".into());
+            let Some(i) = choose(frame, "React with:", "React", &rows, 0) else {
+                return;
+            };
+            let emoji = match REACTIONS.get(i) {
+                Some((emoji, _)) => emoji.to_string(),
+                None => match ask(frame, "An emoji or a short word:", "React") {
+                    Some(text) => text.trim().to_string(),
+                    None => return,
+                },
+            };
+            let on = !mine(&emoji);
+            app.borrow().send(Command::React {
+                conversation,
+                id: item.id,
+                emoji,
+                on,
+            });
+        }
         ID_H_COPY => {
             let text = match &item.kind {
                 ItemKind::Text { text } => text.clone(),
@@ -3100,6 +3144,11 @@ fn history_menu(app: &Shared) {
         );
     }
     menu = menu
+        .append_item(
+            ID_H_REACT,
+            "Re&act...",
+            "React with an emoji, or take your reaction back",
+        )
         .append_item(ID_TALK, "Reply by &talking", "Talk to this conversation")
         .append_separator()
         .append_item(

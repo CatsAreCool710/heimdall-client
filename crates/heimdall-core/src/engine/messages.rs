@@ -29,7 +29,10 @@ use crate::audio::Tone;
 
 /// Under this name the history remembers the message of the day last said.
 const MOTD_SEEN: &str = "motd";
-use crate::history::{HistoryItem, ItemKind, Kept, NewContent, NewItem, Original};
+use crate::history::{
+    HistoryItem, ItemKind, Kept, MAX_REACTION_CHARS, MAX_REACTIONS_EACH, NewContent, NewItem,
+    Original,
+};
 
 /// The stream number stored turns play on: apart from rooms' and Echo's.
 pub(super) const REPLAY_STREAM: u32 = u32::MAX - 1;
@@ -87,6 +90,18 @@ enum Opened {
         uid: String,
         checked: Checked,
     },
+    React {
+        uid: String,
+        emoji: String,
+        on: bool,
+        checked: Checked,
+    },
+}
+
+/// A reaction as it may be kept: one line, short, not empty.
+fn reaction_text(emoji: &str) -> Option<String> {
+    let emoji = one_line(emoji.trim(), MAX_REACTION_CHARS);
+    (!emoji.trim().is_empty()).then(|| emoji.trim().to_string())
 }
 
 fn days(n: u32) -> Duration {
@@ -190,6 +205,15 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 uid: uid.clone(),
                 checked,
             }),
+            Note::React { id: uid, emoji, on } if is_item_id(uid) => {
+                let emoji = reaction_text(emoji)?;
+                Some(Opened::React {
+                    uid: uid.clone(),
+                    emoji,
+                    on: *on,
+                    checked,
+                })
+            }
             _ => None,
         }
     }
@@ -271,6 +295,14 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         } else {
             self.display(&item.from)
         };
+        for r in &mut item.reactions {
+            r.own = r.from == self.address;
+            r.name = if r.own {
+                "You".into()
+            } else {
+                self.display(&r.from)
+            };
+        }
         if let Some(reply) = &mut item.reply
             && let Original::Known {
                 from, name, own, ..
@@ -493,6 +525,16 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 self.removal(id, &uid, &checked.member);
                 return None;
             }
+            Opened::React {
+                uid,
+                emoji,
+                on,
+                checked,
+            } => {
+                let live = live && checked.at.abs_diff(unix_now()) <= NOTE_FRESH_SECONDS;
+                self.reaction(id, &uid, &emoji, on, &checked.member, live);
+                return None;
+            }
         };
         // Someone in the group who should not be is not heard, live or
         // stored.
@@ -549,6 +591,77 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         if let Ok(Some(item)) = self.history.number(id, &uid, seq) {
             self.item_changed(id, item, false);
         }
+    }
+
+    /// A reaction from a member of the room's group, to an item kept
+    /// here. Said when it is new and to one of ours.
+    fn reaction(&mut self, id: &str, uid: &str, emoji: &str, on: bool, by: &Member, live: bool) {
+        if !self.policy(id).trusted(by) {
+            return;
+        }
+        let Ok(Some(item)) = self.history.react(id, uid, &by.address, emoji, on) else {
+            return;
+        };
+        if live
+            && on
+            && item.own
+            && by.address != self.address
+            && let Some(conversation) = self.conversation_of(id)
+        {
+            let who = self.display(&by.address);
+            let place = match &conversation {
+                Target::Channel(name) => format!(" in {name}"),
+                Target::Contact(_) => String::new(),
+            };
+            self.say(format!(
+                "{who} reacted {emoji} to your message{place}: {}",
+                item.excerpt()
+            ));
+        }
+        self.item_changed(id, item, false);
+    }
+
+    /// Reacts to an item, or takes the reaction back: kept here, and
+    /// sent to the others sealed like a message.
+    pub(super) fn react(&mut self, of: Target, item: i64, emoji: &str, on: bool) -> Vec<Out> {
+        let Some(id) = self.room_of(&of) else {
+            return Vec::new();
+        };
+        let Ok(Some(found)) = self.history.item(item) else {
+            return Vec::new();
+        };
+        if found.room != id {
+            return Vec::new();
+        }
+        let Some(emoji) = reaction_text(emoji) else {
+            self.say("Type an emoji or a short word to react with.");
+            return Vec::new();
+        };
+        let note = Note::React {
+            id: found.uid.clone(),
+            emoji: emoji.clone(),
+            on,
+        };
+        let Some(data) =
+            Self::text_plain(&note).and_then(|plain| self.keys.seal_text(&id, &plain).ok())
+        else {
+            self.say("Encryption for this conversation is not ready. Try again in a moment.");
+            return Vec::new();
+        };
+        let me = self.address.clone();
+        if let Ok(Some(changed)) = self.history.react(&id, &found.uid, &me, &emoji, on) {
+            self.item_changed(&id, changed, false);
+        } else if on {
+            self.say(format!(
+                "You can keep at most {MAX_REACTIONS_EACH} reactions on one message."
+            ));
+            return Vec::new();
+        }
+        vec![room(RoomRequest::Message {
+            room: id,
+            data,
+            owner: None,
+        })]
     }
 
     /// A note deleting a message or turn for everyone, from the member

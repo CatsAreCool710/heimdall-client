@@ -131,6 +131,10 @@ and Control+U clears it.
   history and as it comes. `history reply N TEXT` and `history original
   N` do the same from the command line, by the number each line of the
   history starts with.
+- `history react N EMOJI` reacts to an item, and the same again takes it
+  back. Reactions read at the end of the item's line, such as
+  `Reactions: 👍 from Sam and You`, and a reaction to your own message is
+  said as it comes.
 - Turns you missed show in the status line and the history. Enter on one
   plays it; `play`, `play again` and `play stop` work as in
   [the terminal client](terminal-client.md#messages-nudges-and-history).

@@ -2946,3 +2946,71 @@ async fn a_bot_shows_as_one_once_an_admin_approves_it() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reactions_reach_the_sender_and_can_be_taken_back() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    befriend(&mut kim, &mut sam).await;
+    let to_sam = Target::Contact("Sam".into());
+    let to_kim = Target::Contact("Kim".into());
+
+    kim.send(Command::SendMessage {
+        to: to_sam.clone(),
+        text: "on my way".into(),
+        reply_to: None,
+    });
+    let Event::Item { item, .. } = sam
+        .wait(|e| matches!(e, Event::Item { live: true, .. }) && text_of(e).is_some())
+        .await
+    else {
+        unreachable!()
+    };
+
+    // Sam reacts; Kim hears it, and Kim's item carries it.
+    sam.send(Command::React {
+        conversation: to_kim.clone(),
+        id: item.id,
+        emoji: "👍".into(),
+        on: true,
+    });
+    let Event::Item { item: own, .. } = sam
+        .wait(|e| matches!(e, Event::Item { item, .. } if !item.reactions.is_empty()))
+        .await
+    else {
+        unreachable!()
+    };
+    assert!(own.reactions[0].own);
+    assert_eq!(own.reactions[0].name, "You");
+    kim.wait_say("Sam reacted 👍 to your message: on my way")
+        .await;
+    let Event::Item { item: theirs, .. } = kim
+        .wait(|e| matches!(e, Event::Item { item, .. } if !item.reactions.is_empty()))
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(theirs.reactions[0].from, "sam@example.org");
+    assert!(
+        theirs.line().ends_with("on my way. Reactions: 👍 from Sam"),
+        "{}",
+        theirs.line()
+    );
+
+    // Taken back: gone on both sides.
+    sam.send(Command::React {
+        conversation: to_kim,
+        id: item.id,
+        emoji: "👍".into(),
+        on: false,
+    });
+    kim.wait(|e| matches!(e, Event::Item { item, .. } if item.id == theirs.id && item.reactions.is_empty()))
+        .await;
+    kim.send(Command::History(to_sam));
+    let Event::History { items, .. } = kim.wait(|e| matches!(e, Event::History { .. })).await
+    else {
+        unreachable!()
+    };
+    assert!(items.iter().all(|i| i.reactions.is_empty()));
+}

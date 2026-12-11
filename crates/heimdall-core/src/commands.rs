@@ -128,6 +128,12 @@ pub enum Input {
     /// Show the message an item of the history last shown answers
     /// (`history original N`).
     Original(Pick),
+    /// React to an item of the history last shown, or take the reaction
+    /// back if it is there (`history react N EMOJI`).
+    React {
+        item: Pick,
+        emoji: String,
+    },
     /// Log out for good on this computer.
     Logout,
     /// Ask for the current and the new password, unseen, and change it.
@@ -250,12 +256,39 @@ fn history_item(sub: &str, args: &str) -> Input {
             "Type history reply, the number of the message in the history shown (or last), then your answer."
                 .into(),
         ),
+        ("react", Some(item)) if !text.is_empty() => Input::React {
+            item,
+            emoji: text.to_string(),
+        },
+        ("react", _) => Input::Say(
+            "Type history react, the number of the item in the history shown (or last), then an emoji or a short word. The same again takes it back."
+                .into(),
+        ),
         (_, Some(item)) if text.is_empty() => Input::Original(item),
         _ => Input::Say(
             "Type history original and the number of the reply in the history shown (or last)."
                 .into(),
         ),
     }
+}
+
+/// `history react N EMOJI`: the command for item `found` of the history
+/// of `to`, adding the reaction, or taking it back if it is there.
+pub fn reaction(
+    to: Option<Target>,
+    found: Result<&crate::history::HistoryItem, String>,
+    emoji: &str,
+) -> Result<Command, String> {
+    let found = found?;
+    let to = to.ok_or("Show the conversation's history first: type history.")?;
+    let emoji = emoji.trim().to_string();
+    let on = !found.reactions.iter().any(|r| r.own && r.emoji == emoji);
+    Ok(Command::React {
+        conversation: to,
+        id: found.id,
+        emoji,
+        on,
+    })
 }
 
 /// What the terminal clients say of a new request to be marked as a bot.
@@ -499,7 +532,7 @@ pub fn parse(line: &str, ctx: &Context) -> Input {
         "history" | "hist" => {
             let (sub, args) = split_word(rest);
             match sub.as_str() {
-                "reply" | "original" => return history_item(&sub, args),
+                "reply" | "original" | "react" => return history_item(&sub, args),
                 "clear" | "keep" | "show" => ("history", sub, args),
                 // history NAME shows that conversation's.
                 _ => ("history", "show".to_string(), rest),
@@ -1814,6 +1847,11 @@ mod tests {
             run("history original 3", None),
             Input::Original(Pick::Number(3))
         ));
+        assert!(matches!(
+            run("history react 2 👍", None),
+            Input::React { item: Pick::Number(2), emoji } if emoji == "👍"
+        ));
+        assert!(matches!(run("history react 2", None), Input::Say(_)));
         // No number, no text, or a number that is none: told how.
         for line in [
             "history reply",
@@ -1842,6 +1880,7 @@ mod tests {
             own,
             kind: ItemKind::Text { text: text.into() },
             reply,
+            reactions: Vec::new(),
         };
         let answers = |original| {
             Some(Reply {

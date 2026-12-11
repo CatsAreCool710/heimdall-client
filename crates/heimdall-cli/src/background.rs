@@ -329,9 +329,9 @@ pub(crate) fn one_shot(args: &Args) -> ExitCode {
         Input::Say(text) => fail(&mut code, &text),
         // They count in a history shown before, which a single command
         // has not.
-        Input::Reply { .. } | Input::Original(_) => fail(
+        Input::Reply { .. } | Input::Original(_) | Input::React { .. } => fail(
             &mut code,
-            "history reply and history original work on the history shown: start heimdall-cli or heimdall-tui, type history, then the command.",
+            "history reply, history original and history react work on the history shown: start heimdall-cli or heimdall-tui, type history, then the command.",
         ),
         Input::Engine(command) | Input::Confirm(command, _) if !control::allowed(&command) => fail(
             &mut code,

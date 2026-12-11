@@ -487,6 +487,14 @@ pub enum Command {
         id: i64,
         everywhere: bool,
     },
+    /// React to an item with an emoji or a short word (`on`), or take the
+    /// reaction back: everyone in the conversation sees it.
+    React {
+        conversation: Target,
+        id: i64,
+        emoji: String,
+        on: bool,
+    },
     /// Delete a conversation's history from this device, or every one's.
     ClearHistory(Option<Target>),
     /// How long the server keeps a conversation's history: a contact's for
@@ -593,6 +601,9 @@ impl ContactRequestInfo {
 }
 
 /// From the engine to the UI.
+// A history item travels whole, as the apps keep it: boxing it would
+// change every app for a few bytes per event.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Event {
     /// Logged in. `server` is the WebSocket URL connected to; `admin` says
@@ -1211,6 +1222,10 @@ enum Note {
     /// a text message is, by its sender or by one of the channel's admins.
     /// The server's word alone deletes nothing here.
     Remove { id: String },
+    /// A reaction to a message or turn (`id`, its own id): an emoji or a
+    /// short word, added (`on`) or taken back. Sealed like a message, so
+    /// the server does not learn who reacted to what.
+    React { id: String, emoji: String, on: bool },
 }
 
 /// A note as sealed: its body, stamped with the time, and the sending
@@ -6018,6 +6033,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 id,
                 everywhere,
             } => self.delete_item(conversation, id, everywhere),
+            Command::React {
+                conversation,
+                id,
+                emoji,
+                on,
+            } => self.react(conversation, id, &emoji, on),
             Command::ClearHistory(of) => {
                 self.clear_history(of);
                 Vec::new()

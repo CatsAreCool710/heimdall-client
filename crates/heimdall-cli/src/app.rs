@@ -1485,6 +1485,16 @@ fn input_loop(
                 Err(text) => out!("{}", printable(&text)),
             },
             Input::Original(item) => out!("{}", printable(&original(&state.lock(), item))),
+            Input::React { item, emoji } => {
+                let command = {
+                    let s = state.lock();
+                    commands::reaction(s.shown_of.clone(), item.of(&s.shown), &emoji)
+                };
+                match command {
+                    Ok(command) => send(&engine, command),
+                    Err(text) => out!("{}", printable(&text)),
+                }
+            }
             Input::Invitations(arg) => {
                 let s = state.lock();
                 match commands::invitations(&arg, &s.invitations, s.auto_join) {
