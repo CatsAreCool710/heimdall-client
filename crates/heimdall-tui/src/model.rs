@@ -29,7 +29,7 @@ const TYPED_KEPT: usize = 100;
 
 /// Said when working the Heimdall running elsewhere, for what only that
 /// program does.
-const ONLY_WHERE_RUNNING: &str = "This works the Heimdall already running on this computer. Linking devices, new keys, recovery, changing the password and logging out other devices are done there. For Heimdall running in the background, stop it (systemctl --user stop heimdall.socket heimdall.service), then start heimdall-tui again.";
+const ONLY_WHERE_RUNNING: &str = "This controls the Heimdall already running on this computer. Linking devices, new keys, recovery, changing the password and logging out other devices are done there. For Heimdall running in the background, stop it (systemctl --user stop heimdall.socket heimdall.service), then start heimdall-tui again.";
 /// How far Page Up and Page Down move in a list.
 pub const PAGE: usize = 10;
 
@@ -37,15 +37,15 @@ pub const PAGE: usize = 10;
 pub const KEYS: &str = "\
 Keys: Tab and Shift+Tab move between the conversation list, the history, the activity log and the command line.
 In a list, the Up and Down arrows, Home, End, Page Up and Page Down move. In the conversation list, a letter moves to the next conversation starting with it.
-Enter on a conversation chooses it: talking goes there, and its history is shown.
-Enter on a voice turn in the history plays it; on a message, it starts a reply to that message on the command line (history reply and its number; type your answer after it). Control+O on a reply goes to the message it answers.
-F1 talks to the chosen conversation. In a terminal that says when a key is let go (kitty, foot, WezTerm, Ghostty, Alacritty), hold it to talk and let go to stop; tap it twice quickly to keep talking, and press again to stop. In other terminals, and with Control+T, press to start and again to stop.
+Enter on a conversation selects it: talking goes there, and its history is shown.
+Enter on a voice message in the history plays it; on a message, it starts a reply to that message on the command line (history reply and its number; type your answer after it). Control+O on a reply goes to the message it answers.
+F1 talks to the selected conversation. In a terminal that reports when a key is let go (one that supports the kitty keyboard protocol), hold it to talk and let go to stop; double-tap to lock talking on, and press again to stop. In other terminals, and with Control+T, press to start and again to stop.
 F2 goes to the command line. Up and Down there bring back commands typed before. Enter on an empty command line starts or stops talking, as F1 does.
 Escape stops playback, or closes this help or the settings. F12 shows or hides this help. F9 shows or hides the settings: Up and Down move, and Enter on one puts settings set and its name on the command line, to type its new value.
 F8 deafens you, so nobody's voice plays, and again hears everyone.
-F7 turns hands-free on or off: your turn starts when you speak and ends once you stop.
+F7 turns voice activity on or off: talking starts when you speak and stops when you go quiet.
 F10, Control+Q or Control+C quits.
-The status line at the top says whether you are connected, your status, whether you are talking, and invitations waiting.";
+The status line at the top says whether you are connected, your status, whether you are talking, and invites waiting.";
 
 /// Which part of the screen keys go to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,9 +188,9 @@ impl LoginField {
         match self {
             LoginField::Address => "Address: ",
             LoginField::Password => "Password: ",
-            LoginField::Again => "Password again: ",
-            LoginField::Invite => "Invitation, if you have one: ",
-            LoginField::Note => "Note for the admins, if you like: ",
+            LoginField::Again => "Confirm password: ",
+            LoginField::Invite => "Invite code or link (optional): ",
+            LoginField::Note => "Note to the admins (optional): ",
         }
     }
 
@@ -306,7 +306,7 @@ impl LoginForm {
 }
 
 /// Said on the login screen when a sign-up starts.
-const SIGNUP_HELP: &str = "Signing up for a new account. Type the address to make, the password twice, and if you have one, the invitation's code or link. Enter goes on to the next line; on the last, it signs up.";
+const SIGNUP_HELP: &str = "Signing up for a new account. Type the address to create, the password twice, and the invite code or link if you have one. Enter goes on to the next line; on the last, it signs up.";
 
 /// Answers typed on the command line that are not shown, one after
 /// another.
@@ -716,7 +716,7 @@ impl Model {
             label.push_str(&format!(", {n} missed"));
         }
         if self.current.as_ref() == Some(&target) {
-            label.push_str(", chosen");
+            label.push_str(", selected");
         }
         label
     }
@@ -750,16 +750,16 @@ impl Model {
         parts.push(match (self.talking, &to) {
             (true, Some(to)) => format!("talking to {to}"),
             (true, None) => "talking".to_string(),
-            (false, Some(to)) => format!("not talking, {to} chosen"),
-            (false, None) => "not talking, no conversation chosen".to_string(),
+            (false, Some(to)) => format!("not talking, {to} selected"),
+            (false, None) => "not talking, no conversation selected".to_string(),
         });
         match self.invitations.len() {
             0 => {}
-            1 => parts.push("1 invitation waiting".to_string()),
-            n => parts.push(format!("{n} invitations waiting")),
+            1 => parts.push("1 invite waiting".to_string()),
+            n => parts.push(format!("{n} invites waiting")),
         }
         if self.vox {
-            parts.push("hands-free".to_string());
+            parts.push("voice activity".to_string());
         }
         if self.deafened {
             parts.push("deafened".to_string());
@@ -772,8 +772,8 @@ impl Model {
         let missed: u32 = self.missed.iter().map(|(_, n)| n).sum();
         match missed {
             0 => {}
-            1 => parts.push("1 missed turn".to_string()),
-            n => parts.push(format!("{n} missed turns")),
+            1 => parts.push("1 missed voice message".to_string()),
+            n => parts.push(format!("{n} missed voice messages")),
         }
         parts.join(". ") + "."
     }
@@ -783,7 +783,7 @@ impl Model {
         match &self.pending {
             Some(Pending::Hidden(Hidden::OldPassword)) => "Current password, not shown: ",
             Some(Pending::Hidden(Hidden::NewPassword { .. })) => "New password, not shown: ",
-            Some(Pending::Hidden(Hidden::NewAgain { .. })) => "New password again: ",
+            Some(Pending::Hidden(Hidden::NewAgain { .. })) => "Confirm new password: ",
             Some(Pending::Hidden(Hidden::Link)) => "Paste the link, not shown: ",
             Some(Pending::Hidden(Hidden::SecondFactor)) => "Code, not shown: ",
             Some(_) => "Type yes to go ahead: ",
@@ -846,7 +846,7 @@ impl Model {
             KeyCode::F(3) => return self.browser_start(),
             KeyCode::Esc if self.login.link.is_some() => {
                 self.login.link = None;
-                self.login.message = vec!["Left as it was.".into()];
+                self.login.message = vec!["Nothing changed.".into()];
             }
             KeyCode::Esc if self.login.mode != LoginMode::LogIn => {
                 let leaving_browser = self.login.mode == LoginMode::Browser;
@@ -905,9 +905,7 @@ impl Model {
                 "Log in there as {address}, with your password or a passkey, and type this code: {}",
                 printable(code)
             ),
-            format!(
-                "The code works for {minutes} minutes. Waiting for the approval; Escape gives up."
-            ),
+            format!("The code works for {minutes} minutes. Waiting for approval; Escape cancels."),
         ];
     }
 
@@ -960,7 +958,7 @@ impl Model {
                 self.login.server = i.server.clone();
                 self.login.message = vec![
                     format!(
-                        "That is an invitation to sign up on {}: it is filled in.",
+                        "That is an invite to sign up on {}: it is filled in.",
                         printable(&domain)
                     ),
                     format!(
@@ -992,9 +990,9 @@ impl Model {
             LoginMode::LogIn => {}
             LoginMode::SignUp => return self.signup_enter(),
             LoginMode::Browser => {
-                self.login.message.push(
-                    "Still waiting for the approval on the web page. Escape gives up.".into(),
-                );
+                self.login
+                    .message
+                    .push("Still waiting for approval on the web page. Escape cancels.".into());
                 return Vec::new();
             }
         }
@@ -1070,7 +1068,7 @@ impl Model {
                     return problem(
                         form,
                         LoginField::Invite,
-                        "That is not an invitation code or link. Type it again, or leave it empty.",
+                        "That is not an invite code or link. Type it again, or leave it empty.",
                     );
                 }
             }
@@ -1093,7 +1091,7 @@ impl Model {
             return problem(
                 form,
                 LoginField::Password,
-                "The two passwords differ. Type the password, then the same again.",
+                "The passwords do not match. Type the password, then confirm it.",
             );
         }
         form.address.set(&address);
@@ -1200,7 +1198,7 @@ impl Model {
                 // Giving up the code gives up the login.
                 return vec![Action::Engine(Command::Quit)];
             }
-            self.say("Left as it was.");
+            self.say("Nothing changed.");
             return Vec::new();
         }
         if self.connected {
@@ -1336,7 +1334,7 @@ impl Model {
                 Vec::new()
             }
             (None, _) => {
-                self.say("Choose a conversation first, so its history is shown.");
+                self.say("Select a conversation first, so its history is shown.");
                 Vec::new()
             }
         }
@@ -1424,7 +1422,7 @@ impl Model {
             Do::Start => self.start_now(),
             Do::Stop => self.stop_now(),
             Do::Lock => {
-                self.say("Talking stays on. F1 stops.");
+                self.say("Talk lock on. F1 stops.");
                 Vec::new()
             }
             Do::Wait | Do::Nothing => Vec::new(),
@@ -1461,7 +1459,7 @@ impl Model {
                 vec![Action::Engine(Command::TalkStart(target))]
             }
             None => {
-                self.say("Choose a conversation first: Enter on one in the list, or type go and its name.");
+                self.say("Select a conversation first: Enter on one in the list, or type go and its name.");
                 Vec::new()
             }
         }
@@ -1493,7 +1491,7 @@ impl Model {
                 return self.hidden_answer(hidden, line);
             }
             if !line.trim().eq_ignore_ascii_case("yes") {
-                self.say("Left as it was.");
+                self.say("Nothing changed.");
                 return Vec::new();
             }
             return match pending {
@@ -1535,14 +1533,14 @@ impl Model {
         if matches!(hidden, Hidden::SecondFactor) {
             if line.trim().is_empty() {
                 self.pending = Some(Pending::Hidden(Hidden::SecondFactor));
-                self.say("Type the code, or press Escape to give up logging in.");
+                self.say("Type the code, or press Escape to cancel logging in.");
                 return Vec::new();
             }
             // Not connected yet: straight to the engine, which waits for it.
             return vec![Action::Engine(Command::SecondFactor(line.trim().into()))];
         }
         if line.trim().is_empty() {
-            self.say("Left as it was.");
+            self.say("Nothing changed.");
             return Vec::new();
         }
         let ask = |m: &mut Model, next: Hidden| {
@@ -1560,12 +1558,12 @@ impl Model {
                 },
             ),
             Hidden::NewAgain { new, .. } if new != line => {
-                self.say("The new passwords differ. Left as it was.");
+                self.say("The new passwords do not match. Nothing changed.");
                 Vec::new()
             }
             Hidden::NewAgain { old, new } => {
                 if let Err(problem) = heimdall_core::check_new_password(&new) {
-                    self.say(format!("{}. Left as it was.", printable(&problem)));
+                    self.say(format!("{}. Nothing changed.", printable(&problem)));
                     return Vec::new();
                 }
                 self.say("Changing the password...");
@@ -1744,7 +1742,7 @@ impl Model {
             }
             Input::Log(level) => return vec![Action::Log(level)],
             Input::Logout if self.attached => self.say(
-                "This terminal works the Heimdall program already running on this computer, which keeps the login. Log out there; for Heimdall running in the background, stop it (systemctl --user stop heimdall.socket heimdall.service), then start heimdall-tui again.",
+                "This terminal controls the Heimdall program already running on this computer, which saves the login. Log out there; for Heimdall running in the background, stop it (systemctl --user stop heimdall.socket heimdall.service), then start heimdall-tui again.",
             ),
             Input::Logout => return vec![Action::AskLogout],
             Input::Login if self.connected => self.say("Already logged in."),
@@ -1766,7 +1764,7 @@ impl Model {
 
     /// Asks before logging out for good.
     pub fn ask_logout(&mut self) {
-        self.say("Log out for good? This computer's encryption keys for the account are deleted too, so using it here again needs another of your devices or your recovery key. Type yes to go ahead.");
+        self.say("Log out? This computer's encryption keys for the account are deleted too, so using it here again needs another of your devices or your recovery key. Type yes to go ahead.");
         self.pending = Some(Pending::Logout);
         self.focus = Focus::Command;
     }
@@ -1821,7 +1819,7 @@ impl Model {
                 self.login.forget_signup();
                 self.login.log_in_mode();
                 self.say(format!(
-                    "Connected as {}. F1 talks to the chosen conversation; F12 shows the keys and commands.",
+                    "Connected as {}. F1 talks to the selected conversation; F12 shows the keys and commands.",
                     self.address
                 ));
                 if let Some(role) = role {
@@ -1921,7 +1919,7 @@ impl Model {
                 }
                 if items.is_empty() {
                     self.say(format!(
-                        "Nothing kept of {} on this computer.",
+                        "No history of {} on this computer.",
                         engine::target_name(&conversation)
                     ));
                 }
@@ -1961,7 +1959,7 @@ impl Model {
                 self.talk_to = to.filter(|_| on);
             }
             Event::NeedsLink { .. } => self.say(
-                "Here, type account startover to start over with new keys, or account recover followed by your twelve recovery words.",
+                "Here, type account startover to start over with new keys, or account recover followed by your recovery key.",
             ),
             // The engine says it, and the program keeps the new login.
             Event::PasswordChanged => {}
@@ -1970,9 +1968,9 @@ impl Model {
                     self.say(problem);
                 }
                 self.say(if totp {
-                    "Your account asks for a second factor. Type the 6-digit code from your authenticator app, or a backup code, and press Enter. Escape gives up logging in."
+                    "Two-step verification is on. Type the 6-digit code from your authenticator app, or a backup code, and press Enter. Escape cancels logging in."
                 } else {
-                    "Your account asks for a second factor. Type a backup code and press Enter, or press Escape and log in with your browser (F3) to use a passkey."
+                    "Two-step verification is on. Type a backup code and press Enter, or press Escape and log in with your browser (F3) to use a passkey."
                 });
                 self.pending = Some(Pending::Hidden(Hidden::SecondFactor));
                 self.focus = Focus::Command;
@@ -2029,9 +2027,7 @@ impl Model {
         match &self.current {
             Some(t) if !self.items.iter().any(|i| &i.target() == t) => {
                 self.current = None;
-                self.say(
-                    "The conversation you had chosen is gone from your lists. Choose another.",
-                );
+                self.say("The selected conversation is gone from your lists. Choose another.");
             }
             None if first => {
                 // Start on Echo, so F1 can be tried at once.
@@ -2207,7 +2203,7 @@ mod tests {
         assert_eq!(m.list.selected, 1);
         assert_eq!(
             m.item_label(&m.items[1]),
-            format!("{}, chosen", m.items[1].label())
+            format!("{}, selected", m.items[1].label())
         );
         assert_eq!(m.item_label(&m.items[0]), m.items[0].label());
     }
@@ -2320,7 +2316,7 @@ mod tests {
         m.key(key(KeyCode::Enter));
         type_text(&mut m, "no");
         assert!(m.key(key(KeyCode::Enter)).is_empty());
-        assert_eq!(m.log.last().unwrap(), "Left as it was.");
+        assert_eq!(m.log.last().unwrap(), "Nothing changed.");
         // Escape cancels too.
         type_text(&mut m, "history clear all");
         m.key(key(KeyCode::Enter));
@@ -2348,7 +2344,7 @@ mod tests {
             "{a:?}"
         );
         m.event(Event::Vox(true));
-        assert!(m.status_line().contains("hands-free"));
+        assert!(m.status_line().contains("voice activity"));
         let a = m.key(key(KeyCode::F(7)));
         assert!(
             matches!(&a[..], [Action::Engine(Command::SetVox(false))]),
@@ -2419,7 +2415,7 @@ mod tests {
             }],
             auto_join: false,
         });
-        assert!(m.status_line().contains("1 invitation waiting"));
+        assert!(m.status_line().contains("1 invite waiting"));
         m.focus = Focus::Command;
         type_text(&mut m, "channel invitations");
         assert!(m.key(key(KeyCode::Enter)).is_empty());
@@ -2697,7 +2693,7 @@ mod tests {
         let mut m = connected();
         assert_eq!(
             m.status_line(),
-            "Connected as kim@example.org. not talking, Echo chosen."
+            "Connected as kim@example.org. not talking, Echo selected."
         );
         m.event(Event::OwnStatus(Status {
             availability: Availability::Busy,
@@ -2707,7 +2703,7 @@ mod tests {
         m.event(Event::Missed(vec![(Target::Channel("Lobby".into()), 2)]));
         assert_eq!(
             m.status_line(),
-            "Connected as kim@example.org. status busy. talking to Echo. 2 missed turns."
+            "Connected as kim@example.org. status busy. talking to Echo. 2 missed voice messages."
         );
         // A turn elsewhere, such as a script's: where it really goes.
         m.event(talking(false, Some(echo())));
@@ -2844,7 +2840,7 @@ mod tests {
         assert_eq!(m.prompt(), "New password, not shown: ");
         type_text(&mut m, "new secret");
         enter(&mut m);
-        assert_eq!(m.prompt(), "New password again: ");
+        assert_eq!(m.prompt(), "Confirm new password: ");
         type_text(&mut m, "new secret");
         let a = enter(&mut m);
         assert!(
@@ -2868,7 +2864,7 @@ mod tests {
         m.submit("old");
         m.submit("one");
         assert!(m.submit("two").is_empty());
-        assert!(m.log.last().unwrap().contains("differ"));
+        assert!(m.log.last().unwrap().contains("do not match"));
         m.submit("account password");
         m.key(key(KeyCode::Esc));
         assert!(m.pending.is_none());
@@ -2985,7 +2981,7 @@ mod tests {
         assert!(m.log.iter().any(|l| l == "Code: abcdefghijklmnop"));
         m.submit("server invite list");
         m.event(Event::Invites(vec![]));
-        assert_eq!(m.log.last().unwrap(), "No invitations are waiting.");
+        assert_eq!(m.log.last().unwrap(), "No unused invites.");
     }
 
     #[test]
@@ -3157,7 +3153,7 @@ mod tests {
         assert_eq!(m.login.field, LoginField::Note);
         assert!(enter(&mut m).is_empty());
         assert_eq!(m.login.field, LoginField::Password);
-        assert!(m.login.message[0].contains("differ"));
+        assert!(m.login.message[0].contains("do not match"));
         // An invitation that is not one.
         m.login.password.set("one");
         m.login.again.set("one");

@@ -155,7 +155,7 @@ fn draw_login(frame: &mut Frame, model: &mut Model) {
         ),
         LoginMode::SignUp => (
             "Heimdall: sign up for a new account",
-            "Enter goes on to the next line; on the last, it signs up. Tab and Shift+Tab move between the lines. The invitation and the note may stay empty. F2 or Escape goes back to logging in. F10 quits.",
+            "Enter goes on to the next line; on the last, it signs up. Tab and Shift+Tab move between the lines. The invite and note are optional. F2 or Escape goes back to logging in. F10 quits.",
         ),
         LoginMode::Browser => (
             "Heimdall: log in with your browser",
@@ -243,7 +243,7 @@ fn draw_main(frame: &mut Frame, model: &mut Model) {
             frame,
             body,
             model,
-            "Settings. Enter changes the one chosen; Escape or F9 closes them.",
+            "Settings. Enter changes the selected one; Escape or F9 closes them.",
             &lines,
             &mut pane,
             true,
@@ -288,9 +288,9 @@ fn draw_main(frame: &mut Frame, model: &mut Model) {
             None => "History:".to_string(),
         };
         let empty = if model.history_of.is_some() {
-            "Nothing kept on this computer."
+            "No history on this computer."
         } else {
-            "Choose a conversation to see its history."
+            "Select a conversation to see its history."
         };
         let mut pane = model.history_pane;
         let c = draw_pane(
@@ -522,7 +522,7 @@ mod tests {
         assert_eq!(rows[1], "Conversations, 2:");
         assert_eq!(rows[2], "  Lobby: channel, 1 can hear, 1 online");
         assert!(rows[3].starts_with("> Echo: test contact"));
-        assert!(rows[3].ends_with(", chosen"));
+        assert!(rows[3].ends_with(", selected"));
         assert_eq!(cursor, Position::new(0, 3));
         assert_eq!(rows[19], "Command:");
 
@@ -555,12 +555,12 @@ mod tests {
         assert_eq!(rows[0], "Heimdall: sign up for a new account");
         assert_eq!(rows[2], "Address: kim");
         assert_eq!(rows[3], "Password: **");
-        assert_eq!(rows[4], "Password again: **");
+        assert_eq!(rows[4], "Confirm password: **");
         assert_eq!(
             rows[5],
-            format!("Invitation, if you have one: {}", "*".repeat(16))
+            format!("Invite code or link (optional): {}", "*".repeat(16))
         );
-        assert_eq!(rows[6], "Note for the admins, if you like:");
+        assert_eq!(rows[6], "Note to the admins (optional):");
         assert_eq!(cursor, Position::new(12, 2));
         assert!(!rows.iter().any(|r| r.contains("abcdefgh")));
     }

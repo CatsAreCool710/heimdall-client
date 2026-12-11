@@ -288,7 +288,7 @@ impl App {
             .or_else(|| self.args.address_option.clone());
         if given.as_deref().is_some_and(links::holds_secret_link) {
             self.model.show_login(
-                "A login link or an invitation works like a password, so it is not taken on the command line, where the shell's history and other programs can see it. Paste it at the address here instead, where it is not shown.",
+                "A login link or invite link works like a password, so it is not accepted on the command line, where the shell's history and other programs can see it. Paste it at the address here instead, where it is not shown.",
             );
             self.model.login.field = LoginField::Address;
             return;
@@ -298,7 +298,7 @@ impl App {
             match self.attach() {
                 Ok(()) => return,
                 Err(e) => self.model.say(format!(
-                    "Could not work the Heimdall already running here: {e}."
+                    "Could not control the Heimdall already running here: {e}."
                 )),
             }
         }
@@ -344,7 +344,7 @@ impl App {
         self.link = Link::Attached(remote);
         self.model.new_session(true);
         self.model.say(
-            "Working the Heimdall already running on this computer, which keeps the login. To log in here instead, start heimdall-tui with your address.",
+            "Controlling the Heimdall already running on this computer, which saves the login. To log in here instead, start heimdall-tui with your address.",
         );
         Ok(())
     }
@@ -571,10 +571,10 @@ impl App {
         match served {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => self.model.say(
-                "Another Heimdall program already runs on this computer (perhaps the one in the background), so scripts and other terminals work that one, not this.",
+                "Another Heimdall program already runs on this computer (perhaps the one in the background), so scripts and other terminals control that one, not this.",
             ),
             Err(e) => self.model.say(format!(
-                "Other programs cannot work this one through the control socket: {e}."
+                "Other programs cannot control this one through the control socket: {e}."
             )),
         }
     }
