@@ -452,7 +452,7 @@ pub(crate) fn settings_dialog(app: &Shared) {
         "A conversation can have its own: select it, then Conversations, Conversation settings.",
     );
 
-    let audio = audio_page(&paged, 1, 2, app);
+    let audio = audio_page(&paged, 1, 2);
     sounds_page(&paged, 3, app);
 
     paged.text(
@@ -673,7 +673,7 @@ fn volume_choice(paged: &Paged, i: usize, label: &str, now: u16, most: u16) -> (
 /// Settings, Input and Output: the microphone and what it goes through,
 /// hands-free and quality on `input`; the speakers, volume, deafening,
 /// duplex and other voices on `output`.
-fn audio_page(paged: &Paged, input: usize, output: usize, _app: &Shared) -> AudioChoices {
+fn audio_page(paged: &Paged, input: usize, output: usize) -> AudioChoices {
     let now = heimdall_core::audio_settings::get();
     let device = |i: usize, label: &str, all: Vec<String>, chosen: Option<&str>| {
         let (names, values) = device_names(all, chosen);

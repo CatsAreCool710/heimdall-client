@@ -2605,8 +2605,6 @@ dependencies = [
  "rpassword",
  "rustix",
  "rustyline",
- "serde",
- "serde_json",
  "tracing",
 ]
 

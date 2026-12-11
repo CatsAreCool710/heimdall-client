@@ -20,8 +20,6 @@ anyhow = "1.0.105"
 clap = { version = "4.5.54", features = ["derive", "env"] }
 rpassword = "7.4.0"
 rustyline = "18.0.0"
-serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
 ctrlc = { version = "3.5.4", features = ["termination"] }
 tracing = "0.1.44"
 # Keys typed while attaching are held back and dropped (see app.rs).

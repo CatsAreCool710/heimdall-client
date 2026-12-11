@@ -1036,7 +1036,7 @@ fn hosted(
         {
             (Secret::Token(token), Some(address.clone()))
         } else if args.browser {
-            match browser_login(&mut line, &server, &address) {
+            match browser_login(&server, &address) {
                 Some(token) => {
                     from_browser = Some(token.clone());
                     (Secret::Token(token), Some(address.clone()))
@@ -1724,7 +1724,7 @@ pub(crate) fn list(s: &State) {
 /// Logs in through the server's web page, approved on any device: shows
 /// the address to open and the code to type there, then waits for the
 /// approval. The token, or None after saying why not.
-fn browser_login(_line: &mut Line, server: &str, address: &str) -> Option<engine::Hidden> {
+fn browser_login(server: &str, address: &str) -> Option<engine::Hidden> {
     out!("Finding the server for {address}...");
     let name = format!("{} (terminal)", links::device_label());
     let login = match heimdall_core::oauth::DeviceLogin::start(server, address, &name) {
