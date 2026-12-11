@@ -1289,10 +1289,11 @@ where
     Ok(stream)
 }
 
-/// Builds a tone as a list of (frequency in Hz, length in ms) beeps, with
-/// frequency 0 meaning a gap.
-pub(crate) fn make_tone(tone: Tone, rate: u32) -> Vec<f32> {
-    let beeps: &[(f32, u32)] = match tone {
+/// A built-in sound's notes: (frequency in Hz, length in ms), with
+/// frequency 0 meaning a gap. A phone writes its vibration from them, so
+/// what is felt follows what is heard.
+pub fn notes(tone: Tone) -> &'static [(f32, u32)] {
+    match tone {
         Tone::IncomingStart => &[(880.0, 50), (1320.0, 70)],
         Tone::IncomingEnd => &[(1320.0, 50), (880.0, 70)],
         Tone::Granted => &[(1046.5, 90)],
@@ -1363,9 +1364,13 @@ pub(crate) fn make_tone(tone: Tone, rate: u32) -> Vec<f32> {
             (0.0, 20),
             (1046.5, 160),
         ],
-    };
+    }
+}
+
+/// Builds a tone from its [`notes`].
+pub(crate) fn make_tone(tone: Tone, rate: u32) -> Vec<f32> {
     let mut out = Vec::new();
-    for &(freq, ms) in beeps {
+    for &(freq, ms) in notes(tone) {
         let n = (rate * ms / 1000) as usize;
         // 5 ms fade in and out so the beeps do not click.
         let fade = ((rate / 200) as usize).min(n / 2).max(1);

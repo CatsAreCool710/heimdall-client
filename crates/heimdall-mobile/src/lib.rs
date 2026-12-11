@@ -107,6 +107,10 @@ pub fn setup(data_dir: String, safe: Arc<dyn KeySafe>) {
     links::use_key_safe(Arc::new(SafeBridge(safe)));
     heimdall_core::logs::init(heimdall_core::logs::Level::Normal);
     heimdall_core::crash::install("Heimdall for Android");
+    // The sound pack chosen last time, as the desktop apps start.
+    for problem in heimdall_core::sounds::restore() {
+        tracing::warn!("{problem}");
+    }
 }
 
 /// Where an account's encryption keys are kept on this device, in the data
@@ -366,18 +370,106 @@ pub fn update_audio_settings(patch: String) -> Option<String> {
 pub struct SoundInfo {
     pub name: String,
     pub about: String,
+    /// It plays; otherwise it is turned off.
+    pub on: bool,
+    /// The sound pack in use has its own file for it; otherwise it is built in.
+    pub own: bool,
+    /// The built-in sound's notes, which its vibration is written from.
+    pub notes: Vec<SoundNote>,
+}
+
+/// A note of a built-in sound: its pitch in Hz (0 for a gap) and length.
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct SoundNote {
+    pub hz: f32,
+    pub ms: u32,
 }
 
 /// Every sound, in the order they are listed to the user.
 #[uniffi::export]
 pub fn sounds() -> Vec<SoundInfo> {
-    heimdall_core::audio::Tone::ALL
-        .iter()
-        .map(|t| SoundInfo {
-            name: t.name().into(),
-            about: t.describe().into(),
+    heimdall_core::sounds::rows()
+        .into_iter()
+        .map(|r| SoundInfo {
+            name: r.tone.name().into(),
+            about: r.tone.describe().into(),
+            on: r.on,
+            own: r.own,
+            notes: heimdall_core::audio::notes(r.tone)
+                .iter()
+                .map(|&(hz, ms)| SoundNote { hz, ms })
+                .collect(),
         })
         .collect()
+}
+
+/// The sound packs installed (folders in the data folder's `sounds`), by name.
+#[uniffi::export]
+pub fn sound_packs() -> Vec<String> {
+    heimdall_core::sounds::packs()
+}
+
+/// The folder sound packs are installed in, for the app to add one.
+#[uniffi::export]
+pub fn sound_packs_dir() -> Option<String> {
+    heimdall_core::sounds::sounds_dir().map(|d| d.to_string_lossy().into_owned())
+}
+
+/// The sound pack in use, or `None` for the built-in sounds.
+#[uniffi::export]
+pub fn sound_pack() -> Option<String> {
+    heimdall_core::sounds::current()
+}
+
+/// Plays a pack from now on and remembers it; `None` for the built-in
+/// sounds. Returns what would not load, to tell the user.
+#[uniffi::export]
+pub fn choose_sound_pack(name: Option<String>) -> Vec<String> {
+    match heimdall_core::sounds::choose(name.as_deref()) {
+        Ok(problems) => problems,
+        Err(e) => vec![format!("{e:#}")],
+    }
+}
+
+/// Plays one sound, even if it is turned off, to hear what it is.
+#[uniffi::export]
+pub fn preview_sound(name: String) {
+    if let Some(tone) = heimdall_core::sounds::tone_named(&name) {
+        heimdall_core::sounds::preview(tone);
+    }
+}
+
+/// Makes `file` the pack's sound `name`; with the built-in sounds in use,
+/// they are first written out as the pack "My sounds", which is chosen.
+/// Returns what went wrong, or `None`.
+#[uniffi::export]
+pub fn set_sound_file(name: String, file: String) -> Option<String> {
+    let tone = heimdall_core::sounds::tone_named(&name)?;
+    let result = (|| {
+        if heimdall_core::sounds::current().is_none() {
+            if !heimdall_core::sounds::packs()
+                .iter()
+                .any(|p| p == MY_SOUNDS)
+            {
+                heimdall_core::sounds::write_default_pack(MY_SOUNDS)?;
+            }
+            heimdall_core::sounds::choose(Some(MY_SOUNDS))?;
+        }
+        heimdall_core::sounds::set_file(tone, std::path::Path::new(&file))
+    })();
+    result.err().map(|e| format!("{e:#}"))
+}
+
+/// The pack made when a sound is first changed with the built-in ones in use.
+const MY_SOUNDS: &str = "My sounds";
+
+/// Takes the pack's own file for `name` out, so the built-in sound plays.
+#[uniffi::export]
+pub fn use_built_in_sound(name: String) -> Option<String> {
+    let tone = heimdall_core::sounds::tone_named(&name)?;
+    heimdall_core::sounds::use_built_in(tone)
+        .err()
+        .map(|e| format!("{e:#}"))
 }
 
 /// `now` with `patch`'s keys put in, or what is wrong with it.
