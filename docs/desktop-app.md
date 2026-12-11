@@ -357,12 +357,19 @@ and an admin who is taken off can do nothing more.
 | Away | Ctrl+2 | |
 | Busy, do not disturb | Ctrl+3 | |
 | Invisible | Ctrl+4 | Offline, with no status message. |
+| Away when idle... | | Away, while your status is available and nobody has used this computer for the time you choose: 5, 10 (at first), 15, 30 or 60 minutes, or never. |
 | Status message... | Ctrl+Shift+M | A short message, up to 100 characters; empty for none. |
 
 The one in force has a tick, and the status bar shows it. Invisible does
 not hide everything: the server still knows you are connected, and the
 members of your conversations still see that you are in them. See
 [being invisible](settings.md#being-invisible).
+
+Each of your devices says for itself how available it is, and your
+contacts see the most available: busy on any device, then available on
+any, and away only if every device is. So an idle computer does not hide
+that you are using your phone. Away when idle never changes busy or
+invisible, and your status as you set it stays as it is.
 
 ### Admin
 

@@ -3014,3 +3014,53 @@ async fn reactions_reach_the_sender_and_can_be_taken_back() {
     };
     assert!(items.iter().all(|i| i.reactions.is_empty()));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_device_shows_away_unless_another_is_in_use() {
+    use heimdall_proto::Availability::{Available, Away, Busy};
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let mut laptop = Client::logged_in(&server, "Sam").await;
+    befriend(&mut kim, &mut laptop).await;
+    let sam_is = async |kim: &mut Client, want: heimdall_proto::Availability| {
+        kim.wait_lists(|_, contacts| {
+            contacts
+                .iter()
+                .any(|c| c.name == "Sam" && c.online && c.status.availability == want)
+        })
+        .await;
+    };
+    sam_is(&mut kim, Available).await;
+
+    // Sam's laptop goes idle: Sam shows away.
+    laptop.send(Command::SetIdle(true));
+    sam_is(&mut kim, Away).await;
+
+    // Sam's phone comes, in use: Sam shows available again.
+    let mut phone = Client::start(&server, "Sam", PASSWORD);
+    let Event::NeedsLink { code } = phone.wait(|e| matches!(e, Event::NeedsLink { .. })).await
+    else {
+        unreachable!()
+    };
+    laptop.wait(|e| *e == Event::LinkRequested).await;
+    laptop.send(Command::LinkDevice(code));
+    phone.wait(|e| *e == Event::Linked).await;
+    sam_is(&mut kim, Available).await;
+
+    // The phone goes: only the idle laptop is left.
+    phone.send(Command::Quit);
+    phone.wait(|e| matches!(e, Event::Closed(_))).await;
+    sam_is(&mut kim, Away).await;
+
+    // Busy is never turned into away.
+    laptop.send(Command::SetStatus(Status {
+        availability: Busy,
+        message: String::new(),
+    }));
+    sam_is(&mut kim, Busy).await;
+
+    // In use again, and available: available.
+    laptop.send(Command::SetStatus(Status::default()));
+    laptop.send(Command::SetIdle(false));
+    sam_is(&mut kim, Available).await;
+}

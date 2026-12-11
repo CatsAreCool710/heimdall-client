@@ -118,6 +118,13 @@ back:
 A turn a script starts shows in the app too, and the app says so. In the
 desktop app, Ctrl+T stops it.
 
+## Idle
+
+A program that knows when its computer is idle can say so with
+`{"SetIdle":true}`, and `{"SetIdle":false}` when it is in use again:
+while your status is available, this device then shows as away. The
+desktop app does this itself (Status, Away when idle).
+
 ## Bots
 
 A program built on Heimdall, such as a bridge to another service, a voice

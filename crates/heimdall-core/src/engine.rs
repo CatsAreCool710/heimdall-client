@@ -503,6 +503,11 @@ pub enum Command {
     /// How much this device keeps.
     HistoryLimits(Limits),
     SetStatus(Status),
+    /// This device has been idle a while (`true`), or is in use again: the
+    /// others see it as away while idle, if the account is available. Busy
+    /// and invisible stay as they are. The app decides when, from how long
+    /// nobody has used the computer.
+    SetIdle(bool),
     /// Show the safety words to compare with a contact
     /// ([`Event::SafetyWords`]).
     SafetyWords(String),
@@ -1415,6 +1420,9 @@ struct Room {
     /// The room's other connections, by number, with whose they are once
     /// their presence said.
     subs: HashMap<u32, Option<String>>,
+    /// How available each of the room's other connections said it is:
+    /// each device of an account says so for itself.
+    avail: HashMap<u32, Availability>,
     /// A `Fetch` is out.
     fetching: bool,
     /// Changes turned away in a row; after a few, give up until something
@@ -1647,7 +1655,9 @@ struct Session<'a, M: Mic, S: Speaker> {
     /// How many of `edits` the save on its way holds.
     saving: Option<usize>,
     rooms: HashMap<String, Room>,
-    statuses: HashMap<String, Status>,
+    /// This device has been idle for a while ([`Command::SetIdle`]):
+    /// shown as away while the account is available.
+    idle: bool,
     /// Contacts seen online, to say when that changes.
     online: HashSet<String>,
     /// Just after connecting, the contacts there were then, whose coming
@@ -2673,7 +2683,7 @@ async fn session<M: Mic, S: Speaker>(
         edits: Vec::new(),
         saving: None,
         rooms: HashMap::new(),
-        statuses: HashMap::new(),
+        idle: false,
         online: HashSet::new(),
         arriving: None,
         arrivals_due: None,
@@ -3197,11 +3207,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 mutual: self.mutual(&c),
                 status: if online {
                     Status {
-                        availability: self
-                            .statuses
-                            .get(&address)
-                            .map(|s| s.availability)
-                            .unwrap_or_default(),
+                        availability: self.availability_of(&address),
                         message: self.status_message_of(&address),
                     }
                 } else {
@@ -3289,11 +3295,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             } else if online && self.online.insert(address.clone()) {
                 came = true;
                 let status = Status {
-                    availability: self
-                        .statuses
-                        .get(&address)
-                        .map(|s| s.availability)
-                        .unwrap_or_default(),
+                    availability: self.availability_of(&address),
                     message: self.status_message_of(&address),
                 };
                 if status.availability == Availability::Available && status.message.is_empty() {
@@ -3491,6 +3493,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     closable,
                     opened: false,
                     subs: HashMap::new(),
+                    avail: HashMap::new(),
                     fetching: false,
                     failures: 0,
                     removals: 0,
@@ -4168,7 +4171,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             r.announced = true;
         }
         let note = Note::Presence {
-            availability: self.vault.status.availability,
+            availability: self.shown_availability(),
             hello,
             profile: self.own_share(),
         };
@@ -4178,6 +4181,52 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             to,
             data,
         }))
+    }
+
+    /// How available this device says it is: the account's status, but
+    /// away while idle if the account is available.
+    fn shown_availability(&self) -> Availability {
+        match self.vault.status.availability {
+            Availability::Available if self.idle => Availability::Away,
+            other => other,
+        }
+    }
+
+    /// How available someone is, from what each of their connected
+    /// devices said: busy on any wins, then available on any, so a phone
+    /// in use is not hidden by an idle computer, and away only if every
+    /// device is.
+    fn availability_of(&self, address: &str) -> Availability {
+        let rank = |a: Availability| match a {
+            Availability::Busy => 3,
+            Availability::Available | Availability::Invisible => 2,
+            Availability::Away => 1,
+        };
+        self.rooms
+            .values()
+            .flat_map(|r| {
+                r.subs.iter().filter_map(|(sub, who)| {
+                    (who.as_deref() == Some(address))
+                        .then(|| r.avail.get(sub).copied())
+                        .flatten()
+                })
+            })
+            .max_by_key(|a| rank(*a))
+            .unwrap_or_default()
+    }
+
+    /// This device became idle, or is in use again: the others are told
+    /// when that changes how available it shows.
+    fn set_idle(&mut self, idle: bool) -> Vec<Out> {
+        if self.idle == idle {
+            return Vec::new();
+        }
+        let before = self.shown_availability();
+        self.idle = idle;
+        if self.shown_availability() == before {
+            return Vec::new();
+        }
+        self.announce_all(false)
     }
 
     fn announce_all(&mut self, hello: bool) -> Vec<Out> {
@@ -4203,20 +4252,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 return out;
             };
             r.subs.insert(from, Some(member.address.clone()));
-            if member.address != self.address {
-                // Nobody says they are invisible: they would not post.
-                let availability = match availability {
-                    Availability::Invisible => Availability::Available,
-                    other => other,
-                };
-                self.statuses.insert(
-                    member.address.clone(),
-                    Status {
-                        availability,
-                        message: String::new(),
-                    },
-                );
-            }
+            // Nobody says they are invisible: they would not post.
+            let availability = match availability {
+                Availability::Invisible => Availability::Available,
+                other => other,
+            };
+            r.avail.insert(from, availability);
             if let Some(share) = profile {
                 out.extend(self.profile_shared(&member.address, share));
             }
@@ -6097,6 +6138,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 self.who_can_hear(&to);
                 Vec::new()
             }
+            Command::SetIdle(idle) => self.set_idle(idle),
             Command::SetDisplayName(name) => self.set_display_name(name),
             Command::AskBot(about) => self.ask_bot(about),
             Command::SayListeners(on) => {
@@ -6762,6 +6804,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 if let Some(r) = self.rooms.get_mut(&id) {
                     r.opened = true;
                     r.subs = others.into_iter().map(|s| (s, None)).collect();
+                    r.avail.clear();
                     r.retention = retention;
                     r.last = last;
                     r.caught_up = false;
@@ -6832,6 +6875,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             RoomEvent::Left { room: id, sub } => {
                 if let Some(r) = self.rooms.get_mut(&id) {
                     r.subs.remove(&sub);
+                    r.avail.remove(&sub);
                 }
                 self.presence_changed();
                 out.extend(self.check_contact_of(&id));

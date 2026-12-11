@@ -127,6 +127,10 @@ const ID_MUTE_VOICE: i32 = 1090;
 const ID_PIN: i32 = 1091;
 const ID_ADMIN_BOTS: i32 = 1092;
 const ID_H_REACT: i32 = 1093;
+const ID_AWAY_WHEN_IDLE: i32 = 1094;
+
+/// How often the computer is asked how long it has been idle.
+const IDLE_CHECK_MS: i32 = 15_000;
 
 /// The reactions offered first, with what each means.
 const REACTIONS: [(&str, &str); 8] = [
@@ -433,6 +437,10 @@ struct App {
     latch: talk_key::Latch,
     /// Ends a quick tap's turn if no second tap locks it.
     tap_timer: Timer<Frame>,
+    /// Asks every so often whether the computer is idle.
+    idle_timer: Timer<Frame>,
+    /// What the engine was last told: idle long enough to show as away.
+    idle: bool,
     /// Our address while logged in.
     address: String,
     /// The WebSocket we are connected to, for the account web page.
@@ -1018,6 +1026,20 @@ impl App {
         Some(chosen)
     }
 
+    /// Tells the engine when this computer has been idle long enough to
+    /// show as away, and when it is in use again. A computer that cannot
+    /// say counts as in use.
+    fn check_idle(&mut self) {
+        let minutes = heimdall_core::audio_settings::get().away_minutes;
+        let idle = minutes > 0
+            && system_idle_time::get_idle_time()
+                .is_ok_and(|t| t.as_secs() >= u64::from(minutes) * 60);
+        if idle != self.idle {
+            self.idle = idle;
+            self.send(Command::SetIdle(idle));
+        }
+    }
+
     /// The wait after a quick tap ended with no second tap.
     fn tap_over(&mut self) {
         if self.latch.wait_over() == talk_key::Do::Stop {
@@ -1284,6 +1306,8 @@ impl App {
         // lists. A resumed one kept it.
         if matches!(event, Event::Connected { resumed: false, .. }) {
             self.told_selected = None;
+            // A new session starts in use: told again at the next check.
+            self.idle = false;
         }
         match event {
             Event::TalkTargets {
@@ -2478,6 +2502,26 @@ fn action(app: &Shared, id: i32) {
         ID_AVAILABLE => app.borrow().set_availability(Availability::Available),
         ID_AWAY => app.borrow().set_availability(Availability::Away),
         ID_BUSY => app.borrow().set_availability(Availability::Busy),
+        ID_AWAY_WHEN_IDLE => {
+            use heimdall_core::audio_settings::{AWAY_MINUTES, away_words};
+            let now = heimdall_core::audio_settings::get().away_minutes;
+            let rows: Vec<String> = AWAY_MINUTES.iter().map(|m| away_words(*m)).collect();
+            let at = AWAY_MINUTES.iter().position(|m| *m == now).unwrap_or(2);
+            if let Some(i) = choose(
+                &frame,
+                "Show as away when nobody has used this computer for how long? Only while your status is available; your other devices in use still show you available.",
+                "Away when idle",
+                &rows,
+                at,
+            ) {
+                let minutes = AWAY_MINUTES[i];
+                if let Err(e) = heimdall_core::audio_settings::update(|s| s.away_minutes = minutes)
+                {
+                    app.borrow_mut().say(&format!("Could not save that: {e:#}"));
+                }
+                with_app(app, App::check_idle);
+            }
+        }
         ID_STATUS_MESSAGE => {
             let (current, logged_in) = {
                 let a = app.borrow();
@@ -3980,6 +4024,11 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
         )
         .append_separator()
         .append_item(
+            ID_AWAY_WHEN_IDLE,
+            "Away when &idle...",
+            "Show as away when nobody has used this computer for a while",
+        )
+        .append_item(
             ID_STATUS_MESSAGE,
             "Status &message...\tCtrl+Shift+M",
             "A short message for your contacts",
@@ -4414,6 +4463,7 @@ fn main() {
         };
         let talk_mode = talk_key::Mode::from_saved(&config.read_string("talk_mode", ""));
         let tap_timer = Timer::new(&frame);
+        let idle_timer = Timer::new(&frame);
         let history_limits = saved_limits(&config);
         let control_socket = config.read_bool("control_socket", true);
         build_menus(
@@ -4647,6 +4697,8 @@ fn main() {
             talk_mode,
             latch: talk_key::Latch::default(),
             tap_timer,
+            idle_timer,
+            idle: false,
             address: String::new(),
             server_url: String::new(),
             web: true,
@@ -4727,6 +4779,14 @@ fn main() {
                 .borrow()
                 .tap_timer
                 .on_tick(move |_| with_app(&app, App::tap_over));
+        }
+        {
+            let app = app.clone();
+            let a = app.clone();
+            let a = a.borrow();
+            a.idle_timer
+                .on_tick(move |_| with_app(&app, App::check_idle));
+            a.idle_timer.start(IDLE_CHECK_MS, false);
         }
         for problem in sound_problems {
             app.borrow_mut().say(&problem);

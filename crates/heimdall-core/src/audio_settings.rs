@@ -1,6 +1,7 @@
 //! This computer's audio choices, shared by every Heimdall app on it: the
 //! microphone and speakers to use, whether you are deafened, noise
-//! suppression, and which sounds are turned off. Kept in `audio.json` in the app's data folder;
+//! suppression, and which sounds are turned off; and how long it is idle
+//! before you show as away. Kept in `audio.json` in the app's data folder;
 //! without a data folder they last until the app closes.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,6 +26,29 @@ fn default_sounds_volume() -> u16 {
 
 fn is_default_sounds_volume(v: &u16) -> bool {
     *v == DEFAULT_SOUNDS_VOLUME
+}
+
+/// Minutes idle before you show as away, unless changed.
+pub const DEFAULT_AWAY_MINUTES: u32 = 10;
+
+/// The choices offered for it: 0 is never.
+pub const AWAY_MINUTES: [u32; 6] = [0, 5, 10, 15, 30, 60];
+
+fn default_away_minutes() -> u32 {
+    DEFAULT_AWAY_MINUTES
+}
+
+fn is_default_away_minutes(v: &u32) -> bool {
+    *v == DEFAULT_AWAY_MINUTES
+}
+
+/// How a choice of [`AWAY_MINUTES`] reads.
+pub fn away_words(minutes: u32) -> String {
+    match minutes {
+        0 => "Never".into(),
+        1 => "After 1 minute".into(),
+        n => format!("After {n} minutes"),
+    }
 }
 
 fn is_default<T: Default + PartialEq>(v: &T) -> bool {
@@ -178,6 +202,13 @@ pub struct AudioSettings {
     /// account's counts.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub volumes: BTreeMap<String, BTreeMap<String, u16>>,
+    /// Minutes nobody uses the computer before you show as away, while
+    /// your status is available; 0 for never.
+    #[serde(
+        default = "default_away_minutes",
+        skip_serializing_if = "is_default_away_minutes"
+    )]
+    pub away_minutes: u32,
 }
 
 impl Default for AudioSettings {
@@ -192,6 +223,7 @@ impl Default for AudioSettings {
             sounds_off: BTreeSet::new(),
             sounds_volume: DEFAULT_SOUNDS_VOLUME,
             volumes: BTreeMap::new(),
+            away_minutes: DEFAULT_AWAY_MINUTES,
         }
     }
 }
