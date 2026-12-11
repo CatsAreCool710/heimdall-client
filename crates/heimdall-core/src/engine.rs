@@ -1869,6 +1869,9 @@ pub async fn run<M: Mic, S: Speaker>(
             Ok(reason) => break reason,
             Err(_) => {
                 tracing::error!("the engine stopped unexpectedly");
+                // Said now, and the app carries on: the next start need
+                // not say that Heimdall closed unexpectedly.
+                crate::crash::mark_seen();
                 faults.retain(|at| at.elapsed() < FAULT_WINDOW);
                 faults.push(std::time::Instant::now());
                 if faults.len() >= MAX_FAULTS || kept.login(&login).is_none() || !kept.got_in {

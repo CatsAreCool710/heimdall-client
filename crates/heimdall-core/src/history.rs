@@ -1242,6 +1242,11 @@ mod tests {
         assert!(copy.ends_with(format!("kim.db.history.before-{last:04}")));
         assert_eq!(copies(&path), vec![copy.clone()]);
 
+        // Encrypted like the history itself, where the build can.
+        if file_key.is_some() {
+            let raw = std::fs::read(&copy).unwrap();
+            assert!(!raw.starts_with(b"SQLite format 3"));
+        }
         // The copy opens with the same keys and holds what was there.
         std::fs::remove_file(&path).ok();
         for end in ["-wal", "-shm"] {

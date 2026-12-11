@@ -2445,7 +2445,6 @@ Or restore your account's keys with your recovery key, or start over with new ke
     }
 }
 
-/// Shows a new recovery key, once.
 /// Help, Save a diagnostic report: asks where, then writes the zip there.
 /// Nothing is sent anywhere.
 fn save_report(app: &Shared) {
@@ -2510,6 +2509,7 @@ fn crash_dialog(app: &Shared) {
     dialog.destroy();
 }
 
+/// Shows a new recovery key, once.
 fn recovery_key_dialog(app: &Shared, words: &engine::Hidden) {
     let frame = app.borrow().w.frame;
     let numbered: Vec<String> = words

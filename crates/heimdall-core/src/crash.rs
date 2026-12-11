@@ -29,6 +29,9 @@ const KEEP: usize = 10;
 /// In the log folder: the name of the newest crash file already told of.
 const SEEN: &str = "crash-seen.txt";
 
+/// Where the hook writes crash files, once it is set.
+static HOOK_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 /// Sets the panic hook for `program` (its name goes in the report). Crash
 /// files go to the log folder ([`crate::logs::dir`]). The hook that was
 /// there before still runs after: the standard one prints to standard
@@ -38,6 +41,9 @@ pub fn install(program: &'static str) {
 }
 
 fn install_in(program: &'static str, dir: Option<PathBuf>) {
+    if let Some(dir) = &dir {
+        let _ = HOOK_DIR.set(dir.clone());
+    }
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let report = report(program, info);
@@ -148,6 +154,25 @@ fn unseen_in(dir: &Path) -> Option<PathBuf> {
     Some(newest)
 }
 
+/// Counts every crash file there is as told of. For a panic the app
+/// lived through and has said so already, such as one in the engine that
+/// it recovered from: the next start has nothing to tell. Only where
+/// [`install`] set the hook: without it there are no crash files.
+pub fn mark_seen() {
+    if let Some(dir) = HOOK_DIR.get() {
+        mark_seen_in(dir);
+    }
+}
+
+fn mark_seen_in(dir: &Path) {
+    if let Some(name) = files_in(dir)
+        .last()
+        .and_then(|newest| newest.file_name()?.to_str().map(str::to_string))
+    {
+        let _ = crate::links::write_private(&dir.join(SEEN), &name);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,6 +210,11 @@ mod tests {
         let newer = logs.join("crash-9999-01-01-000000.txt");
         std::fs::write(&newer, "later").unwrap();
         assert_eq!(unseen_in(&logs), Some(newer));
+        assert_eq!(unseen_in(&logs), None);
+
+        // One the app lived through and said at the time: not told again.
+        std::fs::write(logs.join("crash-9999-01-02-000000.txt"), "recovered").unwrap();
+        mark_seen_in(&logs);
         assert_eq!(unseen_in(&logs), None);
     }
 
