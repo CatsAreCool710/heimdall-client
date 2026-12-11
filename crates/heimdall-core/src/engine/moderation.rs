@@ -316,6 +316,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             .and_then(|r| r.channel.clone())
             .unwrap_or_default();
         let was_level = self.my_level(&name);
+        let staff_before = self.channel_admins(&name);
         // The chain of rosters must lead on from the roster this account
         // accepted before. The first one seen for a channel is trusted
         // from then on, as a contact's key is.
@@ -428,6 +429,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             });
             // The lists say which channels we admin.
             self.lists_changed();
+        }
+        // An app showing the channel's staff shows the new ones.
+        if self.channel_admins(&name) != staff_before {
+            out.extend(self.channel_staff(&name));
         }
         // A channel we made, with no rules yet: its first ones.
         if first_rules && self.acting_admin(id).is_some() {
@@ -934,7 +939,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     }
 
     /// The staff of `channel`, as [`super::Event::ChannelStaff`], without saying
-    /// anything: for an app's channel settings.
+    /// anything: for an app's channel settings, when asked and when the
+    /// staff change.
     pub(super) fn channel_staff(&mut self, channel: &str) -> Vec<Out> {
         let id = self.channel_id(channel);
         if !self.rooms.contains_key(&id) {

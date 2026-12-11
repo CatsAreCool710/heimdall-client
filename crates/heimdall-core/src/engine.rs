@@ -768,7 +768,8 @@ pub enum Event {
     /// For server staff: the server's channels ([`AdminRequest::Channels`]).
     ServerChannels(Vec<heimdall_proto::ServerChannel>),
     /// A channel's staff, owners first, and its rules in words as
-    /// `channel info` says them: answer to [`Command::ChannelStaff`].
+    /// `channel info` says them: answer to [`Command::ChannelStaff`], and
+    /// again whenever the staff change.
     ChannelStaff {
         channel: String,
         staff: Vec<StaffMember>,
