@@ -2619,6 +2619,7 @@ dependencies = [
  "chacha20poly1305",
  "codec2",
  "cpal",
+ "crossbeam-queue",
  "dirs 7.0.0",
  "emojis",
  "futures-util",

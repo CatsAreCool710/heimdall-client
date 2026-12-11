@@ -18,7 +18,7 @@ use anyhow::{Context as _, anyhow};
 use heimdall_proto::SAMPLE_RATE;
 use parking_lot::Mutex;
 
-use super::{Chunk, Playout, TurnGate};
+use super::{Chunk, MicBuf, Playout, TurnGate};
 
 /// Samples in one queued buffer: 10 ms.
 const CHUNK: usize = SAMPLE_RATE as usize / 100;
@@ -141,10 +141,8 @@ pub(super) fn capture(
             if waiting > 0 {
                 pcm.resize(waiting, 0);
                 if mic.capture_samples(&mut pcm[..]).is_ok() && gate.wanted() {
-                    let mono = pcm
-                        .iter()
-                        .map(|&s| f32::from(s) / crate::audio::PCM_SCALE)
-                        .collect();
+                    let mono =
+                        MicBuf::filled(pcm.iter().map(|&s| f32::from(s) / crate::audio::PCM_SCALE));
                     let _ = chunks.try_send(Chunk::Samples(mono));
                 }
             }

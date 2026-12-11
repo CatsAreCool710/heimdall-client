@@ -231,7 +231,7 @@ pub fn resample_all(from: u32, to: u32, input: &[f32]) -> Vec<f32> {
 
 enum Chunk {
     /// Mono samples at the device rate.
-    Samples(Vec<f32>),
+    Samples(MicBuf),
     /// Talk turn n begins, at this quality: drop anything left over.
     Reset(u64, Quality),
     /// Talk turn n ended: encode what is left, then send the end marker.
@@ -292,7 +292,9 @@ mod openal;
 #[path = "audio_aaudio.rs"]
 mod aaudio;
 #[cfg(target_os = "android")]
-pub use aaudio::{AndroidAudio, OutputRoute, VoiceUsage, use_android_audio};
+pub use aaudio::{
+    AndroidAudio, InputPreset, InputRoute, OutputRoute, VoiceUsage, use_android_audio,
+};
 
 /// Tells the app a sound is played, or would be if it were on, so a phone
 /// can vibrate for it.
@@ -358,6 +360,49 @@ fn gone(err: &cpal::Error) {
         cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::DeviceChanged
     ) {
         DEVICE_GONE.notify_one();
+    }
+}
+
+/// Buffers for microphone sound, used again and again: the device's
+/// callback, which must not wait, takes one here instead of asking for
+/// memory, and the buffer comes back once the encoder is done with it.
+static SPARE: std::sync::LazyLock<crossbeam_queue::ArrayQueue<Vec<f32>>> =
+    std::sync::LazyLock::new(|| crossbeam_queue::ArrayQueue::new(MIC_QUEUE + 8));
+
+/// A piece of microphone sound, in a buffer that goes back to [`SPARE`]
+/// when it is dropped, wherever that is.
+struct MicBuf(Vec<f32>);
+
+impl MicBuf {
+    /// A spare buffer, filled with `samples`.
+    fn filled(samples: impl Iterator<Item = f32>) -> MicBuf {
+        let mut buf = SPARE.pop().unwrap_or_default();
+        buf.clear();
+        buf.extend(samples);
+        MicBuf(buf)
+    }
+}
+
+impl From<Vec<f32>> for MicBuf {
+    fn from(samples: Vec<f32>) -> MicBuf {
+        MicBuf(samples)
+    }
+}
+
+impl std::ops::Deref for MicBuf {
+    type Target = [f32];
+    fn deref(&self) -> &[f32] {
+        &self.0
+    }
+}
+
+impl Drop for MicBuf {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.0);
+        if buf.capacity() > 0 {
+            // A full pool lets it go.
+            let _ = SPARE.push(buf);
+        }
     }
 }
 
@@ -557,12 +602,9 @@ where
             if !gate.wanted() {
                 return;
             }
-            let mono: Vec<f32> = data
-                .chunks(channels)
-                .map(|frame| {
-                    frame.iter().map(|s| f32::from_sample(*s)).sum::<f32>() / channels as f32
-                })
-                .collect();
+            let mono = MicBuf::filled(data.chunks(channels).map(|frame| {
+                frame.iter().map(|s| f32::from_sample(*s)).sum::<f32>() / channels as f32
+            }));
             let _ = chunks.try_send(Chunk::Samples(mono));
         },
         |err| {
@@ -2538,7 +2580,7 @@ mod tests {
         chunks.send(Chunk::Reset(1, Quality::Standard)).unwrap();
         chunks.send(Chunk::Reset(2, Quality::Standard)).unwrap();
         chunks
-            .send(Chunk::Samples(vec![0.1; FRAME_SAMPLES]))
+            .send(Chunk::Samples(vec![0.1; FRAME_SAMPLES].into()))
             .unwrap();
         // Turn 1's end, arriving after turn 2 began: no end marker.
         chunks.send(Chunk::Flush(1)).unwrap();

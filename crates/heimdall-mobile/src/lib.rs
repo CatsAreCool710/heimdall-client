@@ -329,6 +329,26 @@ pub struct OutputRoute {
     pub device_id: i32,
 }
 
+/// Which microphone, and how it is opened.
+#[derive(uniffi::Record, Debug, Clone, Copy, Default)]
+pub struct InputRoute {
+    /// An input's id from AudioManager, or 0 for the one Android picks.
+    pub device_id: i32,
+    pub preset: InputPreset,
+}
+
+/// How the microphone is opened: as for a call (Android's own echo
+/// canceller and noise suppressor; a Bluetooth headset goes to call
+/// quality), as for speech recognition (no call path, so a Bluetooth
+/// headset stays on media quality), or plain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, uniffi::Enum)]
+pub enum InputPreset {
+    #[default]
+    Communication,
+    Recognition,
+    Generic,
+}
+
 /// What incoming voice plays as: media (the fastest, and not lowered under
 /// the screen reader), a call (as the earpiece needs, never silenced by Do
 /// Not Disturb), an alarm, or accessibility (at the screen reader's volume,
@@ -357,6 +377,8 @@ pub trait AudioRouting: Send + Sync {
     fn input_sending(&self, sending: bool);
     /// Where to play, asked as the speakers open.
     fn output_route(&self) -> OutputRoute;
+    /// Which microphone, and how, asked as it opens.
+    fn input_route(&self) -> InputRoute;
     /// The microphone stream's audio session, once open, for Android's own
     /// effects on it (noise suppressor, echo canceller, automatic gain).
     fn input_session(&self, session_id: i32);
@@ -622,6 +644,18 @@ impl heimdall_core::audio::AndroidAudio for RoutingBridge {
             device_id: r.device_id,
         }
     }
+    fn input_route(&self) -> heimdall_core::audio::InputRoute {
+        let r = self.0.input_route();
+        use heimdall_core::audio::InputPreset as Core;
+        heimdall_core::audio::InputRoute {
+            device_id: r.device_id,
+            preset: match r.preset {
+                InputPreset::Communication => Core::Communication,
+                InputPreset::Recognition => Core::Recognition,
+                InputPreset::Generic => Core::Generic,
+            },
+        }
+    }
 }
 
 /// The phone's microphone, or none: then a turn sends nothing.
@@ -827,10 +861,70 @@ pub fn start_session(login: LoginInfo, events: Arc<dyn EventSink>) -> Arc<Sessio
 }
 
 fn send_event(sink: &dyn EventSink, event: &Event) {
-    match serde_json::to_string(event) {
+    let json = match worded(event) {
+        Some(value) => serde_json::to_string(&value),
+        None => serde_json::to_string(event),
+    };
+    match json {
         Ok(json) => sink.event(json),
         Err(e) => tracing::warn!("an event that is not JSON: {e}"),
     }
+}
+
+/// An event with history items, with each item's words added as the
+/// desktop says them: `line` ("Kim, 14:02: on my way"), `excerpt` (what
+/// it says in short, for quoting it), and for a message `announcement`
+/// ("Kim in Lobby: on my way", what is read out as it comes). `None` for
+/// other events, which go as they are.
+fn worded(event: &Event) -> Option<serde_json::Value> {
+    let (conversation, items, key) = match event {
+        Event::Item {
+            conversation, item, ..
+        } => (conversation, std::slice::from_ref(item), "Item"),
+        Event::History {
+            conversation,
+            items,
+        } => (conversation, items.as_slice(), "History"),
+        _ => return None,
+    };
+    let mut value = serde_json::to_value(event).ok()?;
+    let body = value.get_mut(key)?;
+    let slots: Vec<&mut serde_json::Value> = match body.get_mut("items") {
+        Some(serde_json::Value::Array(list)) => list.iter_mut().collect(),
+        _ => vec![body.get_mut("item")?],
+    };
+    let name = engine::target_name(conversation);
+    for (slot, item) in slots.into_iter().zip(items) {
+        let serde_json::Value::Object(fields) = slot else {
+            continue;
+        };
+        for (field, words) in item_words(item, name) {
+            fields.insert(field.into(), words.into());
+        }
+    }
+    Some(value)
+}
+
+/// What [`worded`] adds to an item.
+fn item_words(
+    item: &heimdall_core::history::HistoryItem,
+    conversation: &str,
+) -> Vec<(&'static str, String)> {
+    let mut words = vec![("line", item.line()), ("excerpt", item.excerpt())];
+    if let Some(said) = item.announcement(conversation) {
+        words.push(("announcement", said));
+    }
+    words
+}
+
+/// A history item's line again, as the JSON an event gave it: its time
+/// reads differently as days pass ("14:02", then "Mon 14:02"). Empty
+/// for JSON that is not an item.
+#[uniffi::export]
+pub fn history_line(item_json: String) -> String {
+    serde_json::from_str::<heimdall_core::history::HistoryItem>(&item_json)
+        .map(|item| item.line())
+        .unwrap_or_default()
 }
 
 #[uniffi::export]
@@ -921,6 +1015,62 @@ mod tests {
             (dir, safe)
         });
         (guard, dir.path(), safe.clone())
+    }
+
+    #[test]
+    fn history_items_come_with_their_words() {
+        use heimdall_core::history::{HistoryItem, ItemKind};
+        let item = HistoryItem {
+            id: 1,
+            room: "room".into(),
+            seq: 0,
+            uid: "uid".into(),
+            at: 0,
+            from: "kim@example.org".into(),
+            name: "Kim".into(),
+            own: false,
+            kind: ItemKind::Text {
+                text: "on my way".into(),
+            },
+            reply: None,
+            reactions: Vec::new(),
+        };
+        let lobby = heimdall_proto::Target::Channel("Lobby".into());
+        let lines: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        struct Lines<'a>(&'a Mutex<Vec<String>>);
+        impl EventSink for Lines<'_> {
+            fn event(&self, json: String) {
+                self.0.lock().push(json);
+            }
+        }
+        send_event(
+            &Lines(&lines),
+            &Event::Item {
+                conversation: lobby.clone(),
+                item: item.clone(),
+                live: true,
+            },
+        );
+        send_event(
+            &Lines(&lines),
+            &Event::History {
+                conversation: lobby,
+                items: vec![item.clone()],
+            },
+        );
+        let sent: Vec<serde_json::Value> = lines
+            .lock()
+            .iter()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let one = &sent[0]["Item"]["item"];
+        assert_eq!(one["line"], item.line());
+        assert_eq!(one["excerpt"], "on my way");
+        assert_eq!(one["announcement"], "Kim in Lobby: on my way");
+        assert_eq!(sent[1]["History"]["items"][0]["line"], item.line());
+        // The item still reads back, and its line can be made again.
+        let json = one.to_string();
+        assert_eq!(history_line(json), item.line());
     }
 
     #[test]

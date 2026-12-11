@@ -27,7 +27,7 @@ use ndk::audio::{
 };
 use parking_lot::Mutex;
 
-use super::{Chunk, Playout, TurnGate};
+use super::{Chunk, MicBuf, Playout, TurnGate};
 
 /// How long the speakers stay open after the last sound.
 const QUIET_CLOSE: Duration = Duration::from_millis(1500);
@@ -64,6 +64,30 @@ pub struct OutputRoute {
     pub device_id: i32,
 }
 
+/// How the microphone is opened, which decides the path Android gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InputPreset {
+    /// As for a call: Android's own echo canceller and noise suppressor,
+    /// and with a Bluetooth headset, its call-quality link.
+    #[default]
+    Communication,
+    /// As for speech recognition: no call path, so a Bluetooth headset
+    /// can stay on media quality, with the microphone on the phone or a
+    /// wired one.
+    Recognition,
+    /// Plain capture.
+    Generic,
+}
+
+/// Which microphone, and how it is opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InputRoute {
+    /// An input device's id from Android's AudioManager, or 0 for the one
+    /// Android picks.
+    pub device_id: i32,
+    pub preset: InputPreset,
+}
+
 /// What the app does for sound: focus and routing.
 pub trait AndroidAudio: Send + Sync {
     /// The speakers are about to open (`true`) or have closed (`false`).
@@ -77,6 +101,10 @@ pub trait AndroidAudio: Send + Sync {
     fn input_sending(&self, _sending: bool) {}
     /// Where to play, asked as the speakers open.
     fn output_route(&self) -> OutputRoute;
+    /// Which microphone, and how, asked as it opens.
+    fn input_route(&self) -> InputRoute {
+        InputRoute::default()
+    }
     /// The microphone stream's audio session, once open, so the app can
     /// turn Android's own effects (noise suppressor, echo canceller,
     /// automatic gain) on or off for it.
@@ -337,9 +365,17 @@ fn open_input(
     let gate = gate.clone();
     let chunks = chunks.clone();
     let lost = lost.clone();
-    let stream = builder(AudioDirection::Input)
-        .map_err(|e| anyhow!("{e:?}"))?
-        .input_preset(AudioInputPreset::VoiceCommunication)
+    let route = app().map(|a| a.input_route()).unwrap_or_default();
+    let mut builder = builder(AudioDirection::Input).map_err(|e| anyhow!("{e:?}"))?;
+    if route.device_id != 0 {
+        builder = builder.device_id(route.device_id);
+    }
+    let stream = builder
+        .input_preset(match route.preset {
+            InputPreset::Communication => AudioInputPreset::VoiceCommunication,
+            InputPreset::Recognition => AudioInputPreset::VoiceRecognition,
+            InputPreset::Generic => AudioInputPreset::Generic,
+        })
         // An audio session of its own, for the app's effects on it.
         .session_id(None)
         .data_callback(Box::new(move |_, data: *mut c_void, frames: i32| {
@@ -347,7 +383,7 @@ fn open_input(
             // this call.
             let pcm = unsafe { std::slice::from_raw_parts(data.cast::<f32>(), frames as usize) };
             if gate.wanted() {
-                let _ = chunks.try_send(Chunk::Samples(pcm.to_vec()));
+                let _ = chunks.try_send(Chunk::Samples(MicBuf::filled(pcm.iter().copied())));
             }
             AudioCallbackResult::Continue
         }))

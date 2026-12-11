@@ -2515,6 +2515,9 @@ async fn connect(login: &Login) -> anyhow::Result<(Route, Option<String>)> {
 /// How long to wait for the server to give us the floor.
 const FLOOR_WAIT: Duration = Duration::from_secs(5);
 
+/// What the server says to a message past its budget, which it drops.
+const SLOW_DOWN: &str = "slow down";
+
 /// How long the encoder has to hand over a turn's last frame after
 /// letting go, before the turn ends without it.
 const RELEASE_WAIT: Duration = Duration::from_secs(2);
@@ -7392,7 +7395,13 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 // If the server closes the connection next and then
                 // refuses the kept login, this is why.
                 self.kept.told = Some((capitalize_sentence(&message), std::time::Instant::now()));
-                if self.talk_to == Some(Source::Echo) && self.awaiting_floor() {
+                // A request to talk to Echo is only ever turned down for
+                // going over the server's message budget; any other error
+                // is about something else, and the turn waits on.
+                if self.talk_to == Some(Source::Echo)
+                    && self.awaiting_floor()
+                    && message == SLOW_DOWN
+                {
                     self.refused(message)
                 } else {
                     self.say(message)
