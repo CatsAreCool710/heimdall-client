@@ -67,7 +67,7 @@ Enter on one puts `settings set NAME ` on the command line.
 | `duplex` | this computer | `full` or `half` |
 | `when-too-slow` | this computer | `turn-off`, `warn` or `nothing` |
 | `vox` | this computer | `on` or `off` |
-| `vox-sensitivity` | this computer | `low`, `medium` or `high` |
+| `vox-sensitivity` | this computer | `lowest`, `very-low`, `low`, `medium`, `high` or `very-high` |
 | `vox-hang` | this computer | `500`, `1000`, `1500`, `2000` or `3000` |
 | `replay-speed` | this computer | `100`, `125`, `150`, `175` or `200` |
 | `while-talking` | this computer | `play`, `quieter` or `silent` |
@@ -209,8 +209,12 @@ Hands-free does not start a turn while another voice plays, so the
 speakers cannot set it off, nor talk over the person who has the floor.
 Echo cancellation helps it further on speakers.
 
-- **Sensitivity** (`vox-sensitivity`): low counts only clear speech, for
-  a noisy room; high counts quieter speech too. Medium at first.
+- **Sensitivity** (`vox-sensitivity`): how sure it must be that you are
+  speaking, and for how long, before your turn starts. Lowest counts only
+  clear speech that goes on for 0.15 seconds, for a loud room; then very
+  low (0.1 seconds), low, medium (at first), high, and very high, which
+  counts quiet speech after 0.03 seconds, for a quiet room. What you said
+  just before it starts is sent all the same.
 - **How long it waits** after you stop before your turn ends
   (`vox-hang`): 0.5 to 3 seconds, 1 second at first, so a pause for
   breath does not end it.

@@ -269,50 +269,80 @@ impl WhenTooSlow {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VoxSensitivity {
-    /// Only clear speech: for a noisy room.
+    /// Only clear, steady speech: for a loud room.
+    Lowest,
+    VeryLow,
+    /// Clear speech: for a noisy room.
     Low,
     #[default]
     Medium,
-    /// Quieter speech too: for a quiet room or a soft voice.
     High,
+    /// Quiet speech too: for a quiet room or a soft voice.
+    VeryHigh,
 }
 
 impl VoxSensitivity {
-    pub const ALL: [VoxSensitivity; 3] = [
+    pub const ALL: [VoxSensitivity; 6] = [
+        VoxSensitivity::Lowest,
+        VoxSensitivity::VeryLow,
         VoxSensitivity::Low,
         VoxSensitivity::Medium,
         VoxSensitivity::High,
+        VoxSensitivity::VeryHigh,
     ];
 
     pub fn name(self) -> &'static str {
         match self {
+            VoxSensitivity::Lowest => "lowest",
+            VoxSensitivity::VeryLow => "very-low",
             VoxSensitivity::Low => "low",
             VoxSensitivity::Medium => "medium",
             VoxSensitivity::High => "high",
+            VoxSensitivity::VeryHigh => "very-high",
         }
     }
 
     pub fn describe(self) -> &'static str {
         match self {
-            VoxSensitivity::Low => "Low: only clear speech, for a noisy room",
+            VoxSensitivity::Lowest => "Lowest: only clear, steady speech, for a loud room",
+            VoxSensitivity::VeryLow => "Very low",
+            VoxSensitivity::Low => "Low: clear speech, for a noisy room",
             VoxSensitivity::Medium => "Medium",
-            VoxSensitivity::High => "High: quieter speech too, for a quiet room",
+            VoxSensitivity::High => "High",
+            VoxSensitivity::VeryHigh => "Very high: quiet speech too, for a quiet room",
         }
     }
 
     pub fn named(word: &str) -> Option<Self> {
+        let word = word.trim().replace(' ', "-");
         Self::ALL
             .into_iter()
-            .find(|s| s.name().eq_ignore_ascii_case(word.trim()))
+            .find(|s| s.name().eq_ignore_ascii_case(&word))
     }
 
     /// How likely speech must be, by RNNoise's reckoning, for VOX to
     /// count it.
     pub fn speech(self) -> f32 {
         match self {
+            VoxSensitivity::Lowest => 0.98,
+            VoxSensitivity::VeryLow => 0.95,
             VoxSensitivity::Low => 0.9,
-            VoxSensitivity::Medium => 0.75,
-            VoxSensitivity::High => 0.5,
+            VoxSensitivity::Medium => 0.8,
+            VoxSensitivity::High => 0.65,
+            VoxSensitivity::VeryHigh => 0.5,
+        }
+    }
+
+    /// How long speech must go on, in ms, before VOX opens: longer at the
+    /// low end, so a cough, a laugh or a knock does not. The pre-roll
+    /// (300 ms) still sends what came before.
+    pub fn start_ms(self) -> u16 {
+        match self {
+            VoxSensitivity::Lowest => 150,
+            VoxSensitivity::VeryLow => 100,
+            VoxSensitivity::Low => 60,
+            VoxSensitivity::Medium => 40,
+            VoxSensitivity::High | VoxSensitivity::VeryHigh => 30,
         }
     }
 }

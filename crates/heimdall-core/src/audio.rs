@@ -963,7 +963,7 @@ impl VoxDetector {
             resampler: Resampler::new(device_rate, SAMPLE_RATE),
             state: nnnoiseless::DenoiseState::new(),
             raw: Vec::new(),
-            gate: VoxGate::new(sensitivity.speech(), hang_ms),
+            gate: VoxGate::new(sensitivity.speech(), sensitivity.start_ms(), hang_ms),
             config: (sensitivity, hang_ms),
         }
     }
@@ -1000,6 +1000,9 @@ impl VoxDetector {
 /// the hang time.
 struct VoxGate {
     threshold: f32,
+    /// Frames of likely speech in a row before VOX opens, so a click or
+    /// a cough does not.
+    start_frames: u32,
     hang_frames: u32,
     likely: u32,
     quiet: u32,
@@ -1007,14 +1010,11 @@ struct VoxGate {
 }
 
 impl VoxGate {
-    /// Frames of likely speech in a row (30 ms) before VOX opens, so a
-    /// click or a cough does not.
-    const START_FRAMES: u32 = 3;
-
-    fn new(threshold: f32, hang_ms: u16) -> Self {
+    fn new(threshold: f32, start_ms: u16, hang_ms: u16) -> Self {
         VoxGate {
             threshold,
-            hang_frames: u32::from(hang_ms) / 10,
+            start_frames: (u32::from(start_ms) / 10).max(1),
+            hang_frames: (u32::from(hang_ms) / 10).max(1),
             likely: 0,
             quiet: 0,
             speaking: false,
@@ -1031,7 +1031,7 @@ impl VoxGate {
             self.likely = 0;
             self.quiet += 1;
         }
-        if !self.speaking && self.likely >= Self::START_FRAMES {
+        if !self.speaking && self.likely >= self.start_frames {
             self.speaking = true;
             return Some(true);
         }
@@ -2712,7 +2712,7 @@ mod tests {
 
     #[test]
     fn vox_opens_on_speech_not_a_click_and_closes_after_the_hang() {
-        let mut g = VoxGate::new(0.75, 500);
+        let mut g = VoxGate::new(0.75, 30, 500);
         // A click: two likely frames.
         assert_eq!(g.frame(0.9), None);
         assert_eq!(g.frame(0.9), None);
@@ -2731,6 +2731,27 @@ mod tests {
         }
         assert_eq!(g.frame(0.0), Some(false));
         assert_eq!(g.frame(0.0), None);
+    }
+
+    #[test]
+    fn lower_vox_sensitivity_needs_surer_and_longer_speech() {
+        use crate::audio_settings::VoxSensitivity;
+        let frames_to_open = |s: VoxSensitivity, speech: f32| {
+            let mut g = VoxGate::new(s.speech(), s.start_ms(), 1000);
+            (1..=30).find(|_| g.frame(speech) == Some(true))
+        };
+        // A laugh or a knock: fairly likely speech for 80 ms.
+        assert_eq!(frames_to_open(VoxSensitivity::Lowest, 0.96), None);
+        assert_eq!(frames_to_open(VoxSensitivity::Medium, 0.96), Some(4));
+        assert_eq!(frames_to_open(VoxSensitivity::VeryHigh, 0.6), Some(3));
+        assert_eq!(frames_to_open(VoxSensitivity::Lowest, 0.99), Some(15));
+        let mut sure = VoxSensitivity::ALL.map(|s| (s.speech(), s.start_ms()));
+        sure.reverse();
+        assert!(sure.is_sorted(), "each step lower is at least as sure");
+        assert_eq!(
+            VoxSensitivity::named("very low"),
+            Some(VoxSensitivity::VeryLow)
+        );
     }
 
     #[test]

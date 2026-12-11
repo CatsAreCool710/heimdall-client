@@ -108,8 +108,8 @@ pub const SETTINGS: &[Setting] = &[
     },
     Setting {
         name: "vox-sensitivity",
-        about: "How sure hands-free must be that you are speaking: low only for clear speech, in a noisy room; high for quieter speech too.",
-        values: "low, medium or high",
+        about: "How sure hands-free must be that you are speaking, and for how long, before it talks for you: lowest only for clear, steady speech, in a loud room; very high for quiet speech too.",
+        values: "lowest, very-low, low, medium, high or very-high",
         account: false,
     },
     Setting {
