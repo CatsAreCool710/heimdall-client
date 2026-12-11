@@ -2,7 +2,7 @@
 //! transmission tones.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
 
 // No lock poisoning: a panic on the audio thread must not stop the engine.
@@ -694,8 +694,9 @@ impl MicEncoder {
     }
 }
 
-/// Whether echo cancellation wants what the speakers play.
-static ECHO_REFERENCE: AtomicBool = AtomicBool::new(false);
+/// How many echo cancellers want what the speakers play: while any do,
+/// the mixer hands it over.
+static ECHO_REFERENCE: AtomicUsize = AtomicUsize::new(0);
 
 /// What the speakers played lately, at their rate, for echo cancellation
 /// to take out of the microphone: handed over by the mixer once a buffer,
@@ -733,7 +734,6 @@ impl Processor {
         use sonora::config::{EchoCanceller, GainController2};
         let (echo, gain) = (settings.echo_cancellation, settings.auto_gain);
         if !echo && !gain {
-            ECHO_REFERENCE.store(false, Ordering::Relaxed);
             return None;
         }
         let config = sonora::Config {
@@ -751,7 +751,9 @@ impl Processor {
             .build();
         // Only what is played from now on counts.
         FAR_END.lock().samples.clear();
-        ECHO_REFERENCE.store(echo, Ordering::Relaxed);
+        if echo {
+            ECHO_REFERENCE.fetch_add(1, Ordering::Relaxed);
+        }
         Some(Processor {
             apm,
             echo,
@@ -817,7 +819,7 @@ impl Processor {
 impl Drop for Processor {
     fn drop(&mut self) {
         if self.echo {
-            ECHO_REFERENCE.store(false, Ordering::Relaxed);
+            ECHO_REFERENCE.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
@@ -1345,7 +1347,7 @@ impl Playout {
             self.prebuffer = (self.prebuffer * 3 / 2).min(self.per_ms * MOST_PREBUFFER_MS as usize);
         }
         let sample = self.tones.pop_front().unwrap_or(0.0) + voices * self.ducked.unwrap_or(1.0);
-        if ECHO_REFERENCE.load(Ordering::Relaxed) {
+        if ECHO_REFERENCE.load(Ordering::Relaxed) > 0 {
             self.played.push(sample);
         }
         sample
@@ -2222,7 +2224,8 @@ mod tests {
             ..Default::default()
         };
         let mut p = Processor::new(&settings).expect("on");
-        assert!(ECHO_REFERENCE.load(Ordering::Relaxed));
+        // Tests run side by side: others may hold their own.
+        assert!(ECHO_REFERENCE.load(Ordering::Relaxed) >= 1);
         // A quiet voice-like tone, two seconds, in uneven pieces.
         let quiet: Vec<f32> = (0..SAMPLE_RATE as usize * 2)
             .map(|i| (i as f32 / 48_000.0 * 220.0 * std::f32::consts::TAU).sin() * 0.02)
@@ -2239,7 +2242,6 @@ mod tests {
             "automatic gain lifts it"
         );
         drop(p);
-        assert!(!ECHO_REFERENCE.load(Ordering::Relaxed));
         // Both off: nothing is done.
         assert!(Processor::new(&Default::default()).is_none());
     }
