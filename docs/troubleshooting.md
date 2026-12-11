@@ -45,8 +45,9 @@ follow one turn through the log, search for its id.
 
 A diagnostic report is a zip file to send with a bug report. It holds:
 
-- `report.txt`: the app's version, the system (Windows or Linux, and the
-  processor type), the log level, and this computer's settings (such as
+- `report.txt`: the app's version and build (the commit it was made
+  from), the system (Windows or Linux, and the processor type), the log
+  level, and this computer's settings (such as
   speech, sounds, history limits and, in the desktop app, the talk key
   and whether it is connected). It does not hold your address, server,
   display name, status, contacts or channels;
@@ -70,7 +71,7 @@ everything, make it happen, then save a report.
 
 If the program stopped because of a fault in it, it wrote a crash report
 first: a file named `crash-` followed by the date and time and `.txt`,
-in the log folder. It holds the version, what went wrong, where in the
+in the log folder. It holds the version and build, what went wrong, where in the
 program, and the path the program took there; nothing of yours. The ten
 newest are kept.
 

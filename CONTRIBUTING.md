@@ -84,6 +84,15 @@ inherits; release tags are `vX.Y.Z`. Before 1.0, a breaking change or a new
 feature raises the minor version and a fix the patch version.
 `rust-version` there is the oldest Rust it builds with; CI checks it.
 
+A build names itself from git, with `heimdall-build` from the protocol
+repository. A dev build is `X.Y.Z-dev.N`: N, the build number, is the
+number of commits, and X.Y.Z is the version in `Cargo.toml`, or the next
+patch version once that one is released. Only `HEIMDALL_RELEASE=1` makes a
+release build, named `X.Y.Z`. Every build also records its commit, that
+commit's date, whether files had changes on top, and the protocol commit:
+`heimdall --version` and Help, About Heimdall show them, and crash
+reports, the log and diagnostic reports include them.
+
 `protocol/` is the heimdall-protocol repository, pinned to one commit.
 Change the protocol there first, then move the pin here
 (`git -C protocol pull`, commit `protocol` as `build(protocol): ...`).
@@ -105,10 +114,15 @@ git switch dev && git merge main && git push
 The script runs the checks, sets the version, adds the release to the
 changelog, commits and tags.
 
-CI builds the Windows downloads on every push (`scripts/package-windows.ps1`:
-the installer and the portable zip); attach those to the release. It builds
-no Linux packages: `scripts/package-linux.sh` and the Arch packages are
-built locally.
+CI builds the Windows downloads on every push, to check the packaging
+(`scripts/package-windows.ps1`: the installer and the portable zip).
+
+Every push to `dev` that passes CI becomes a dev build: a pre-release on
+GitHub tagged `vX.Y.Z-dev.N`, with the Windows installer, the portable zip
+and the Linux download (`scripts/package-linux.sh`). The newest three are
+kept. For a release, build the downloads (and the Arch packages) on `main`
+once it is tagged, with `HEIMDALL_RELEASE=1` set, and attach them to the
+release.
 
 Anything worth saying that commit messages do not, write by hand under
 `## [Unreleased]` at the top of `CHANGELOG.md`; at release it joins that

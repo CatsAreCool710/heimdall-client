@@ -321,8 +321,9 @@ conversation.
 |------|----------|--------------|
 | Keys | F1 | Lists the keys in a message box. |
 | Message of the day | | Says the server's message of the day again, and writes it in the activity log. |
-| Save a diagnostic report... | | Asks where to save a zip file with the version, the system, this computer's settings and the last two log files, to send with a bug report. Nothing is sent. See [troubleshooting](troubleshooting.md#a-diagnostic-report). |
+| Save a diagnostic report... | | Asks where to save a zip file with the version and build, the system, this computer's settings and the last two log files, to send with a bug report. Nothing is sent. See [troubleshooting](troubleshooting.md#a-diagnostic-report). |
 | Open the log folder | | Opens the folder with the diagnostic logs and crash reports. |
+| About Heimdall | | Says the version, such as 0.1.1-dev.57 for a dev build, and the build: the commit it was made from and its date, and the protocol commit. A bug report should name it. |
 
 If Heimdall closed unexpectedly the last time, a dialog says so once
 when it starts: "Heimdall closed unexpectedly last time. A crash report
