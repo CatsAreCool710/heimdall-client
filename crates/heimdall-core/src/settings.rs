@@ -7,7 +7,7 @@
 //! ([`crate::terminal::Saved`]). The desktop app shows the same ones in its
 //! Account and Settings dialogs.
 
-use heimdall_proto::{Availability, MAX_DISPLAY_NAME, MAX_STATUS_MESSAGE, Status};
+use heimdall_proto::{Availability, MAX_DISPLAY_NAME, MAX_STATUS_MESSAGE, SortOrder, Status};
 
 use crate::engine::Command;
 use crate::history::Limits;
@@ -53,6 +53,18 @@ pub const SETTINGS: &[Setting] = &[
         account: true,
     },
     Setting {
+        name: "sort",
+        about: "How the conversation lists are ordered after the pinned ones, on every device.",
+        values: "added, name, online or recent",
+        account: true,
+    },
+    Setting {
+        name: "sort-here",
+        about: "How the conversation lists are ordered on this device, whatever the account says.",
+        values: "added, name, online or recent, or account to follow the account's",
+        account: false,
+    },
+    Setting {
         name: "say-listeners",
         about: "Say how many can hear when your turn starts, as in To Testers, 4 can hear.",
         values: "on or off",
@@ -96,6 +108,8 @@ pub struct Values {
     pub display_name: String,
     pub status: Status,
     pub auto_join: bool,
+    pub sort: SortOrder,
+    pub sort_here: Option<SortOrder>,
     pub say_listeners: bool,
     pub sounds: Option<String>,
     pub history: Limits,
@@ -108,6 +122,8 @@ impl Default for Values {
             display_name: String::new(),
             status: Status::default(),
             auto_join: false,
+            sort: SortOrder::default(),
+            sort_here: None,
             say_listeners: true,
             sounds: None,
             history: Limits::default(),
@@ -227,6 +243,8 @@ impl Values {
             "status" => self.status.availability.label().to_string(),
             "status-message" => none(&self.status.message),
             "auto-join" => shown(self.auto_join).into(),
+            "sort" => self.sort.name().into(),
+            "sort-here" => self.sort_here.map_or("account", SortOrder::name).into(),
             "say-listeners" => shown(self.say_listeners).into(),
             "sounds" => self.sounds.clone().unwrap_or_else(|| "built-in".into()),
             "history-messages" => self.history.texts.to_string(),
@@ -305,6 +323,19 @@ impl Values {
                 self.auto_join = on_off(value).ok_or_else(bad)?;
                 Change::Engine(Command::SetAutoJoin(self.auto_join))
             }
+            "sort" => {
+                self.sort = SortOrder::named(value).ok_or_else(bad)?;
+                Change::Engine(Command::SetSort(self.sort))
+            }
+            "sort-here" => {
+                self.sort_here =
+                    if matches!(value.trim().to_lowercase().as_str(), "account" | "same") {
+                        None
+                    } else {
+                        Some(SortOrder::named(value).ok_or_else(bad)?)
+                    };
+                Change::Engine(Command::SetLocalSort(self.sort_here))
+            }
             "say-listeners" => {
                 self.say_listeners = on_off(value).ok_or_else(bad)?;
                 Change::Local(Some(Command::SayListeners(self.say_listeners)))
@@ -373,6 +404,21 @@ mod tests {
             Change::Local(Some(Command::SayListeners(false)))
         );
         assert_eq!(v.get("say-listeners").unwrap(), "off");
+        assert_eq!(
+            v.set("sort", "Name").unwrap(),
+            Change::Engine(Command::SetSort(SortOrder::Name))
+        );
+        assert_eq!(v.get("sort").unwrap(), "name");
+        assert_eq!(v.get("sort-here").unwrap(), "account");
+        assert_eq!(
+            v.set("sort-here", "recent").unwrap(),
+            Change::Engine(Command::SetLocalSort(Some(SortOrder::Recent)))
+        );
+        assert_eq!(
+            v.set("sort-here", "account").unwrap(),
+            Change::Engine(Command::SetLocalSort(None))
+        );
+        assert!(v.set("sort", "loud").is_err());
         v.set("history-megabytes", "50").unwrap();
         assert_eq!(v.history.total_bytes, 50 << 20);
         assert_eq!(v.get("history-megabytes").unwrap(), "50");

@@ -115,7 +115,7 @@ with it.
 
 The Applications key, Shift+F10 or a right-click opens the selected
 conversation's menu: Talk, Write a message, Play missed turns, Who can
-hear, Mute or Unmute, Mute or Unmute voice, Mute, voice, volume and read aloud, Verify (a contact) and Remove.
+hear, Mute or Unmute, Mute or Unmute voice, Pin to the top or Unpin, Conversation settings, Verify (a contact) and Remove.
 A right-click acts on the row that is selected, so select the row first.
 
 ### Talking
@@ -241,7 +241,7 @@ from any other message.
 - **Ctrl+G** (Talk, Nudge) gets the selected contact's attention with a
   sound and "Kim nudged you". In a channel, only its admins can nudge.
 - File, Settings, Speech, "Read messages out as they come" turns reading
-  off for all conversations; Conversations, Mute, voice, volume and read aloud sets it
+  off for all conversations; Conversations, Conversation settings sets it
   for one.
 
 ### Missed voice
@@ -306,11 +306,12 @@ lists them.
 | Who can hear | Ctrl+Shift+W | Lists everyone who can hear the selected conversation, from its encryption: display name, address, devices and whether you verified them. |
 | Mute | Ctrl+Shift+U | A tick box: the selected conversation's messages and nudges make no sound and are not spoken. They are still kept. |
 | Mute voice | | A tick box: the selected conversation's voices do not play, and their turns are not said. A contact's voice is muted everywhere, channels included; a channel's for everyone in it. |
-| Mute, voice, volume and read aloud... | | Mute; mute voice; the volume on every device of your account, 0% to 200%; the volume on this computer only, which counts here instead of the account's unless it is "The same as the account's"; and whether its messages are read aloud: on, off, or as the app's setting says. A contact's volume is their voice everywhere, channels included; in a channel, its volume and the talker's multiply. |
+| Pin to the top | Ctrl+Shift+T | A tick box: the selected conversation stays at the top of its list. This computer's own pin changes if it has one, otherwise the account's. See [pinning and sorting](settings.md#pinning-and-sorting). |
+| Conversation settings... | | Pinned on every device of your account; pinned on this computer: the same as the account's, pinned here, or not pinned here; mute; mute voice; the volume on every device of your account, 0% to 200%; the volume on this computer only, which counts here instead of the account's unless it is "The same as the account's"; and whether its messages are read aloud: on, off, or as the app's setting says. A contact's volume is their voice everywhere, channels included; in a channel, its volume and the talker's multiply. |
 | Clear activity log | | Empties the activity box. |
 
-Mute, voice, volume and read aloud go to every device of your account;
-the volume on this computer only stays on this computer.
+Pins, mute, voice, volume and read aloud go to every device of your
+account; the pin and volume on this computer only stay on this computer.
 
 ### Channel
 
@@ -399,6 +400,7 @@ larger by dragging its edge; the controls grow with it.
 | Invitations | "Join invitations from verified contacts at once"; Invitations waiting; Invite someone to this server. |
 | Security | Change password; Authenticator app, backup codes and passkeys; Open my account page (if the server has web pages). |
 | Keys and devices | Devices; Link a device; Make a new recovery key; Change keys and unlink other devices; Start over with new keys. |
+| Lists | Sort the conversation lists, on every device: in the order added, by name, online first, or most recent first. Pinned conversations come first. |
 
 If a display name or status message is too long, OK says so and leaves
 the dialog open at that box.
@@ -438,6 +440,7 @@ the Account dialog.
 | History | Most messages per conversation (10,000 at first), most voice turns per conversation (1,000), most space in all (200 megabytes); Clear all history. |
 | Scripting | "Let scripts and other programs control Heimdall". See [scripting](scripting.md). |
 | Diagnostics | The diagnostic log: off, normal, detailed, or "Everything (trace), until Heimdall next starts"; Open the log folder. |
+| Lists | Sort the conversation lists on this computer: as your account says, or an order of its own. |
 | Window | Closing, minimising or starting puts Heimdall in [the notification area](#the-notification-area). Windows and Linux. |
 
 ### The Sounds page

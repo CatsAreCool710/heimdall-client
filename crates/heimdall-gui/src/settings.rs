@@ -12,7 +12,9 @@ use heimdall_core::engine::{self, Command, Hearer};
 use heimdall_core::history::Limits;
 use heimdall_core::logs;
 use heimdall_core::sounds;
-use heimdall_proto::{Availability, MAX_DISPLAY_NAME, MAX_STATUS_MESSAGE, Status, Target};
+use heimdall_proto::{
+    Availability, MAX_DISPLAY_NAME, MAX_STATUS_MESSAGE, SortOrder, Status, Target,
+};
 use wxdragon::prelude::*;
 
 use crate::{App, GAP, Item, Shared, action};
@@ -228,7 +230,13 @@ pub(crate) fn account_dialog(app: &Shared) {
     let paged = Paged::new(
         &frame,
         "Account",
-        &["Profile", "Invitations", "Security", "Keys and devices"],
+        &[
+            "Profile",
+            "Invitations",
+            "Security",
+            "Keys and devices",
+            "Lists",
+        ],
     );
     paged.text(
         0,
@@ -286,8 +294,32 @@ pub(crate) fn account_dialog(app: &Shared) {
     );
     paged.command(3, "&Start over with new keys...", app, crate::ID_START_OVER);
 
+    let sort_now = app.borrow().sort;
+    let sort_names: Vec<String> = SortOrder::ALL.iter().map(|o| sort_name(*o)).collect();
+    let sort_names: Vec<&str> = sort_names.iter().map(String::as_str).collect();
+    let sort = paged.choice(
+        4,
+        "&Sort the conversation lists",
+        &sort_names,
+        SortOrder::ALL
+            .iter()
+            .position(|o| *o == sort_now)
+            .unwrap_or(0),
+    );
+    paged.text(
+        4,
+        "Pinned conversations come first, then the rest in this order, on every device of your account. A computer can have its own order, in its Settings, Lists. Pin a conversation with Ctrl+Shift+T.",
+    );
+
     let app = app.clone();
     paged.run(move || {
+        if let Some(order) = sort
+            .get_selection()
+            .and_then(|n| SortOrder::ALL.get(n as usize).copied())
+            && order != app.borrow().sort
+        {
+            app.borrow().send(Command::SetSort(order));
+        }
         let mut a = app.borrow_mut();
         let name = display.get_value().trim().to_string();
         if name.chars().count() > MAX_DISPLAY_NAME {
@@ -369,6 +401,7 @@ pub(crate) fn settings_dialog(app: &Shared) {
             "History",
             "Scripting",
             "Diagnostics",
+            "Lists",
             #[cfg(any(windows, target_os = "linux"))]
             "Window",
         ],
@@ -406,7 +439,7 @@ pub(crate) fn settings_dialog(app: &Shared) {
     let read = paged.check(3, "&Read messages out as they come", read);
     paged.text(
         3,
-        "A conversation can have its own: select it, then Conversations, Mute, voice, volume and read aloud.",
+        "A conversation can have its own: select it, then Conversations, Conversation settings.",
     );
 
     let (microphone, speakers, deafen) = audio_page(&paged, 1, app);
@@ -468,32 +501,34 @@ pub(crate) fn settings_dialog(app: &Shared) {
     #[cfg(any(windows, target_os = "linux"))]
     let tray_checks = {
         paged.text(
-            7,
+            8,
             "Heimdall can keep running in the notification area, beside the clock, with its window hidden. Starting Heimdall again, or choosing its icon there, brings the window back; File, Quit closes it.",
         );
         (
             paged.check(
-                7,
+                8,
                 "&Closing the window (Alt+F4) puts Heimdall in the notification area",
                 tray.close,
             ),
             paged.check(
-                7,
+                8,
                 "&Minimising puts Heimdall in the notification area",
                 tray.minimize,
             ),
             paged.check(
-                7,
+                8,
                 "&Start in the notification area when the login is saved",
                 tray.start,
             ),
         )
     };
+    let sort_here = sort_page(&paged, 7, app);
     #[cfg(not(any(windows, target_os = "linux")))]
     let _ = tray;
     let app = app.clone();
     paged.run(move || {
         apply_audio(&app, &microphone, &speakers, &deafen);
+        sort_here.apply(&app);
         let mut a = app.borrow_mut();
         #[cfg(any(windows, target_os = "linux"))]
         {
@@ -612,9 +647,64 @@ fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> (AudioPage, AudioPage, 
     );
     paged.text(
         i,
-        "These hold for every Heimdall app on this computer. A device that is not connected is kept, and used again when it is back; the default plays meanwhile. Each conversation's own volume and voice mute are in Conversations, Mute, voice, volume and read aloud.",
+        "These hold for every Heimdall app on this computer. A device that is not connected is kept, and used again when it is back; the default plays meanwhile. Each conversation's own volume and voice mute are in Conversations, Conversation settings.",
     );
     (microphone, speakers, deafen)
+}
+
+/// A sort order as the choices list it.
+fn sort_name(order: SortOrder) -> String {
+    let words = order.describe();
+    let mut chars = words.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// What the Lists page of Settings shows, to apply.
+struct SortPage {
+    choice: Choice,
+    now: Option<SortOrder>,
+}
+
+impl SortPage {
+    fn apply(&self, app: &Shared) {
+        let wanted = self
+            .choice
+            .get_selection()
+            .and_then(|n| (n as usize).checked_sub(1))
+            .and_then(|n| SortOrder::ALL.get(n).copied());
+        let a = app.borrow();
+        if wanted != self.now && a.logged_in() {
+            a.send(Command::SetLocalSort(wanted));
+        }
+    }
+}
+
+/// Settings, Lists: this computer's own order for the lists.
+fn sort_page(paged: &Paged, i: usize, app: &Shared) -> SortPage {
+    let (account, here) = {
+        let a = app.borrow();
+        (a.sort, a.sort_here)
+    };
+    let mut names = vec![format!("As your account says ({})", account.describe())];
+    names.extend(SortOrder::ALL.iter().map(|o| sort_name(*o)));
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let at = here
+        .and_then(|h| SortOrder::ALL.iter().position(|o| *o == h))
+        .map_or(0, |n| n + 1);
+    let choice = paged.choice(
+        i,
+        "&Sort the conversation lists on this computer",
+        &names,
+        at,
+    );
+    paged.text(
+        i,
+        "Pinned conversations come first, then the rest in this order. A conversation can be pinned on this computer only in Conversations, Conversation settings.",
+    );
+    SortPage { choice, now: here }
 }
 
 /// Takes what the Audio page says: through the engine when logged in, so
@@ -917,7 +1007,7 @@ fn sounds_page(paged: &Paged, i: usize, app: &Shared) {
     });
 }
 
-/// Conversations, Mute, voice, volume and read aloud: the selected conversation's own
+/// Conversations, Conversation settings: the selected conversation's own
 /// switches.
 pub(crate) fn conversation_dialog(app: &Shared) {
     let (frame, item, global) = {
@@ -928,13 +1018,15 @@ pub(crate) fn conversation_dialog(app: &Shared) {
         app.borrow_mut().say("Select a conversation first.");
         return;
     };
-    let (muted, voice_muted, read_aloud, volume, local_volume) = match &item {
+    let (muted, voice_muted, read_aloud, volume, local_volume, pinned, local_pinned) = match &item {
         Item::Channel(c) => (
             c.muted,
             c.voice_muted,
             c.read_aloud,
             c.volume.unwrap_or(100),
             c.local_volume,
+            c.pinned,
+            c.local_pinned,
         ),
         Item::Contact(c) => (
             c.muted,
@@ -942,6 +1034,8 @@ pub(crate) fn conversation_dialog(app: &Shared) {
             c.read_aloud,
             c.volume.unwrap_or(100),
             c.local_volume,
+            c.pinned,
+            c.local_pinned,
         ),
     };
     // A contact is a person: "their", not "its".
@@ -954,13 +1048,36 @@ pub(crate) fn conversation_dialog(app: &Shared) {
     };
     let target = item.target();
     let name = engine::target_name(&target).to_string();
-    let dialog = Dialog::builder(
-        &frame,
-        &format!("{name}: mute, voice, volume and read aloud"),
-    )
-    .build();
+    let dialog = Dialog::builder(&frame, &format!("{name}: conversation settings")).build();
     let gap = dialog.from_dip_int(GAP);
     let sizer = BoxSizer::builder(Orientation::Vertical).build();
+    let pin = CheckBox::builder(&dialog)
+        .with_label("&Pinned to the top of the list, on every device of your account")
+        .build();
+    pin.set_value(pinned);
+    sizer.add(&pin, 0, SizerFlag::All, gap);
+    let pin_here_label = StaticText::builder(&dialog)
+        .with_label("Pi&nned on this computer")
+        .build();
+    sizer.add(
+        &pin_here_label,
+        0,
+        SizerFlag::Left | SizerFlag::Right | SizerFlag::Top,
+        gap,
+    );
+    let pin_here = Choice::builder(&dialog)
+        .with_choices(vec![
+            "The same as the account's".into(),
+            "Pinned here".into(),
+            "Not pinned here".into(),
+        ])
+        .with_selection(Some(match local_pinned {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        }))
+        .build();
+    sizer.add(&pin_here, 0, SizerFlag::Expand | SizerFlag::All, gap);
     let mute = CheckBox::builder(&dialog)
         .with_label(&format!(
             "&Mute: {its} messages and nudges make no sound and are not spoken"
@@ -1077,9 +1194,20 @@ pub(crate) fn conversation_dialog(app: &Shared) {
     ok.set_default();
     dialog.set_sizer_and_fit(sizer, true);
     dialog.centre();
-    mute.set_focus();
+    pin.set_focus();
     if dialog.show_modal() == ID_OK {
         let a = app.borrow();
+        if pin.get_value() != pinned {
+            a.send(Command::SetPinned(target.clone(), pin.get_value()));
+        }
+        let pin_wanted = match pin_here.get_selection() {
+            Some(1) => Some(true),
+            Some(2) => Some(false),
+            _ => None,
+        };
+        if pin_wanted != local_pinned {
+            a.send(Command::SetLocalPinned(target.clone(), pin_wanted));
+        }
         if mute.get_value() != muted {
             a.send(Command::SetMuted(target.clone(), mute.get_value()));
         }

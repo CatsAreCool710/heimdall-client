@@ -1288,6 +1288,81 @@ async fn an_unverified_contact_whose_keys_change_gets_a_gentle_notice() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn pins_and_the_sort_order_put_the_lists_in_order() {
+    use heimdall_proto::SortOrder;
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    for name in ["Beta", "Alpha", "Gamma"] {
+        kim.send(Command::CreateChannel(name.into()));
+        kim.wait(|e| matches!(e, Event::Lists { channels, .. } if channels.iter().any(|c| c.name == name)))
+            .await;
+    }
+    let order = |want: &'static [&'static str]| {
+        move |channels: &[heimdall_proto::ChannelInfo], _: &[heimdall_proto::ContactInfo]| {
+            channels.iter().map(|c| c.name.as_str()).collect::<Vec<_>>() == want
+        }
+    };
+    // As added, at first.
+    kim.wait_lists(order(&["Beta", "Alpha", "Gamma"])).await;
+
+    kim.send(Command::SetSort(SortOrder::Name));
+    kim.wait(|e| {
+        matches!(
+            e,
+            Event::Sort {
+                account: SortOrder::Name,
+                here: None
+            }
+        )
+    })
+    .await;
+    kim.wait_lists(order(&["Alpha", "Beta", "Gamma"])).await;
+
+    // Pinned first, on the account.
+    kim.send(Command::SetPinned(Target::Channel("Gamma".into()), true));
+    kim.wait_say("Gamma: pinned;").await;
+    let (channels, _) = kim.wait_lists(order(&["Gamma", "Alpha", "Beta"])).await;
+    assert!(channels[0].pinned && channels[0].is_pinned());
+
+    // This device's own: Gamma unpinned here, Beta pinned here, added order.
+    kim.send(Command::SetLocalPinned(
+        Target::Channel("Gamma".into()),
+        Some(false),
+    ));
+    kim.wait_say("Gamma: not pinned on this device").await;
+    kim.send(Command::SetLocalPinned(
+        Target::Channel("Beta".into()),
+        Some(true),
+    ));
+    kim.wait_say("Beta: pinned on this device").await;
+    kim.send(Command::SetLocalSort(Some(SortOrder::Added)));
+    kim.wait(|e| {
+        matches!(
+            e,
+            Event::Sort {
+                account: SortOrder::Name,
+                here: Some(SortOrder::Added)
+            }
+        )
+    })
+    .await;
+    let (channels, _) = kim.wait_lists(order(&["Beta", "Alpha", "Gamma"])).await;
+    let gamma = channels.iter().find(|c| c.name == "Gamma").unwrap();
+    assert!(gamma.pinned && !gamma.is_pinned());
+
+    // Following the account again.
+    kim.send(Command::SetLocalPinned(
+        Target::Channel("Gamma".into()),
+        None,
+    ));
+    kim.wait_say("Gamma: pinned, as your account says.").await;
+    kim.send(Command::SetLocalSort(None));
+    kim.wait_say("Lists sorted as your account says: by name.")
+        .await;
+    kim.wait_lists(order(&["Beta", "Gamma", "Alpha"])).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn contacts_online_on_connecting_are_counted_not_each_said() {
     let server = start_server().await;
     let dir = tempfile::tempdir().unwrap();

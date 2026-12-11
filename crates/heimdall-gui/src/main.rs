@@ -124,6 +124,7 @@ const ID_REPLY_MODE: i32 = 1087;
 const ID_ADMIN_RESTART: i32 = 1088;
 const ID_DEAFEN: i32 = 1089;
 const ID_MUTE_VOICE: i32 = 1090;
+const ID_PIN: i32 = 1091;
 
 /// The space between controls, in device-independent pixels.
 const GAP: i32 = 8;
@@ -148,7 +149,7 @@ const QUIT_ARGUMENT: &str = "--quit";
 const KEYS_HELP: &str = "Ctrl+T starts talking, and Ctrl+T again stops, from anywhere in the window.\n\
 Ctrl+E selects Echo, the test contact that plays back what you say.\n\
 Ctrl+N makes a new channel, public or invite-only. Ctrl+Shift+A adds an existing channel. Ctrl+K adds a contact. Ctrl+Shift+I invites a contact to the selected channel. Ctrl+Shift+J shows contact requests and invitations waiting.\n\
-Ctrl+D removes the selected conversation. Ctrl+W says who is online in the selected channel. Ctrl+Shift+W lists who can hear the selected conversation, from its encryption, and whether each is verified. Ctrl+Shift+U mutes or unmutes its messages and nudges, and Conversations, Mute voice its voices; Conversations, Mute, voice, volume and read aloud also sets how loud it plays and whether its messages are read out. Ctrl+Shift+D deafens you: nobody's voice plays until you press it again. The Applications key or Shift+F10 on the conversation list opens its menu. Channels and contacts are on two tabs; Ctrl+Tab and Ctrl+Shift+Tab move between them, and the selected row of the tab shown is the one you talk to.\n\
+Ctrl+D removes the selected conversation. Ctrl+W says who is online in the selected channel. Ctrl+Shift+W lists who can hear the selected conversation, from its encryption, and whether each is verified. Ctrl+Shift+U mutes or unmutes its messages and nudges, and Conversations, Mute voice its voices; Ctrl+Shift+T pins it to the top of the list. Conversations, Conversation settings also sets how loud it plays, whether its messages are read out, and its pin and volume on this computer only. Ctrl+Shift+D deafens you: nobody's voice plays until you press it again. The Applications key or Shift+F10 on the conversation list opens its menu. Channels and contacts are on two tabs; Ctrl+Tab and Ctrl+Shift+Tab move between them, and the selected row of the tab shown is the one you talk to.\n\
 Ctrl+Shift+V shows the safety words to compare with the selected contact, to verify them.\n\
 Ctrl+M writes a message to the selected conversation. Ctrl+G nudges the selected contact, or the selected channel for its admins.\n\
 Ctrl+P plays the missed turns of the selected conversation; Ctrl+Shift+P plays the last one again; Ctrl+Shift+X stops playing. Ctrl+Shift+R reads the newest unread message.\n\
@@ -312,7 +313,7 @@ impl Item {
                     engine::describe_audience(c.can_hear, c.online),
                     if c.voice_muted { ", voices muted" } else { "" },
                     volume_words(c.volume, c.local_volume)
-                )
+                ) + heimdall_core::commands::pin_words(c.pinned, c.local_pinned)
             }
             Item::Contact(c) if is_echo(&c.name) => {
                 format!("{}: test contact, plays back what you say", c.name)
@@ -347,7 +348,7 @@ impl Item {
                     "{name}: contact, {state}{verified}{muted}{}{}{strangers}",
                     if c.voice_muted { ", voice muted" } else { "" },
                     volume_words(c.volume, c.local_volume)
-                )
+                ) + heimdall_core::commands::pin_words(c.pinned, c.local_pinned)
             }
         }
     }
@@ -431,6 +432,9 @@ struct App {
     invitations: Vec<InvitationInfo>,
     /// No voices play on this computer.
     deafened: bool,
+    /// How the lists are ordered: the account's, and this computer's own.
+    sort: heimdall_proto::SortOrder,
+    sort_here: Option<heimdall_proto::SortOrder>,
     /// People who added us, waiting for an answer.
     contact_requests: Vec<ContactRequestInfo>,
     /// Invitations from verified contacts join at once.
@@ -566,10 +570,20 @@ impl App {
                 channel_private: self.channel_private,
                 muted: self.selected_muted(),
                 voice_muted: self.selected_voice_muted(),
+                pinned: self.selected_pinned(),
                 deafened: self.deafened,
                 status: &self.status,
             },
         );
+    }
+
+    /// The selected conversation is pinned here.
+    fn selected_pinned(&self) -> bool {
+        match self.selected() {
+            Some(Item::Channel(c)) => c.is_pinned(),
+            Some(Item::Contact(c)) => c.is_pinned(),
+            None => false,
+        }
     }
 
     /// The selected conversation's voices are muted.
@@ -609,6 +623,7 @@ impl App {
         if let Some(bar) = self.w.frame.get_menu_bar() {
             bar.check_item(ID_MUTE, self.selected_muted());
             bar.check_item(ID_MUTE_VOICE, self.selected_voice_muted());
+            bar.check_item(ID_PIN, self.selected_pinned());
         }
         if self.logged_in() {
             self.show_history_of_selection();
@@ -1449,6 +1464,10 @@ impl App {
                     bar.check_item(ID_DEAFEN, on);
                 }
                 self.show_state();
+            }
+            Event::Sort { account, here } => {
+                self.sort = account;
+                self.sort_here = here;
             }
             Event::ChannelLink {
                 channel,
@@ -2491,6 +2510,25 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
             let deafened = app.borrow().deafened;
             app.borrow().send(Command::SetDeafened(!deafened));
         }
+        ID_PIN => {
+            let selected = app.borrow().selected().cloned();
+            let Some(item) = selected else {
+                app.borrow_mut().say("Select a conversation first.");
+                return;
+            };
+            let (pinned, local) = match &item {
+                Item::Channel(c) => (c.is_pinned(), c.local_pinned),
+                Item::Contact(c) => (c.is_pinned(), c.local_pinned),
+            };
+            // This computer's own pin changes if it has one; otherwise the
+            // account's.
+            let command = if local.is_some() {
+                Command::SetLocalPinned(item.target(), Some(!pinned))
+            } else {
+                Command::SetPinned(item.target(), !pinned)
+            };
+            app.borrow().send(command);
+        }
         ID_MUTE_VOICE => {
             let selected = app.borrow().selected().map(Item::target);
             let Some(target) = selected else {
@@ -2867,9 +2905,9 @@ fn conversation_menu(app: &Shared) {
     let Some(item) = item else {
         return;
     };
-    let (muted, voice_muted) = match &item {
-        Item::Channel(c) => (c.muted, c.voice_muted),
-        Item::Contact(c) => (c.muted, c.voice_muted),
+    let (muted, voice_muted, pinned) = match &item {
+        Item::Channel(c) => (c.muted, c.voice_muted, c.is_pinned()),
+        Item::Contact(c) => (c.muted, c.voice_muted, c.is_pinned()),
     };
     let mut menu = Menu::builder()
         .append_item(ID_TALK, "&Talk\tCtrl+T", "Talk to this conversation")
@@ -2912,9 +2950,18 @@ fn conversation_menu(app: &Shared) {
             "Their voice does not play, here or in channels; a channel's voices do not play there",
         )
         .append_item(
+            ID_PIN,
+            if pinned {
+                "U&npin\tCtrl+Shift+T"
+            } else {
+                "Pi&n to the top\tCtrl+Shift+T"
+            },
+            "Keep it at the top of the list",
+        )
+        .append_item(
             ID_CONVERSATION_SWITCHES,
-            "M&ute, voice, volume and read aloud...",
-            "Whether it is muted, how loud it plays, and whether its messages are read out",
+            "Conversation settin&gs...",
+            "Its pin, mute, voice, volume, and whether its messages are read out, on every device or this one",
         );
     if let Item::Contact(c) = &item
         && !is_echo(&c.name)
@@ -3528,6 +3575,8 @@ struct Menus<'a> {
     muted: bool,
     /// The selected conversation's voices are muted.
     voice_muted: bool,
+    /// The selected conversation is pinned here.
+    pinned: bool,
     /// No voices play.
     deafened: bool,
     status: &'a Status,
@@ -3546,6 +3595,7 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
         channel_private,
         muted,
         voice_muted,
+        pinned,
         deafened,
         status,
     } = menus;
@@ -3779,10 +3829,15 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
             "Mute v&oice",
             "The selected conversation's voices do not play: a contact's nowhere, a channel's there",
         )
+        .append_check_item(
+            ID_PIN,
+            "Pi&n to the top\tCtrl+Shift+T",
+            "Keep the selected conversation at the top of the list",
+        )
         .append_item(
             ID_CONVERSATION_SWITCHES,
-            "M&ute, voice, volume and read aloud...",
-            "Whether the selected conversation is muted, how loud it plays, and whether its messages are read out",
+            "Conversation settin&gs...",
+            "The selected conversation's pin, mute, voice, volume, and whether its messages are read out, on every device or this one",
         )
         .append_item(ID_CLEAR, "C&lear activity log", "Empty the activity log")
         .build();
@@ -3887,6 +3942,7 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
         bar.check_item(ID_SPEAK, speak);
         bar.check_item(ID_MUTE, muted);
         bar.check_item(ID_MUTE_VOICE, voice_muted);
+        bar.check_item(ID_PIN, pinned);
         bar.check_item(ID_DEAFEN, deafened);
         bar.check_item(ID_REPLY_MODE, reply_mode);
     }
@@ -4240,6 +4296,7 @@ fn main() {
                 channel_private: false,
                 muted: false,
                 voice_muted: false,
+                pinned: false,
                 deafened: heimdall_core::audio_settings::get().deafened,
                 status: &Status::default(),
             },
@@ -4468,6 +4525,8 @@ fn main() {
             channel_private: false,
             invitations: Vec::new(),
             deafened: heimdall_core::audio_settings::get().deafened,
+            sort: heimdall_proto::SortOrder::default(),
+            sort_here: None,
             contact_requests: Vec::new(),
             auto_join: false,
             status: Status::default(),

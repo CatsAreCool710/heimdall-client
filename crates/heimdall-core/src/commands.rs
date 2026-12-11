@@ -48,7 +48,7 @@ impl Item {
                     crate::engine::describe_audience(c.can_hear, c.online),
                     if c.voice_muted { ", voices muted" } else { "" },
                     volume_words(c.volume, c.local_volume)
-                )
+                ) + pin_words(c.pinned, c.local_pinned)
             }
             Item::Contact(c) if is_echo(&c.name) => {
                 format!("{}: test contact, plays back what you say", c.name)
@@ -83,7 +83,7 @@ impl Item {
                     "{name}: contact, {state}{verified}{muted}{}{}{strangers}",
                     if c.voice_muted { ", voice muted" } else { "" },
                     volume_words(c.volume, c.local_volume)
-                )
+                ) + pin_words(c.pinned, c.local_pinned)
             }
         }
     }
@@ -416,9 +416,9 @@ Everyday: list (or l) numbers the conversations; go NAME or go NUMBER chooses on
 Commands come in groups: channel, contact, history, account, server, audio, sounds, settings. Each acts on the chosen conversation unless you name one.
 Channels: channel create NAME, or channel create private NAME for an invite-only one. channel join NAME or LINK. channel leave [CHANNEL].
   channel who, channel hear (who can hear, from the encryption, verified or not), channel info, channel share (a link to give out), channel invite NAME. End with in CHANNEL for another than the chosen one, as in channel who in Lobby. ch is short for channel.
-  channel mute and channel unmute; channel read on, off or default reads its messages aloud or not, whatever the app's setting. channel volume PERCENT sets how loud it plays on every device of your account, 0 to 200, or default; a contact's own volume counts too. channel volume here PERCENT sets it for this computer only; channel volume here account follows the account's again. channel voice off mutes its voices; channel voice on hears them again.
+  channel mute and channel unmute; channel read on, off or default reads its messages aloud or not, whatever the app's setting. channel volume PERCENT sets how loud it plays on every device of your account, 0 to 200, or default; a contact's own volume counts too. channel volume here PERCENT sets it for this computer only; channel volume here account follows the account's again. channel voice off mutes its voices; channel voice on hears them again. channel pin and channel unpin put it at the top of the lists or not, on every device; channel pin here and channel unpin here on this device only; channel pin here account follows the account's again.
   channel invitations lists invitations waiting; channel invitations join N or decline N answers one; channel invitations auto on joins those from verified contacts at once, auto off has them wait.
-Contacts: contact add ADDRESS, contact remove [NAME], contact words [NAME] shows the safety words, contact verify [NAME], contact unverify [NAME], contact accept [NAME] takes their new keys. contact requests lists who added you; contact requests accept N or decline N answers one. contact hear [NAME] says who can hear your conversation. contact mute [NAME], contact unmute [NAME], contact read on, off or default [NAME]. contact volume PERCENT [NAME] sets how loud they play, everywhere, channels too, on every device of your account: 0 to 200, or default. contact volume here PERCENT [NAME] sets it for this computer only; contact volume here account [NAME] follows the account's again. contact voice off [NAME] mutes their voice everywhere; contact voice on hears it again.
+Contacts: contact add ADDRESS, contact remove [NAME], contact words [NAME] shows the safety words, contact verify [NAME], contact unverify [NAME], contact accept [NAME] takes their new keys. contact requests lists who added you; contact requests accept N or decline N answers one. contact hear [NAME] says who can hear your conversation. contact mute [NAME], contact unmute [NAME], contact read on, off or default [NAME]. contact volume PERCENT [NAME] sets how loud they play, everywhere, channels too, on every device of your account: 0 to 200, or default. contact volume here PERCENT [NAME] sets it for this computer only; contact volume here account [NAME] follows the account's again. contact voice off [NAME] mutes their voice everywhere; contact voice on hears it again. contact pin [NAME] and contact unpin [NAME] put them at the top of the lists or not, on every device; contact pin here [NAME] and contact unpin here [NAME] on this device only; contact pin here account [NAME] follows the account's again. settings set sort added, name, online or recent orders the lists on every device; settings set sort-here does it on this device only, or account to follow the account's.
 History: history [NAME] shows what this device kept, each item with a number. history reply N TEXT answers item N of the history last shown, and history reply last TEXT the newest message from someone else in it; the answer says which message it answers, sealed with it. history original N shows the message that item N answers. history clear [NAME], or history clear all, deletes it from this device. history keep [NAME] DAYS HOURS sets how long the server keeps a conversation's messages and voice; history keep [NAME] off keeps none.
 Account: account devices lists the devices that stay logged in as you; account forget-device N logs out number N. account password changes your password and logs out your other devices. account paste asks for a Heimdall link (not shown) and opens it. account link CODE links a new device. account recovery makes a new recovery key. account recover WORDS restores keys on an unlinked device. account startover makes new keys on an unlinked device. account changekeys shuts out every other device. account login after a disconnect. account logout forgets this computer's login and keys, after asking.
   account security shows your second factors. account totp on sets up an authenticator app; account totp confirm CODE finishes; account totp off CODE turns it off. account backup-codes CODE makes new backup codes. account passkeys lists passkeys; account passkey remove N removes one. account code CODE answers a login that asks for a code. account approve CODE logs in a browser that shows that code.
@@ -494,7 +494,7 @@ pub fn parse(line: &str, ctx: &Context) -> Input {
         (
             "contact",
             "add" | "remove" | "words" | "verify" | "unverify" | "accept" | "hear" | "mute"
-            | "unmute" | "read" | "volume" | "voice",
+            | "unmute" | "read" | "volume" | "voice" | "pin" | "unpin",
         ) => sub.as_str(),
         ("contact", "requests" | "request" | "req") => {
             return Input::ContactRequests(args.to_string());
@@ -613,6 +613,13 @@ fn command(group: &str, word: &str, rest: &str, ctx: &Context) -> Input {
             Ok(target) => Input::Engine(Command::SetMuted(target, word == "mute")),
             Err(e) => Input::Say(e),
         },
+        "pin" | "unpin" => {
+            let (pin, name) = pinning(word == "pin", rest);
+            match chosen(name, ctx) {
+                Ok(target) => Input::Engine(pin.command(target)),
+                Err(e) => Input::Say(e),
+            }
+        }
         "voice" => {
             let (how, name) = split_word(rest);
             match (voice_muted(&how), chosen(name, ctx)) {
@@ -1068,6 +1075,10 @@ fn channel_command(rest: &str, ctx: &Context) -> Input {
                 "mute" | "unmute" => {
                     Input::Engine(Command::SetMuted(Target::Channel(channel), sub == "mute"))
                 }
+                "pin" | "unpin" => match pinning(sub == "pin", args) {
+                    (pin, "") => Input::Engine(pin.command(Target::Channel(channel))),
+                    _ => need("nothing, here, or here account"),
+                },
                 "voice" => match voice_muted(args) {
                     Some(muted) => {
                         Input::Engine(Command::SetVoiceMuted(Target::Channel(channel), muted))
@@ -1334,6 +1345,51 @@ pub fn invitations(
 }
 
 /// voice on hears a conversation's voices; voice off mutes them.
+/// What `pin` or `unpin` asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pin {
+    /// On every device of the account.
+    Account(bool),
+    /// On this device only; `None` follows the account's again.
+    Here(Option<bool>),
+}
+
+impl Pin {
+    fn command(self, target: Target) -> Command {
+        match self {
+            Pin::Account(on) => Command::SetPinned(target, on),
+            Pin::Here(on) => Command::SetLocalPinned(target, on),
+        }
+    }
+}
+
+/// Reads what follows `pin` or `unpin`: nothing for the account, `here`
+/// for this device, `here account` to follow the account again; and what
+/// is left, a name.
+fn pinning(pin: bool, rest: &str) -> (Pin, &str) {
+    let (word, after) = split_word(rest);
+    if word != "here" {
+        return (Pin::Account(pin), rest);
+    }
+    let (next, name) = split_word(after);
+    if matches!(next.as_str(), "account" | "same") {
+        (Pin::Here(None), name)
+    } else {
+        (Pin::Here(Some(pin)), after)
+    }
+}
+
+/// Words for a list row's pin: ", pinned", ", pinned here", or
+/// ", not pinned here" where the account's is pinned.
+pub fn pin_words(pinned: bool, local: Option<bool>) -> &'static str {
+    match (local, pinned) {
+        (Some(true), _) => ", pinned here",
+        (Some(false), true) => ", not pinned here",
+        (None, true) => ", pinned",
+        _ => "",
+    }
+}
+
 fn voice_muted(word: &str) -> Option<bool> {
     match word.trim().to_lowercase().as_str() {
         "on" | "heard" | "unmute" => Some(false),
@@ -1513,6 +1569,52 @@ mod tests {
         assert_eq!(audio("deafen off", false), Ok(Command::SetDeafened(false)));
         assert!(audio("microphone", false).is_err());
         assert!(audio("loud", false).is_err());
+    }
+
+    #[test]
+    fn conversations_are_pinned_on_the_account_or_here() {
+        let current = Target::Channel("Lobby".into());
+        let sam = Target::Contact("Sam@example.org".into());
+        let got = |line| match run(line, Some(&current)) {
+            Input::Engine(c) => Some(c),
+            _ => None,
+        };
+        assert_eq!(
+            got("channel pin"),
+            Some(Command::SetPinned(current.clone(), true))
+        );
+        assert_eq!(
+            got("channel unpin"),
+            Some(Command::SetPinned(current.clone(), false))
+        );
+        assert_eq!(
+            got("channel pin here"),
+            Some(Command::SetLocalPinned(current.clone(), Some(true)))
+        );
+        assert_eq!(
+            got("channel unpin here"),
+            Some(Command::SetLocalPinned(current.clone(), Some(false)))
+        );
+        assert_eq!(
+            got("channel pin here account"),
+            Some(Command::SetLocalPinned(current.clone(), None))
+        );
+        assert_eq!(
+            got("contact pin Sam"),
+            Some(Command::SetPinned(sam.clone(), true))
+        );
+        assert_eq!(
+            got("contact unpin here Sam"),
+            Some(Command::SetLocalPinned(sam.clone(), Some(false)))
+        );
+        assert_eq!(
+            got("contact pin here account Sam"),
+            Some(Command::SetLocalPinned(sam, None))
+        );
+        assert_eq!(pin_words(true, None), ", pinned");
+        assert_eq!(pin_words(true, Some(false)), ", not pinned here");
+        assert_eq!(pin_words(false, Some(true)), ", pinned here");
+        assert_eq!(pin_words(false, None), "");
     }
 
     #[test]

@@ -209,6 +209,8 @@ unless you name one. Type the group's name alone for a hint.
 | `channel hear` | Who can hear it, from its encrypted group: each with display name, address, devices and whether you verified them. |
 | `channel mute`, `channel unmute` | Its messages and nudges make no sound and are not printed as they come. |
 | `channel read on`, `off` or `default` | Reads its messages out as they come, or not, whatever the app's setting. |
+| `channel pin`, `channel unpin` | Keeps the channel at the top of the lists, or not, on every device of your account. |
+| `channel pin here`, `channel unpin here`, `channel pin here account` | The same on this device only; `account` follows the account's again. |
 | `channel voice off`, `channel voice on` | Mutes everyone's voice in the channel, or hears them again. |
 | `channel volume PERCENT` | How loud the channel plays on every device of your account, 0 to 200, or `default` for 100. A contact's own volume counts as well: 50 here and 150 for Kim plays Kim at 75. |
 | `channel volume here PERCENT`, `channel volume here account` | This computer's own volume for the channel, counted instead of the account's; `account` follows the account's again. |
@@ -250,6 +252,8 @@ someone else is talking takes the floor.
 | `contact hear [NAME]` | Who can hear your conversation with them: anyone besides the two of you is a warning. |
 | `contact mute [NAME]`, `contact unmute [NAME]` | Mutes or unmutes them. |
 | `contact read on`, `off` or `default` `[NAME]` | Reads their messages out as they come, or not. |
+| `contact pin [NAME]`, `contact unpin [NAME]` | Keeps them at the top of the lists, or not, on every device of your account. |
+| `contact pin here [NAME]`, `contact unpin here [NAME]`, `contact pin here account [NAME]` | The same on this device only; `account` follows the account's again. |
 | `contact voice off [NAME]`, `contact voice on [NAME]` | Mutes their voice everywhere, channels included, or hears it again. Their turns are not said while it is muted. |
 | `contact volume PERCENT [NAME]` | How loud they play on every device of your account, 0 to 200, or `default` for 100: when they talk to you, and in every channel. |
 | `contact volume here PERCENT [NAME]`, `contact volume here account [NAME]` | This computer's own volume for them, counted instead of the account's; `account` follows the account's again. |

@@ -15,12 +15,13 @@
 //! the commits that change the group, never from the server's word on who
 //! has the room open.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use heimdall_e2ee::audience::{self, Listener};
 use heimdall_e2ee::{Profile, ProfileShare, open_profile};
 use heimdall_proto::{
-    Availability, ClientMessage, MAX_DISPLAY_NAME, MAX_STATUS_MESSAGE, RoomRequest, Target,
+    Availability, ChannelInfo, ClientMessage, ContactInfo, MAX_DISPLAY_NAME, MAX_STATUS_MESSAGE,
+    RoomRequest, SortOrder, Target, is_echo,
 };
 use serde::{Deserialize, Serialize};
 
@@ -54,6 +55,9 @@ pub(super) struct ConversationPrefs {
     /// contact, their voice everywhere.
     #[serde(default)]
     pub(super) voice_muted: bool,
+    /// Pinned to the top of the lists.
+    #[serde(default)]
+    pub(super) pinned: bool,
 }
 
 impl ConversationPrefs {
@@ -145,6 +149,12 @@ pub(super) struct Kept {
     /// account last spoke there (or first joined it).
     #[serde(default)]
     spoke: BTreeMap<String, BTreeSet<String>>,
+    /// This device's own pins, by conversation, whatever the account says.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pins: BTreeMap<String, bool>,
+    /// This device's own order for the lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sort: Option<SortOrder>,
 }
 
 /// Where [`Kept`] is kept.
@@ -163,6 +173,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             .unwrap_or_default();
         self.profiles = kept.profiles.into_iter().collect();
         self.spoke = kept.spoke.into_iter().collect();
+        self.local_pins = kept.pins.into_iter().collect();
+        self.local_sort = kept.sort;
         Ok(())
     }
 
@@ -182,6 +194,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 .iter()
                 .map(|(r, s)| (r.clone(), s.clone()))
                 .collect(),
+            pins: self
+                .local_pins
+                .iter()
+                .map(|(k, p)| (k.clone(), *p))
+                .collect(),
+            sort: self.local_sort,
         };
         self.keys
             .remember(KEPT, &serde_json::to_string(&kept)?)
@@ -593,6 +611,114 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             .unwrap_or_default()
     }
 
+    /// This device's own pin for a conversation, if it has one.
+    pub(super) fn local_pin(&self, target: &Target) -> Option<bool> {
+        let key = prefs_key(target, |n| self.contact_address(n));
+        self.local_pins.get(&key).copied()
+    }
+
+    /// Sets or clears this device's own pin for a conversation, and says
+    /// where it is now.
+    pub(super) fn set_local_pin(&mut self, target: Target, pinned: Option<bool>) {
+        if self.room_of(&target).is_none() {
+            self.say(format!("{} is not in your lists.", target_name(&target)));
+            return;
+        }
+        let key = prefs_key(&target, |n| self.contact_address(n));
+        match pinned {
+            Some(p) => self.local_pins.insert(key, p),
+            None => self.local_pins.remove(&key),
+        };
+        self.people_changed = true;
+        let name = target_name(&target).to_string();
+        let account = if self.prefs(&target).pinned {
+            "pinned"
+        } else {
+            "not pinned"
+        };
+        self.say(match pinned {
+            Some(true) => format!("{name}: pinned on this device, whatever your account says."),
+            Some(false) => {
+                format!("{name}: not pinned on this device, whatever your account says.")
+            }
+            None => format!("{name}: {account}, as your account says."),
+        });
+        self.lists_changed();
+    }
+
+    /// The order the lists are in here: this device's own, or else the
+    /// account's.
+    pub(super) fn sort_here(&self) -> SortOrder {
+        self.local_sort.unwrap_or(self.vault.sort)
+    }
+
+    /// Puts the lists in display order: the pinned first, then the rest
+    /// in the order chosen, Echo always first; and tells the app the
+    /// order, if it changed.
+    pub(super) fn sort_lists(
+        &mut self,
+        channels: &mut [ChannelInfo],
+        contacts: &mut [ContactInfo],
+    ) {
+        let told = (self.vault.sort, self.local_sort);
+        if self.sort_told != Some(told) {
+            self.sort_told = Some(told);
+            self.emit(Event::Sort {
+                account: told.0,
+                here: told.1,
+            });
+        }
+        let order = self.sort_here();
+        // The latest activity per room, only when it is wanted.
+        let latest: HashMap<String, i64> = if order == SortOrder::Recent {
+            self.history
+                .latest()
+                .unwrap_or_default()
+                .into_iter()
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let channel_keys: Vec<SortKey> = channels
+            .iter()
+            .map(|c| SortKey {
+                unpinned: !c.is_pinned(),
+                offline: c.online == 0,
+                latest: latest
+                    .get(&self.channel_room(&c.name).id())
+                    .copied()
+                    .unwrap_or(i64::MIN),
+                name: c.name.to_lowercase(),
+            })
+            .collect();
+        let contact_keys: Vec<SortKey> = contacts
+            .iter()
+            .map(|c| {
+                if is_echo(&c.name) {
+                    // Echo before all, whatever the order.
+                    return SortKey {
+                        unpinned: false,
+                        offline: false,
+                        latest: i64::MAX,
+                        name: String::new(),
+                    };
+                }
+                SortKey {
+                    unpinned: !c.is_pinned(),
+                    offline: !c.online,
+                    latest: self
+                        .contact(&c.name)
+                        .and_then(|saved| saved.room_key())
+                        .and_then(|k| latest.get(&k.id()).copied())
+                        .unwrap_or(i64::MIN),
+                    name: c.display_name.as_deref().unwrap_or(&c.name).to_lowercase(),
+                }
+            })
+            .collect();
+        sort_by_keys(channels, &channel_keys, order);
+        sort_by_keys(contacts, &contact_keys, order);
+    }
+
     /// This computer's own volume for a conversation, if it has one.
     pub(super) fn local_volume(&self, target: &Target) -> Option<u16> {
         let key = prefs_key(target, |n| self.contact_address(n));
@@ -686,7 +812,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         change(&mut now);
         let name = target_name(&target).to_string();
         self.say(format!(
-            "{name}: {}; voice {}; messages {}; volume {}%.",
+            "{name}: {}{}; voice {}; messages {}; volume {}%.",
+            if now.pinned { "pinned; " } else { "" },
             if now.muted { "muted" } else { "not muted" },
             if now.voice_muted { "muted" } else { "heard" },
             match now.read_aloud {
@@ -720,6 +847,36 @@ fn bump(v: &mut super::Vault) {
 pub(super) fn status_bump(v: &mut super::Vault, before: &heimdall_proto::Status) {
     if v.status.message != before.message {
         bump(v);
+    }
+}
+
+/// Where a conversation goes in the lists.
+#[derive(Clone)]
+struct SortKey {
+    /// Not pinned, so after those that are.
+    unpinned: bool,
+    /// Nobody there online: after those with someone.
+    offline: bool,
+    /// When the latest message or turn was sent.
+    latest: i64,
+    /// Its name, in lower case.
+    name: String,
+}
+
+/// Orders `items` by their keys: pinned first, then as `order` says. A
+/// stable sort, so equal ones keep the order they were added in.
+fn sort_by_keys<T: Clone>(items: &mut [T], keys: &[SortKey], order: SortOrder) {
+    let mut both: Vec<(&SortKey, T)> = keys.iter().zip(items.iter().cloned()).collect();
+    both.sort_by(|(a, _), (b, _)| {
+        a.unpinned.cmp(&b.unpinned).then_with(|| match order {
+            SortOrder::Added => std::cmp::Ordering::Equal,
+            SortOrder::Name => a.name.cmp(&b.name),
+            SortOrder::OnlineFirst => a.offline.cmp(&b.offline).then_with(|| a.name.cmp(&b.name)),
+            SortOrder::Recent => b.latest.cmp(&a.latest).then_with(|| a.name.cmp(&b.name)),
+        })
+    });
+    for (slot, (_, item)) in items.iter_mut().zip(both) {
+        *slot = item;
     }
 }
 

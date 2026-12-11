@@ -85,6 +85,10 @@ pub fn allowed(command: &Command) -> bool {
             | Command::DeclineContact(_)
             | Command::SetVoiceMuted(..)
             | Command::SetLocalVolume(..)
+            | Command::SetPinned(..)
+            | Command::SetLocalPinned(..)
+            | Command::SetSort(_)
+            | Command::SetLocalSort(_)
             | Command::SetDeafened(_)
             | Command::UseDevices { .. }
             | Command::SetAutoJoin(_)

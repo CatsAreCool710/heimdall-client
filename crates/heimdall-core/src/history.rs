@@ -843,6 +843,14 @@ impl History {
         Ok(row.and_then(|r| self.row_item(&r)))
     }
 
+    /// When the latest message or turn was sent, per room.
+    pub fn latest(&mut self) -> anyhow::Result<Vec<(String, i64)>> {
+        Ok(block(
+            sqlx::query_as("SELECT room, MAX(at) FROM items GROUP BY room")
+                .fetch_all(&mut self.conn),
+        )?)
+    }
+
     /// Turns not heard yet, per room.
     pub fn missed_counts(&mut self) -> anyhow::Result<Vec<(String, u32)>> {
         let rows: Vec<(String, i64)> = block(

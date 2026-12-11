@@ -1970,6 +1970,10 @@ impl Model {
             }
             Event::ContactRequests { waiting } => self.contact_requests = waiting,
             Event::Deafened(on) => self.deafened = on,
+            Event::Sort { account, here } => {
+                self.settings.sort = account;
+                self.settings.sort_here = here;
+            }
             Event::ChannelLink {
                 channel,
                 link,

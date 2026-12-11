@@ -25,22 +25,25 @@ Account:
 | Invitations | Join invitations from verified contacts at once; the invitations waiting; inviting someone to this server. |
 | Security | Change password; authenticator app, backup codes and passkeys; your account page. |
 | Keys and devices | Devices; linking a device; a new recovery key; changing keys; starting over. |
+| Lists | How the conversation lists are sorted on every device. |
 
 Settings:
 
 | Category | What is in it |
 |----------|---------------|
 | Talking | The talk key; a global talk key that works from any app (none at first); whether you hold it to talk (tap twice quickly to keep talking) or press it to start and stop; say who can hear when you start talking (on by default). |
+| Audio | Microphone, speakers, and deafen (also Ctrl+Shift+D). |
+| Sounds | The sound pack, the sounds volume, and each sound to play, turn on or off, or change (see [sounds](sounds.md)). |
 | Speech | Speak announcements (also Ctrl+Shift+S); read messages out as they come. |
-| Sounds | The sound pack (see [sounds](sounds.md)). |
 | History | Most messages and voice turns kept per conversation, and most space in all (10,000, 1,000 and 200 MB unless you change them); clear all history. |
 | Scripting | Let scripts and other programs control Heimdall (see [scripting](scripting.md)). |
 | Diagnostics | The diagnostic log (off, normal, detailed or everything) and its folder. Everything lasts until Heimdall next starts. |
+| Lists | How the conversation lists are sorted on this computer, or as your account says. |
 | Window | Whether closing, minimising or starting puts Heimdall in the notification area (all off at first). |
 
 The Status menu (Ctrl+1 to Ctrl+4, Ctrl+Shift+M) and the Conversations
-menu's Mute (Ctrl+Shift+U) and Mute, voice, volume and read aloud are shortcuts to the
-same settings.
+menu's Mute (Ctrl+Shift+U), Pin to the top (Ctrl+Shift+T) and Conversation
+settings are shortcuts to the same settings.
 
 ## In the terminal clients
 
@@ -55,6 +58,8 @@ Enter on one puts `settings set NAME ` on the command line.
 | `status` | account | `available`, `away`, `busy` or `invisible` |
 | `status-message` | account | up to 100 characters, or `none` |
 | `auto-join` | account | `on` or `off` |
+| `sort` | account | `added`, `name`, `online` or `recent` |
+| `sort-here` | this computer | `added`, `name`, `online` or `recent`, or `account` |
 | `say-listeners` | this computer | `on` or `off` |
 | `sounds` | this computer | a pack's name, or `built-in` |
 | `history-messages` | this computer | a number |
@@ -67,8 +72,9 @@ again. `settings report FILE` saves a diagnostic report, a zip file, to
 FILE: see [troubleshooting](troubleshooting.md#a-diagnostic-report).
 
 A conversation's own switches are under its group: `channel mute`,
-`channel unmute`, `channel read on`, `off` or `default` (and the same
-under `contact`), for the chosen conversation or one named after it.
+`channel unmute`, `channel read on`, `off` or `default`, `channel pin`
+and `channel unpin` (and the same under `contact`), for the chosen
+conversation or one named after it.
 
 ## Your profile
 
@@ -130,6 +136,24 @@ Heimdall starts again.
 
 The sounds volume is how loud Heimdall's sounds play, from 0% to 100% of
 the sound file; it is 50% at first. It does not change voices.
+
+## Pinning and sorting
+
+A pinned conversation stays at the top of its list. The rest follow in
+the order chosen: as they were added (at first), by name, online first
+(then by name), or most recent first, from this device's history. The
+test contact Echo is always first.
+
+Pins and the order go to every device of your account. A device can
+also have its own, which counts there instead: a conversation pinned or
+not pinned here, and an order of its own, until set back to "the same as
+the account's". In the desktop app: Conversations, Pin to the top
+(Ctrl+Shift+T), and Conversations, Conversation settings for this
+computer's own pin; Account, Lists and Settings, Lists for the order. In
+the terminal clients: `contact pin`, `contact unpin`, `contact pin here`,
+`contact unpin here` and `contact pin here account` (and the same under
+`channel`), and `settings set sort` and `settings set sort-here`. Lists
+say ", pinned", ", pinned here" or ", not pinned here".
 
 ## Mute, voice, volume and read aloud
 

@@ -213,6 +213,9 @@ pub(crate) struct State {
     pub(crate) contact_requests: Vec<ContactRequestInfo>,
     /// No voices play on this computer.
     pub(crate) deafened: bool,
+    /// How the lists are ordered: the account's, and this device's own.
+    pub(crate) sort: heimdall_proto::SortOrder,
+    pub(crate) sort_here: Option<heimdall_proto::SortOrder>,
     pub(crate) auto_join: bool,
     /// The user is leaving, or the program says what to do next itself:
     /// no hint to log in again.
@@ -268,6 +271,8 @@ pub(crate) fn settings(
             display_name: s.display_name.clone(),
             status: s.status.clone(),
             auto_join: s.auto_join,
+            sort: s.sort,
+            sort_here: s.sort_here,
             ..Saved::load().settings()
         }
     };
@@ -2143,6 +2148,11 @@ pub(crate) fn on_event(
         }
         Event::ContactRequests { waiting } => state.lock().contact_requests = waiting,
         Event::Deafened(on) => state.lock().deafened = on,
+        Event::Sort { account, here } => {
+            let mut s = state.lock();
+            s.sort = account;
+            s.sort_here = here;
+        }
         Event::ChannelLink {
             channel,
             link,

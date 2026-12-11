@@ -27,8 +27,8 @@ use heimdall_proto::{
     AccountInfo, AudioDown, AudioUp, Availability, ChannelInfo, ClientMessage, ContactInfo,
     DEFAULT_PORT, DeviceCert, DeviceInfo, ECHO, IdentityInfo, InboxItem, InviteInfo,
     MAX_STATUS_MESSAGE, PROTOCOL_VERSION, PendingSignup, Retention, RoomCommit, RoomEvent,
-    RoomRequest, SecurityEvent, ServerMessage, SignupMode, Status, Target, address_key, is_echo,
-    same_address, user_key,
+    RoomRequest, SecurityEvent, ServerMessage, SignupMode, SortOrder, Status, Target, address_key,
+    is_echo, same_address, user_key,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -412,6 +412,17 @@ pub enum Command {
     /// This computer's own volume for a conversation, in percent, which
     /// counts instead of the account's; `None` follows the account's again.
     SetLocalVolume(Target, Option<u16>),
+    /// Pin a conversation to the top of the lists, or not, on every device
+    /// of the account.
+    SetPinned(Target, bool),
+    /// This device's own pin for a conversation, which counts instead of
+    /// the account's; `None` follows the account's again.
+    SetLocalPinned(Target, Option<bool>),
+    /// How the lists are ordered on every device of the account.
+    SetSort(SortOrder),
+    /// This device's own order, which counts instead of the account's;
+    /// `None` follows the account's again.
+    SetLocalSort(Option<SortOrder>),
     /// Mute or unmute a conversation's voices: turns there are dropped
     /// unheard. A contact's is their voice everywhere, channels included.
     SetVoiceMuted(Target, bool),
@@ -634,7 +645,8 @@ pub enum Event {
         accounts: Vec<AccountInfo>,
     },
     /// The conversation lists, in display order: channels, then contacts
-    /// with Echo first.
+    /// with Echo first; in each, the pinned first, then the rest as
+    /// [`Event::Sort`] says.
     Lists {
         channels: Vec<ChannelInfo>,
         contacts: Vec<ContactInfo>,
@@ -649,6 +661,13 @@ pub enum Event {
     ContactRequests { waiting: Vec<ContactRequestInfo> },
     /// Deafened, or not: when logged in, and whenever it changes.
     Deafened(bool),
+    /// How the lists are ordered: the account's order, and this device's
+    /// own, which counts instead when set. When the lists first come, and
+    /// whenever either changes.
+    Sort {
+        account: SortOrder,
+        here: Option<SortOrder>,
+    },
     /// A link to a channel, to copy or show. For an invite-only channel it
     /// lets whoever holds it join, until the channel moves to a new key.
     ChannelLink {
@@ -1250,6 +1269,9 @@ struct Vault {
     /// Invitations from verified contacts join at once.
     #[serde(default)]
     auto_join: bool,
+    /// How the lists are ordered, after the pinned conversations.
+    #[serde(default)]
+    sort: SortOrder,
     /// Channels declined or left lately, so the server cannot hand an old
     /// invitation to them back.
     #[serde(default)]
@@ -1701,7 +1723,15 @@ struct Session<'a, M: Mic, S: Speaker> {
     /// For each invite-only conversation, who was in it when this account
     /// last spoke there.
     spoke: HashMap<String, std::collections::BTreeSet<String>>,
-    /// `profiles` or `spoke` changed and are to be kept.
+    /// This device's own pins, by conversation (as the vault's prefs key
+    /// them): true pinned, false not, whatever the account says.
+    local_pins: HashMap<String, bool>,
+    /// This device's own order for the lists, if it has one.
+    local_sort: Option<SortOrder>,
+    /// The order last told the app, to tell it again only on a change.
+    sort_told: Option<(SortOrder, Option<SortOrder>)>,
+    /// `profiles`, `spoke` or the pins and order changed and are to be
+    /// kept.
     people_changed: bool,
     /// Who had devices in each group when last looked, by room: joins and
     /// leaves are told from it.
@@ -2661,6 +2691,9 @@ async fn session<M: Mic, S: Speaker>(
         changing: None,
         profiles: HashMap::new(),
         spoke: HashMap::new(),
+        local_pins: HashMap::new(),
+        local_sort: None,
+        sort_told: None,
         people_changed: false,
         group_accounts: HashMap::new(),
         strangers_told: HashMap::new(),
@@ -3077,6 +3110,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 volume: prefs.volume,
                 local_volume: self.local_volume(&Target::Channel(name.clone())),
                 voice_muted: prefs.voice_muted,
+                pinned: prefs.pinned,
+                local_pinned: self.local_pin(&Target::Channel(name.clone())),
                 name,
             });
         }
@@ -3095,6 +3130,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             volume: None,
             local_volume: None,
             voice_muted: false,
+            pinned: false,
+            local_pinned: None,
         }];
         for c in self.vault.contacts.clone().into_iter().filter(|c| c.added) {
             let address = self.contact_address(&c.name);
@@ -3127,8 +3164,11 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 volume: prefs.volume,
                 local_volume: self.local_volume(&Target::Contact(c.name.clone())),
                 voice_muted: prefs.voice_muted,
+                pinned: prefs.pinned,
+                local_pinned: self.local_pin(&Target::Contact(c.name.clone())),
             });
         }
+        self.sort_lists(&mut channels, &mut contacts);
         self.emit(Event::Lists { channels, contacts });
         self.emit(Event::Invitations {
             waiting: self.invitations(),
@@ -5986,6 +6026,37 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             Command::SetMuted(to, muted) => self.set_prefs(to, move |p| p.muted = muted),
             Command::SetReadAloud(to, read) => self.set_prefs(to, move |p| p.read_aloud = read),
             Command::SetVoiceMuted(to, muted) => self.set_prefs(to, move |p| p.voice_muted = muted),
+            Command::SetPinned(to, pinned) => self.set_prefs(to, move |p| p.pinned = pinned),
+            Command::SetLocalPinned(to, pinned) => {
+                self.set_local_pin(to, pinned);
+                Vec::new()
+            }
+            Command::SetSort(order) => {
+                self.say(format!(
+                    "Lists sorted {} on every device of your account{}.",
+                    order.describe(),
+                    match self.local_sort {
+                        Some(here) => format!(", but here {}", here.describe()),
+                        None => String::new(),
+                    }
+                ));
+                let out = self.edit(move |v| v.sort = order);
+                self.lists_changed();
+                out
+            }
+            Command::SetLocalSort(order) => {
+                self.local_sort = order;
+                self.people_changed = true;
+                self.say(match order {
+                    Some(o) => format!("Lists sorted {} on this device.", o.describe()),
+                    None => format!(
+                        "Lists sorted as your account says: {}.",
+                        self.vault.sort.describe()
+                    ),
+                });
+                self.lists_changed();
+                Vec::new()
+            }
             Command::SetLocalVolume(to, percent) => {
                 self.set_local_volume(to, percent.map(|p| p.min(heimdall_proto::MAX_VOLUME)));
                 Vec::new()
