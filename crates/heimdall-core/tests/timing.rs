@@ -185,6 +185,22 @@ async fn a_server_too_slow_to_give_the_floor_is_said_and_then_used_again() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn pressing_again_while_a_late_grant_is_on_its_way_talks_with_the_new_turn() {
+    let server = start_server_with("example.org", false, false).await;
+    let fault = Arc::new(Fault::default());
+    let via = proxy(&server, fault.clone()).await;
+    let mut kim = Client::logged_in(&via, "Kim").await;
+
+    fault.set(7000, 0);
+    kim.send(Command::TalkStart(echo()));
+    wait_told(&mut kim, "The server did not answer").await;
+    // At once, before the first answer is in: that answer is the given-up
+    // request's, handed back; this turn is heard whole, with its own key.
+    fault.set(0, 0);
+    echo_turn(&mut kim).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_server_whose_clock_is_off_is_said_and_voice_still_goes() {
     let mut server = start_server().await;
 

@@ -120,7 +120,7 @@ fn chosen(wanted: Option<String>, capture: bool) -> Option<std::ffi::CString> {
 /// names the device; `None` is the default.
 pub(super) fn capture(
     gate: Arc<TurnGate>,
-    chunks: std_mpsc::Sender<Chunk>,
+    chunks: std_mpsc::SyncSender<Chunk>,
     wanted: Option<String>,
 ) -> anyhow::Result<(Worker, String)> {
     spawn("openal-capture", move |stop, ready| {
@@ -142,7 +142,7 @@ pub(super) fn capture(
                 pcm.resize(waiting, 0);
                 if mic.capture_samples(&mut pcm[..]).is_ok() && gate.wanted() {
                     let mono = pcm.iter().map(|&s| f32::from(s) / 32768.0).collect();
-                    let _ = chunks.send(Chunk::Samples(mono));
+                    let _ = chunks.try_send(Chunk::Samples(mono));
                 }
             }
             std::thread::sleep(Duration::from_millis(10));

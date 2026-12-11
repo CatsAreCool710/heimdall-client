@@ -338,11 +338,35 @@ pub fn prepare_openal(driver: Option<&str>) {
     }
 }
 
+/// Rung when a microphone or speakers in use went away (unplugged, or
+/// turned off), so the engine opens what there is now.
+static DEVICE_GONE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Waits until a device in use goes away.
+pub(crate) async fn device_gone() {
+    DEVICE_GONE.notified().await;
+}
+
+#[cfg(not(target_os = "android"))]
+fn gone(err: &cpal::Error) {
+    if matches!(
+        err.kind(),
+        cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::DeviceChanged
+    ) {
+        DEVICE_GONE.notify_one();
+    }
+}
+
+/// How many pieces of microphone sound may wait for the encoder: a few
+/// seconds' worth. Past that, while the encoder is stuck, sound is
+/// dropped rather than kept without end.
+const MIC_QUEUE: usize = 256;
+
 /// Microphone input. Audio is only encoded while a talk turn is active.
 pub struct Capture {
     _running: Running,
     gate: Arc<TurnGate>,
-    chunks: std_mpsc::Sender<Chunk>,
+    chunks: std_mpsc::SyncSender<Chunk>,
     pub device_name: String,
     voice: VoiceHook,
 }
@@ -368,7 +392,7 @@ impl Capture {
     #[cfg(target_os = "android")]
     pub fn start(packets: tokio::sync::mpsc::UnboundedSender<Vec<u8>>) -> anyhow::Result<Self> {
         let gate = Arc::new(TurnGate::default());
-        let (chunks_tx, chunks_rx) = std_mpsc::channel();
+        let (chunks_tx, chunks_rx) = std_mpsc::sync_channel(MIC_QUEUE);
         let voice = VoiceHook::default();
         std::thread::Builder::new()
             .name("opus-encoder".into())
@@ -392,7 +416,7 @@ impl Capture {
         #[cfg(target_os = "linux")]
         if use_openal() {
             let gate = Arc::new(TurnGate::default());
-            let (chunks_tx, chunks_rx) = std_mpsc::channel();
+            let (chunks_tx, chunks_rx) = std_mpsc::sync_channel(MIC_QUEUE);
             let voice = VoiceHook::default();
             let wanted = crate::audio_settings::get().microphone;
             match openal::capture(gate.clone(), chunks_tx.clone(), wanted) {
@@ -437,7 +461,7 @@ impl Capture {
         let channels = config.channels as usize;
 
         let gate = Arc::new(TurnGate::default());
-        let (chunks_tx, chunks_rx) = std_mpsc::channel();
+        let (chunks_tx, chunks_rx) = std_mpsc::sync_channel(MIC_QUEUE);
         let voice = VoiceHook::default();
 
         std::thread::Builder::new()
@@ -515,7 +539,7 @@ fn build_input<T>(
     config: StreamConfig,
     channels: usize,
     gate: &Arc<TurnGate>,
-    chunks: &std_mpsc::Sender<Chunk>,
+    chunks: &std_mpsc::SyncSender<Chunk>,
 ) -> anyhow::Result<cpal::Stream>
 where
     T: SizedSample + Send + 'static,
@@ -535,9 +559,12 @@ where
                     frame.iter().map(|s| f32::from_sample(*s)).sum::<f32>() / channels as f32
                 })
                 .collect();
-            let _ = chunks.send(Chunk::Samples(mono));
+            let _ = chunks.try_send(Chunk::Samples(mono));
         },
-        |err| tracing::warn!("microphone error: {err}"),
+        |err| {
+            tracing::warn!("microphone error: {err}");
+            gone(&err);
+        },
         None,
     )?;
     Ok(stream)
@@ -1298,6 +1325,11 @@ fn encoder_thread(
     while let Ok(chunk) = chunks.recv() {
         match chunk {
             Chunk::Reset(new, quality) => {
+                // The turn before was not flushed: its end marker goes
+                // out now, so what came of it is not taken as this one's.
+                if sending && packets.send(Vec::new()).is_err() {
+                    return;
+                }
                 turn = new;
                 sending = true;
                 sending_changed(true);
@@ -1465,23 +1497,45 @@ impl StreamDecoder {
         }
     }
 
-    /// Packets held for one missing before they are played without it:
-    /// 40 ms at 20 ms packets, well inside the wait before a voice plays.
-    const REORDER_HOLD: usize = 2;
+    /// How long packets are held for one missing before they are played
+    /// without it, in ms: well inside the wait before a voice plays. One
+    /// packet is always held, however long.
+    const REORDER_HOLD_MS: usize = 40;
+
+    /// A gap in the numbers this long or longer, in packets (ten seconds
+    /// at 20 ms), is not filled in: the turn carries on from the packet
+    /// after it, as after a connection that was down.
+    const LONG_GAP: u32 = 500;
+
+    /// How long one packet plays, in ms.
+    fn packet_ms(&self) -> usize {
+        match self.decoder {
+            VoiceDecoder::Opus(_) => self.last * 1000 / SAMPLE_RATE as usize,
+            VoiceDecoder::Codec2(_) => {
+                CODEC2_FRAME_SAMPLES * CODEC2_FRAMES * 1000 / CODEC2_RATE as usize
+            }
+        }
+    }
 
     /// Takes a packet as it came. One in its place is decoded at once,
     /// with any held after it; one ahead of a missing one is held, up to
-    /// [`Self::REORDER_HOLD`], then played with what is missing filled in.
+    /// [`Self::REORDER_HOLD_MS`], then played with what is missing filled
+    /// in.
     pub fn decode(&mut self, seq: u32, packet: &[u8]) -> Vec<f32> {
         if seq < self.next_seq || self.early.contains_key(&seq) {
             return Vec::new(); // too late, or twice; dropped
         }
         let mut out = Vec::new();
-        if seq == self.next_seq || seq - self.next_seq > 500 {
+        if seq - self.next_seq >= Self::LONG_GAP {
+            // What was held is from before the gap: played first.
+            out = self.flush();
+            out.extend(self.decode_now(seq, packet));
+        } else if seq == self.next_seq {
             out = self.decode_now(seq, packet);
         } else {
             self.early.insert(seq, packet.to_vec());
-            if self.early.len() <= Self::REORDER_HOLD {
+            let held = self.early.len();
+            if held <= 1 || held * self.packet_ms() <= Self::REORDER_HOLD_MS {
                 return out;
             }
             self.release(&mut out, true);
@@ -1520,12 +1574,12 @@ impl StreamDecoder {
         if seq < self.next_seq {
             return Vec::new(); // duplicate or out of order; drop it
         }
-        // Far ahead (over ten seconds): not believable; dropped, so one bad
-        // frame cannot make the rest of the turn look old.
-        if seq - self.next_seq > 500 {
-            return Vec::new();
-        }
-        let missing = (seq - self.next_seq).min(5);
+        // After a long gap nothing is filled in: the numbers are the
+        // talker's own, sealed, so the gap is real, and the turn carries on.
+        let missing = match seq - self.next_seq {
+            gap if gap >= Self::LONG_GAP => 0,
+            gap => gap.min(5),
+        };
         let pcm = match &mut self.decoder {
             VoiceDecoder::Opus(decoder) => {
                 let this = opusic_c::utils::get_nb_samples(packet, SampleRate::Hz48000)
@@ -2054,6 +2108,12 @@ impl Playback {
         }
     }
 
+    /// The incoming turn stops now: what is waiting of it is dropped,
+    /// with no end tone.
+    pub fn voice_cut(&self, stream: u32) {
+        self.shared.lock().voices.remove(&stream);
+    }
+
     /// Half duplex: while you talk (`on`), only your own turn's sounds
     /// play; any other sound waiting is dropped.
     pub fn hush(&self, on: bool) {
@@ -2151,6 +2211,12 @@ impl crate::engine::Speaker for Speakers {
         }
     }
 
+    fn voice_cut(&mut self, stream: u32) {
+        self.decoders.remove(&stream);
+        self.stretched.remove(&stream);
+        self.playback.voice_cut(stream);
+    }
+
     fn voice_ended(&mut self, stream: u32) {
         if let Some(mut dec) = self.decoders.remove(&stream) {
             let pcm = dec.flush();
@@ -2213,7 +2279,10 @@ where
             }
             p.drop_finished();
         },
-        |err| tracing::warn!("speaker error: {err}"),
+        |err| {
+            tracing::warn!("speaker error: {err}");
+            gone(&err);
+        },
         None,
     )?;
     Ok(stream)
@@ -2503,7 +2572,12 @@ mod tests {
         while let Ok(p) = out.try_recv() {
             got.push(p.is_empty());
         }
-        assert_eq!(got, [false, true], "one frame, then one end marker");
+        // Turn 1, not flushed, is marked over as turn 2 starts, so
+        // nothing of it passes for turn 2's; then turn 2's frame and end.
+        // (How many frames depends on what the chain holds back.)
+        let ends: Vec<usize> = (0..got.len()).filter(|&i| got[i]).collect();
+        assert_eq!(ends, [0, got.len() - 1], "{got:?}");
+        assert!(got.len() >= 3, "{got:?}");
     }
 
     #[test]
@@ -2633,6 +2707,20 @@ mod tests {
         take(&mut dec, 10);
         assert_eq!(heard, FRAME_SAMPLES * 8);
         assert_eq!(dec.flush().len(), FRAME_SAMPLES * 3);
+    }
+
+    #[test]
+    fn a_turn_carries_on_after_a_long_gap() {
+        let mut enc = new_opus_encoder(Quality::Standard);
+        let mut dec = StreamDecoder::new(48_000, Codec::Opus);
+        let mut packet = Vec::with_capacity(1275);
+        enc.encode_float_to_vec(&vec![0.0f32; FRAME_SAMPLES], &mut packet)
+            .unwrap();
+        assert_eq!(dec.decode(0, &packet).len(), FRAME_SAMPLES);
+        // Twelve seconds with nothing: the rest still plays, unfilled.
+        assert_eq!(dec.decode(600, &packet).len(), FRAME_SAMPLES);
+        assert_eq!(dec.decode(601, &packet).len(), FRAME_SAMPLES);
+        assert!(dec.decode(300, &packet).is_empty());
     }
 
     #[test]

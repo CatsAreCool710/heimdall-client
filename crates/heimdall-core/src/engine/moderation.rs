@@ -565,24 +565,23 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         out
     }
 
-    /// The server put this connection out of a channel.
+    /// The server put this connection out of a channel. On its word
+    /// alone nothing goes: the channel, its key and its history stay, and
+    /// the room is left closed for this session, as for a ban the signed
+    /// rules do not show.
     pub(super) fn kicked(&mut self, id: &str) -> Vec<Out> {
-        let Some(r) = self.rooms.remove(id) else {
+        let Some(Target::Channel(name)) = self.rooms.get(id).map(|r| r.conversation.clone()) else {
             return Vec::new();
         };
-        self.keys.forget(id);
         self.pending_rules.remove(id);
         self.room_gone(id);
-        let Target::Channel(name) = r.conversation else {
-            return Vec::new();
-        };
+        if let Some(r) = self.rooms.get_mut(id) {
+            r.opened = false;
+        }
         self.say(format!(
-            "An admin put you out of {name}. You can add it again later, unless they banned you."
+            "An admin put you out of {name}. It stays in your channels, with its history; it opens again when you next connect, unless they banned you."
         ));
-        self.edit(move |v| {
-            v.channels
-                .retain(|c| !super::channels::same_channel(c, &name))
-        })
+        Vec::new()
     }
 
     /// The server says the channel's rules do not allow this account, and

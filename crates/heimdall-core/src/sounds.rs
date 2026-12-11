@@ -168,8 +168,7 @@ const CHOICE_FILE: &str = "sound-pack.txt";
 pub fn choose(name: Option<&str>) -> anyhow::Result<Vec<String>> {
     let problems = use_pack(name)?;
     if let Some(dir) = crate::links::data_dir() {
-        crate::links::create_private_dir(&dir)?;
-        std::fs::write(dir.join(CHOICE_FILE), name.unwrap_or_default())?;
+        crate::links::write_private(&dir.join(CHOICE_FILE), name.unwrap_or_default())?;
     }
     Ok(problems)
 }

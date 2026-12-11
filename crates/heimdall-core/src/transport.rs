@@ -83,6 +83,9 @@ pub(crate) enum Link {
     Ws {
         tx: SplitSink<Ws, Message>,
         rx: SplitStream<Ws>,
+        /// When the server was last heard: the silence allowed counts
+        /// from there, not from each wait, which other work interrupts.
+        heard: tokio::time::Instant,
     },
 }
 
@@ -117,7 +120,11 @@ pub(crate) async fn connect(websocket: &str, quic: Option<&QuicDoc>) -> anyhow::
             .with_context(|| format!("Could not connect to {websocket}"))?;
     tracing::info!("connected over the WebSocket");
     let (tx, rx) = ws.split();
-    Ok(Link::Ws { tx, rx })
+    Ok(Link::Ws {
+        tx,
+        rx,
+        heard: tokio::time::Instant::now(),
+    })
 }
 
 /// TLS checked by the system's own certificate checks, through
@@ -358,10 +365,11 @@ impl Link {
     /// error when it broke.
     pub(crate) async fn recv(&mut self) -> Option<Result<Frame, String>> {
         match self {
-            Link::Ws { rx, .. } => loop {
-                let Ok(next) = tokio::time::timeout(WS_SILENCE, rx.next()).await else {
+            Link::Ws { rx, heard, .. } => loop {
+                let Ok(next) = tokio::time::timeout_at(*heard + WS_SILENCE, rx.next()).await else {
                     return Some(Err("the server stopped answering".into()));
                 };
+                *heard = tokio::time::Instant::now();
                 return match next? {
                     Ok(Message::Text(t)) => Some(Ok(Frame::Text(t.to_string()))),
                     Ok(Message::Binary(b)) => Some(Ok(Frame::Binary(b.to_vec()))),

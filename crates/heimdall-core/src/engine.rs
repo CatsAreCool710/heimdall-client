@@ -1012,6 +1012,12 @@ pub trait Speaker {
     /// One encoded frame of an incoming turn.
     fn voice_frame(&mut self, stream: u32, seq: u32, payload: &[u8]);
     fn voice_ended(&mut self, stream: u32);
+    /// An incoming turn stops playing now, what is waiting of it dropped,
+    /// as deafening or muting its talker does. Speakers that cannot drop
+    /// it end it as usual.
+    fn voice_cut(&mut self, stream: u32) {
+        self.voice_ended(stream);
+    }
     fn tone(&mut self, tone: Tone);
     /// How loud to play an incoming turn, from its start: 1.0 as it
     /// comes. Speakers that cannot change it ignore it.
@@ -1275,6 +1281,10 @@ struct Incoming {
     /// When it started, by our clock.
     at: u64,
     started: Instant,
+    /// When a frame of it last came: a turn whose end never comes (the
+    /// message lost, the server gone quiet) ends here after
+    /// [`STREAM_SILENCE`] without one.
+    heard: tokio::time::Instant,
     /// Already told the user a frame would not open.
     warned: bool,
     /// The turn's log span.
@@ -1783,6 +1793,19 @@ struct Session<'a, M: Mic, S: Speaker> {
     vox_turn: bool,
     /// When we asked for the floor, to give up if no answer comes.
     asked_at: Option<tokio::time::Instant>,
+    /// Requests for the floor we gave up waiting for, whose answers have
+    /// not come: the server answers in order, so the next answers are
+    /// theirs, not the turn asked for since, whose note and key differ.
+    stale_floor: u32,
+    /// When we let go of a granted floor, to end the turn even if the
+    /// encoder never hands over its last frame.
+    released_at: Option<tokio::time::Instant>,
+    /// A turn VOX is starting: it never goes ahead past a warning, which
+    /// only the talk key does.
+    vox_asking: bool,
+    /// A device in use went away during a turn: opened again once it is
+    /// over.
+    reopen_due: bool,
     held: Vec<Vec<u8>>,
     seq: u32,
     talk_to: Option<Source>,
@@ -2529,6 +2552,14 @@ async fn connect(login: &Login) -> anyhow::Result<(Route, Option<String>)> {
 
 /// How long to wait for the server to give us the floor.
 const FLOOR_WAIT: Duration = Duration::from_secs(5);
+
+/// How long the encoder has to hand over a turn's last frame after
+/// letting go, before the turn ends without it.
+const RELEASE_WAIT: Duration = Duration::from_secs(2);
+
+/// How long an incoming turn may go without a frame before it ends here:
+/// voice is sent all through a turn, silence included.
+const STREAM_SILENCE: Duration = Duration::from_secs(15);
 /// How long before a turn's time limit to sound a warning.
 const TIME_WARNING: Duration = Duration::from_secs(5);
 /// What a session ended by quitting says.
@@ -2878,6 +2909,10 @@ async fn session<M: Mic, S: Speaker>(
         clock_told: HashMap::new(),
         told_too_slow: false,
         asked_at: None,
+        stale_floor: 0,
+        released_at: None,
+        vox_asking: false,
+        reopen_due: false,
         held: Vec::new(),
         seq: 0,
         talk_to: None,
@@ -3006,12 +3041,22 @@ async fn session<M: Mic, S: Speaker>(
         let replay_at = s.replay_due();
         let renew_at = s.renew_at;
         let recheck_at = s.recheck.values().min().copied();
+        let streams_quiet_at = s.streams.values().map(|i| i.heard + STREAM_SILENCE).min();
         let out = tokio::select! {
+            _ = crate::audio::device_gone() => {
+                s.device_gone();
+                Vec::new()
+            }
+
+            _ = sleep_until(streams_quiet_at) => {
+                s.end_quiet_streams();
+                Vec::new()
+            }
+
             _ = sleep_until(replay_at) => s.replay_tick(),
 
             _ = sleep_until(floor_deadline) => {
-                s.floor_timeout();
-                Vec::new()
+                s.floor_timeout()
             }
 
             _ = sleep_until(warn_at) => {
@@ -5306,6 +5351,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
         self.held.clear();
         self.talk_to = None;
+        if self.reopen_due {
+            self.device_gone();
+        }
         self.talk_target = None;
         self.talk_scripted = false;
         self.my_stream = None;
@@ -5364,6 +5412,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             }
             return;
         };
+        incoming.heard = tokio::time::Instant::now();
         if incoming.held || incoming.ignored {
             return;
         }
@@ -5491,7 +5540,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         {
             return Vec::new();
         }
+        self.vox_asking = true;
         let out = self.talk(false);
+        self.vox_asking = false;
         self.vox_turn = !matches!(self.talk, Talk::Idle);
         out
     }
@@ -5499,6 +5550,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     /// Deafens or undeafens this computer, and keeps it for next time.
     fn set_deafened(&mut self, on: bool) {
         self.deafened = on;
+        if on {
+            // Voices playing now stop too, not only the next turns.
+            self.cut_streams(|_| true);
+        }
         if let Err(e) = crate::audio_settings::update(|s| s.deafened = on) {
             tracing::warn!("keeping deafened: {e:#}");
         }
@@ -5510,6 +5565,26 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         } else {
             "Not deafened: you hear everyone again."
         });
+    }
+
+    /// A microphone or speakers in use went away: what is chosen is
+    /// opened again, or the system's default, now or once the turn on is
+    /// over.
+    fn device_gone(&mut self) {
+        if self.talk != Talk::Idle {
+            self.reopen_due = true;
+            return;
+        }
+        self.reopen_due = false;
+        let mic = match self.mic.reopen() {
+            Ok(name) => format!("Microphone: {name}."),
+            Err(e) => format!("No microphone, so you can listen but not talk: {e}."),
+        };
+        let speakers = match self.speaker.reopen() {
+            Ok(name) => format!("Speakers: {name}."),
+            Err(e) => format!("No speakers: {e}."),
+        };
+        self.say(format!("A sound device went away. {mic} {speakers}"));
     }
 
     /// Opens the microphone and speakers chosen, for every Heimdall app
@@ -5663,7 +5738,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                         ),
                     );
                 }
-                let newcomers = self.unverified_newcomers(&id);
+                let newcomers = self.unverified_newcomers(&id, !self.vox_asking);
                 if !newcomers.is_empty() {
                     let names: Vec<String> = newcomers
                         .iter()
@@ -5675,8 +5750,13 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                         (names.join(", "), "have")
                     };
                     let text = format!(
-                        "Before you talk in {name}: {who} {have} joined since you last spoke there, and {} not verified. They will hear what you say. Talk again to go ahead.",
-                        if names.len() == 1 { "is" } else { "are" }
+                        "Before you talk in {name}: {who} {have} joined since you last spoke there, and {} not verified. They will hear what you say. {}",
+                        if names.len() == 1 { "is" } else { "are" },
+                        if self.vox_asking {
+                            "Hands-free does not go ahead past this: press the talk key to."
+                        } else {
+                            "Talk again to go ahead."
+                        }
                     );
                     self.speaker.tone(Tone::Busy);
                     self.emit(Event::Talking {
@@ -5799,6 +5879,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         tracing::debug!(granted, frames = self.seq, "letting go");
         self.mic.end_turn();
         self.talk = Talk::Releasing { granted };
+        self.released_at = Some(tokio::time::Instant::now());
         if granted {
             self.speaker.tone(Tone::OwnEnd);
         }
@@ -5818,6 +5899,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 }
                 // Still waiting for the floor; keep what was said.
                 Talk::Releasing { granted: false } => self.talk = Talk::Flushed,
+                // The end of a turn over already (cut short, or given up
+                // on): what was held came before it, so is not this turn's.
+                Talk::Requesting => self.held.clear(),
                 _ => {}
             }
             return Vec::new();
@@ -5839,6 +5923,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     fn granted(&mut self, stream: u32, source: Source) -> Vec<Out> {
         let _turn = self.turn_span.clone().entered();
         let mut out = Vec::new();
+        if self.stale_floor > 0 {
+            // The answer to a request given up on, already given back.
+            self.stale_floor -= 1;
+            tracing::debug!(stream, "grant for a request given up on");
+            return out;
+        }
         if self.talk == Talk::Idle || self.talk_to.as_ref() != Some(&source) {
             // A grant for a turn we gave up on: give that floor back.
             tracing::debug!(stream, "late grant; letting go");
@@ -5896,16 +5986,30 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             Talk::Requesting | Talk::Releasing { granted: false } | Talk::Flushed => {
                 self.asked_at.map(|at| at + FLOOR_WAIT)
             }
+            Talk::Releasing { granted: true } => self.released_at.map(|at| at + RELEASE_WAIT),
             _ => None,
         }
     }
 
-    /// No answer came to our request for the floor.
-    fn floor_timeout(&mut self) {
+    /// No answer came to our request for the floor: the floor is given
+    /// back at once, so the server, which answers in order, ends what it
+    /// may have granted before a new request comes.
+    fn floor_timeout(&mut self) -> Vec<Out> {
         let _turn = self.turn_span.clone().entered();
+        if self.talk == (Talk::Releasing { granted: true }) {
+            // The encoder did not hand over its last frame: the turn
+            // ends without it.
+            tracing::warn!("the microphone did not finish; ending the turn");
+            self.released_at = None;
+            return self.mic_packet(Vec::new());
+        }
         tracing::warn!(state = ?self.talk, "no answer to the request to talk");
         self.asked_at = None;
+        // Its answer may still come; it is not the next turn's.
+        self.stale_floor += 1;
+        let back = self.talk_to.as_ref().map(Self::end_for);
         self.refused("The server did not answer. Try again.".into());
+        back.into_iter().collect()
     }
 
     /// Our request to talk was turned down.
@@ -5977,6 +6081,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 recorded: Vec::new(),
                 at: unix_now(),
                 started: Instant::now(),
+                heard: tokio::time::Instant::now(),
                 warned: false,
                 span,
                 frames: 0,
@@ -6037,6 +6142,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 recorded: Vec::new(),
                 at: unix_now(),
                 started: Instant::now(),
+                heard: tokio::time::Instant::now(),
                 warned: false,
                 frames: 0,
                 failed: 0,
@@ -6070,6 +6176,39 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 i.ignored = true;
                 self.speaker.voice_ended(stream);
             }
+        }
+    }
+
+    /// Stops the incoming turns `which` picks at once: from now on they
+    /// are not heard, as if ignored from their start.
+    fn cut_streams(&mut self, which: impl Fn(&Incoming) -> bool) {
+        let cut: Vec<u32> = self
+            .streams
+            .iter_mut()
+            .filter(|(_, i)| !i.ignored && which(i))
+            .map(|(stream, i)| {
+                i.ignored = true;
+                *stream
+            })
+            .collect();
+        for stream in cut {
+            tracing::debug!(stream, "cut off while playing");
+            self.speaker.voice_cut(stream);
+        }
+    }
+
+    /// Ends the incoming turns no frame came for in [`STREAM_SILENCE`].
+    fn end_quiet_streams(&mut self) {
+        let now = tokio::time::Instant::now();
+        let quiet: Vec<u32> = self
+            .streams
+            .iter()
+            .filter(|(_, i)| i.heard + STREAM_SILENCE <= now)
+            .map(|(stream, _)| *stream)
+            .collect();
+        for stream in quiet {
+            tracing::warn!(stream, "an incoming turn went quiet without ending");
+            self.incoming_end(stream, None);
         }
     }
 
@@ -6646,7 +6785,28 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             }
             Command::SetMuted(to, muted) => self.set_prefs(to, move |p| p.muted = muted),
             Command::SetReadAloud(to, read) => self.set_prefs(to, move |p| p.read_aloud = read),
-            Command::SetVoiceMuted(to, muted) => self.set_prefs(to, move |p| p.voice_muted = muted),
+            Command::SetVoiceMuted(to, muted) => {
+                if muted {
+                    // Their turn playing now stops too.
+                    let rooms: Vec<String> = self
+                        .rooms
+                        .iter()
+                        .filter(|(_, r)| r.conversation == to)
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    let address = match &to {
+                        Target::Contact(name) => Some(self.contact_address(name)),
+                        Target::Channel(_) => None,
+                    };
+                    self.cut_streams(|i| {
+                        matches!(&i.source, Source::Room(id) if rooms.contains(id))
+                            || i.talker
+                                .as_ref()
+                                .is_some_and(|(a, _)| address.as_deref() == Some(a.as_str()))
+                    });
+                }
+                self.set_prefs(to, move |p| p.voice_muted = muted)
+            }
             Command::SetPinned(to, pinned) => self.set_prefs(to, move |p| p.pinned = pinned),
             Command::SetLocalPinned(to, pinned) => {
                 self.set_local_pin(to, pinned);
@@ -7528,6 +7688,11 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 out.extend(self.granted(stream, Source::Room(id)))
             }
             RoomEvent::Busy { room: id, note } => {
+                if self.stale_floor > 0 {
+                    // The answer to a request given up on.
+                    self.stale_floor -= 1;
+                    return out;
+                }
                 // Only an answer to our own request for this room counts.
                 if self.talk_to != Some(Source::Room(id.clone())) || !self.awaiting_floor() {
                     tracing::debug!("a busy answer for a request we did not make");
@@ -7838,6 +8003,9 @@ impl Speaker for OptionalSpeakers {
     fn voice_ended(&mut self, stream: u32) {
         self.0.voice_ended(stream);
     }
+    fn voice_cut(&mut self, stream: u32) {
+        self.0.voice_cut(stream);
+    }
     fn tone(&mut self, tone: Tone) {
         self.0.tone(tone);
     }
@@ -7926,6 +8094,11 @@ impl<T: Speaker> Speaker for Option<T> {
     fn voice_ended(&mut self, stream: u32) {
         if let Some(s) = self {
             s.voice_ended(stream);
+        }
+    }
+    fn voice_cut(&mut self, stream: u32) {
+        if let Some(s) = self {
+            s.voice_cut(stream);
         }
     }
     fn tone(&mut self, tone: Tone) {

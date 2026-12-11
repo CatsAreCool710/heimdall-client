@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -662,8 +662,6 @@ static IN_MEMORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 pub fn in_memory_only() {
     IN_MEMORY.store(true, Ordering::Relaxed);
 }
-/// Counts changes to the devices, so open ones know to reopen.
-static DEVICES_CHANGED: AtomicU64 = AtomicU64::new(0);
 
 fn load() -> AudioSettings {
     if IN_MEMORY.load(Ordering::Relaxed) {
@@ -673,10 +671,12 @@ fn load() -> AudioSettings {
         return AudioSettings::default();
     };
     match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-            tracing::warn!("{FILE} would not read, so audio is as it comes: {e}");
-            AudioSettings::default()
-        }),
+        Ok(bytes) => serde_json::from_slice::<AudioSettings>(&bytes)
+            .map(AudioSettings::checked)
+            .unwrap_or_else(|e| {
+                tracing::warn!("{FILE} would not read, so audio is as it comes: {e}");
+                AudioSettings::default()
+            }),
         Err(_) => AudioSettings::default(),
     }
 }
@@ -714,11 +714,8 @@ pub fn get() -> AudioSettings {
 pub fn update(change: impl FnOnce(&mut AudioSettings)) -> anyhow::Result<()> {
     let saved = {
         let mut now = CURRENT.write();
-        let devices = (now.microphone.clone(), now.speakers.clone());
         change(&mut now);
-        if devices != (now.microphone.clone(), now.speakers.clone()) {
-            DEVICES_CHANGED.fetch_add(1, Ordering::Relaxed);
-        }
+        *now = std::mem::take(&mut *now).checked();
         MIC_VOLUME.store(
             u32::from(now.mic_volume.min(MAX_MIC_VOLUME)),
             Ordering::Relaxed,
@@ -733,19 +730,53 @@ pub fn update(change: impl FnOnce(&mut AudioSettings)) -> anyhow::Result<()> {
         return Ok(());
     }
     if let Some(dir) = crate::links::data_dir() {
-        crate::links::create_private_dir(&dir)?;
-        std::fs::write(dir.join(FILE), serde_json::to_vec_pretty(&saved)?)?;
+        crate::links::write_private(&dir.join(FILE), &serde_json::to_string_pretty(&saved)?)?;
     }
     Ok(())
 }
 
-/// How many times the devices have changed since the app started.
-pub fn devices_changed() -> u64 {
-    DEVICES_CHANGED.load(Ordering::Relaxed)
+impl AudioSettings {
+    /// The choices with any out of bounds (a file edited by hand, or
+    /// written by another version) back to where they start: a step
+    /// that is not one of the steps offered, or a volume past the most.
+    pub fn checked(mut self) -> AudioSettings {
+        let start = AudioSettings::default();
+        if !REPLAY_SPEEDS.contains(&self.replay_speed) {
+            self.replay_speed = start.replay_speed;
+        }
+        if !VOX_HANGS.contains(&self.vox_hang_ms) {
+            self.vox_hang_ms = start.vox_hang_ms;
+        }
+        self.mic_volume = self.mic_volume.min(MAX_MIC_VOLUME);
+        self.output_volume = self.output_volume.min(MAX_OUTPUT_VOLUME);
+        self.sounds_volume = self.sounds_volume.min(MAX_SOUNDS_VOLUME);
+        self
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn choices_out_of_bounds_go_back_to_where_they_start() {
+        let read: AudioSettings = serde_json::from_str(
+            r#"{"replay_speed":0,"vox_hang_ms":3,"mic_volume":900,"output_volume":101}"#,
+        )
+        .unwrap();
+        let read = read.checked();
+        let start = AudioSettings::default();
+        assert_eq!(read.replay_speed, start.replay_speed);
+        assert_eq!(read.vox_hang_ms, start.vox_hang_ms);
+        assert_eq!(read.mic_volume, MAX_MIC_VOLUME);
+        assert_eq!(read.output_volume, MAX_OUTPUT_VOLUME);
+        // Choices that are fine stay.
+        let fine = AudioSettings {
+            replay_speed: 150,
+            vox_hang_ms: 2000,
+            ..AudioSettings::default()
+        };
+        assert_eq!(fine.clone().checked(), fine);
+    }
+
     #[test]
     fn quality_is_one_choice_auto_first() {
         assert_eq!(QualityChoice::default(), QualityChoice::Auto);

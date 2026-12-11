@@ -31,8 +31,9 @@ use super::{Chunk, Playout, TurnGate};
 
 /// How long the speakers stay open after the last sound.
 const QUIET_CLOSE: Duration = Duration::from_millis(1500);
-/// How often the sound threads look at what to do.
-const TICK: Duration = Duration::from_millis(2);
+/// How often the sound threads look at what to do: opening a stream
+/// takes longer than this, so waking more often gains nothing.
+const TICK: Duration = Duration::from_millis(10);
 /// The speakers' buffer starts at two bursts, and grows a burst at a time
 /// when it runs dry, up to this many.
 const MAX_BURSTS: i32 = 4;
@@ -270,9 +271,6 @@ fn open_output(
         .map_err(|e| anyhow!("{e:?}"))?;
     let burst = stream.frames_per_burst();
     let _ = stream.set_buffer_size_in_frames(burst * 2);
-    if let (SessionId::Allocated(id), Some(app)) = (stream.session_id(), app()) {
-        app.input_session(id.get());
-    }
     stream.request_start().map_err(|e| anyhow!("{e:?}"))?;
     Ok(stream)
 }
@@ -281,17 +279,23 @@ fn open_output(
 /// noise reduction for calls.
 pub(super) fn capture(
     gate: Arc<TurnGate>,
-    chunks: std_mpsc::Sender<Chunk>,
+    chunks: std_mpsc::SyncSender<Chunk>,
 ) -> anyhow::Result<(Worker, String)> {
     let worker = spawn("aaudio-capture", move |stop| {
         let mut stream: Option<AudioStream> = None;
+        // Set by AAudio when the microphone went away (a headset
+        // unplugged): opened again, on the one there is now.
+        let lost = Arc::new(AtomicBool::new(false));
         while !stop.load(Ordering::Relaxed) {
+            if lost.swap(false, Ordering::Relaxed) && stream.take().is_some() {
+                tracing::info!("the microphone went away; opening it again");
+            }
             let open = gate.wanted();
             if open && stream.is_none() {
                 if let Some(app) = app() {
                     app.input_active(true);
                 }
-                match open_input(&gate, &chunks) {
+                match open_input(&gate, &chunks, &lost) {
                     Ok(s) => {
                         tracing::info!("microphone open: {}", describe(&s));
                         stream = Some(s);
@@ -327,10 +331,12 @@ pub(super) fn capture(
 
 fn open_input(
     gate: &Arc<TurnGate>,
-    chunks: &std_mpsc::Sender<Chunk>,
+    chunks: &std_mpsc::SyncSender<Chunk>,
+    lost: &Arc<AtomicBool>,
 ) -> anyhow::Result<AudioStream> {
     let gate = gate.clone();
     let chunks = chunks.clone();
+    let lost = lost.clone();
     let stream = builder(AudioDirection::Input)
         .map_err(|e| anyhow!("{e:?}"))?
         .input_preset(AudioInputPreset::VoiceCommunication)
@@ -341,13 +347,21 @@ fn open_input(
             // this call.
             let pcm = unsafe { std::slice::from_raw_parts(data.cast::<f32>(), frames as usize) };
             if gate.wanted() {
-                let _ = chunks.send(Chunk::Samples(pcm.to_vec()));
+                let _ = chunks.try_send(Chunk::Samples(pcm.to_vec()));
             }
             AudioCallbackResult::Continue
         }))
-        .error_callback(Box::new(|_, e| tracing::info!("microphone: {e:?}")))
+        .error_callback(Box::new(move |_, e| {
+            tracing::info!("microphone: {e:?}");
+            lost.store(true, Ordering::Relaxed);
+        }))
         .open_stream()
         .map_err(|e| anyhow!("{e:?}"))?;
+    // The microphone's own session, which the app puts its echo and
+    // noise effects on.
+    if let (SessionId::Allocated(id), Some(app)) = (stream.session_id(), app()) {
+        app.input_session(id.get());
+    }
     stream.request_start().map_err(|e| anyhow!("{e:?}"))?;
     Ok(stream)
 }

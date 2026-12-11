@@ -595,7 +595,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     /// joined since this account last spoke there and are not verified
     /// contacts, by address. Telling the user counts as seeing them: the
     /// next press talks.
-    pub(super) fn unverified_newcomers(&mut self, id: &str) -> Vec<String> {
+    /// Who joined `id` since this account last spoke there and is not
+    /// verified. With `go_ahead`, the next turn goes on past them: they
+    /// count as there when it last spoke.
+    pub(super) fn unverified_newcomers(&mut self, id: &str, go_ahead: bool) -> Vec<String> {
         let private = match self.rooms.get(id).map(|r| r.conversation.clone()) {
             Some(Target::Channel(name)) => self.is_private(&name),
             _ => false,
@@ -618,7 +621,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             })
             .cloned()
             .collect();
-        if !new.is_empty() {
+        if !new.is_empty() && go_ahead {
             self.spoke.insert(id.to_string(), now);
             self.people_changed = true;
         }
