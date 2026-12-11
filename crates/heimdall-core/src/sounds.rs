@@ -494,15 +494,11 @@ pub fn tone_named(word: &str) -> Option<Tone> {
     if let Ok(n) = word.parse::<usize>() {
         return n.checked_sub(1).and_then(|n| Tone::ALL.get(n)).copied();
     }
-    Tone::ALL
-        .iter()
-        .find(|t| t.name() == word)
-        .or_else(|| {
-            Tone::ALL
-                .iter()
-                .find(|t| t.describe().to_lowercase().starts_with(&word))
-        })
-        .copied()
+    word.parse().ok().or_else(|| {
+        Tone::ALL
+            .into_iter()
+            .find(|t| t.describe().to_lowercase().starts_with(&word))
+    })
 }
 
 /// Turns a sound on or off, for every Heimdall app on this computer.

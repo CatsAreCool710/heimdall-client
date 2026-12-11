@@ -23,7 +23,10 @@ mod built_in;
 const RATE: u32 = 48_000;
 
 /// A set of built-in sounds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, strum::IntoStaticStr, strum::EnumString,
+)]
+#[strum(serialize_all = "snake_case", ascii_case_insensitive)]
 pub enum SoundStyle {
     /// A business radio's: a talk permit, a bonk when busy, a call alert
     /// and a data burst as someone starts.
@@ -51,13 +54,7 @@ impl SoundStyle {
 
     /// How settings keep it.
     pub fn name(self) -> &'static str {
-        match self {
-            SoundStyle::Dispatch => "dispatch",
-            SoundStyle::Handheld => "handheld",
-            SoundStyle::Digital => "digital",
-            SoundStyle::Soft => "soft",
-            SoundStyle::Classic => "classic",
-        }
+        self.into()
     }
 
     /// Its name, for the user.
@@ -94,14 +91,11 @@ impl SoundStyle {
         if word.is_empty() {
             return None;
         }
-        SoundStyle::ALL
-            .into_iter()
-            .find(|s| s.name() == word)
-            .or_else(|| {
-                SoundStyle::ALL
-                    .into_iter()
-                    .find(|s| s.label().to_lowercase().starts_with(&word))
-            })
+        word.parse().ok().or_else(|| {
+            SoundStyle::ALL
+                .into_iter()
+                .find(|s| s.label().to_lowercase().starts_with(&word))
+        })
     }
 
     /// The style a sound comes from: a radio style's own, or soft's.

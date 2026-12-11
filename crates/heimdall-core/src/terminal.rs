@@ -22,15 +22,11 @@ pub struct Saved {
     #[serde(default)]
     pub log: String,
     /// Say how many can hear as a turn starts.
-    #[serde(default = "yes")]
+    #[serde(default = "crate::yes")]
     pub say_listeners: bool,
     /// How much this computer keeps of its conversations' history.
     #[serde(default)]
     pub history: crate::history::Limits,
-}
-
-fn yes() -> bool {
-    true
 }
 
 impl Default for Saved {

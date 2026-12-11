@@ -1647,7 +1647,8 @@ fn codec2_decode(codec: &mut codec2::Codec2, bits: &[u8], pcm: &mut Vec<f32>) {
 /// A sound the app plays for something that happened. Each can come from
 /// a sound pack (see [`crate::sounds`]); the built-in ones are in the
 /// chosen style (see [`crate::sound_styles`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::IntoStaticStr, strum::EnumString)]
+#[strum(serialize_all = "snake_case")]
 pub enum Tone {
     /// Someone else started talking.
     IncomingStart,
@@ -1740,32 +1741,7 @@ impl Tone {
 
     /// Its file name in a sound pack, without the extension.
     pub fn name(self) -> &'static str {
-        match self {
-            Tone::IncomingStart => "incoming_start",
-            Tone::IncomingEnd => "incoming_end",
-            Tone::Granted => "granted",
-            Tone::OwnEnd => "own_end",
-            Tone::Busy => "busy",
-            Tone::Connected => "connected",
-            Tone::ConnectionLost => "connection_lost",
-            Tone::ContactOnline => "contact_online",
-            Tone::ContactOffline => "contact_offline",
-            Tone::CutOff => "cut_off",
-            Tone::TimeWarning => "time_warning",
-            Tone::Invitation => "invitation",
-            Tone::KeysChanged => "keys_changed",
-            Tone::Message => "message",
-            Tone::MessageSent => "message_sent",
-            Tone::Nudge => "nudge",
-            Tone::Missed => "missed",
-            Tone::Announcement => "announcement",
-            Tone::ContactRequest => "contact_request",
-            Tone::Reply => "reply",
-            Tone::Reaction => "reaction",
-            Tone::Deafened => "deafened",
-            Tone::Undeafened => "undeafened",
-            Tone::ChannelChanged => "channel_changed",
-        }
+        self.into()
     }
 
     /// When it plays, for the user.

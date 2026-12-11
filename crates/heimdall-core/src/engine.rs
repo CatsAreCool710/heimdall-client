@@ -673,7 +673,7 @@ pub enum Event {
         quic: bool,
         /// Whether the server has its web pages (the account and admin
         /// pages, logging in through the browser): offer them only then.
-        #[serde(default = "yes")]
+        #[serde(default = "crate::yes")]
         web: bool,
         /// Logged in again by itself after the connection was lost
         /// ([`Event::Reconnecting`]): the session carries on, so nothing
