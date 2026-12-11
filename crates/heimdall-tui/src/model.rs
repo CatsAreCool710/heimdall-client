@@ -18,6 +18,7 @@ use heimdall_core::links::{self, HeimdallLink};
 use heimdall_core::logs::Level;
 use heimdall_core::talk_latch::{Do, Latch, Mode};
 use heimdall_proto::{AdminRequest, ClientMessage, DeviceInfo, Status, Target, is_echo};
+use tui_input::InputRequest;
 
 /// Lines kept in the activity log.
 pub const LOG_KEPT: usize = 2000;
@@ -66,76 +67,59 @@ pub enum Screen {
     Main,
 }
 
-/// A line of text being typed, and where the cursor is in it, in
-/// characters.
+/// A line of text being typed, and where the cursor is in it: kept by
+/// tui-input, which moves and deletes whole graphemes.
 #[derive(Debug, Default, Clone)]
-pub struct Field {
-    pub text: String,
-    pub cursor: usize,
-}
+pub struct Field(tui_input::Input);
 
 impl Field {
-    fn byte(&self, chars: usize) -> usize {
-        self.text
-            .char_indices()
-            .nth(chars)
-            .map_or(self.text.len(), |(i, _)| i)
-    }
-
-    fn len(&self) -> usize {
-        self.text.chars().count()
+    pub fn text(&self) -> &str {
+        self.0.value()
     }
 
     /// The text before the cursor, to place the cursor after it.
     pub fn before_cursor(&self) -> &str {
-        &self.text[..self.byte(self.cursor)]
+        let text = self.0.value();
+        let at = text
+            .char_indices()
+            .nth(self.0.cursor())
+            .map_or(text.len(), |(i, _)| i);
+        &text[..at]
     }
 
     pub fn set(&mut self, text: &str) {
-        self.text = text.to_string();
-        self.cursor = self.len();
+        self.0 = tui_input::Input::new(text.to_string());
     }
 
     fn take(&mut self) -> String {
-        self.cursor = 0;
-        std::mem::take(&mut self.text)
+        self.0.value_and_reset()
     }
 
     fn insert(&mut self, text: &str) {
-        let at = self.byte(self.cursor);
-        self.text.insert_str(at, text);
-        self.cursor += text.chars().count();
+        for c in text.chars() {
+            self.0.handle(InputRequest::InsertChar(c));
+        }
     }
 
     /// Keys that edit a line. True if the key was one of them.
     fn edit(&mut self, key: &KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        match key.code {
-            KeyCode::Char('u') if ctrl => {
-                self.text.clear();
-                self.cursor = 0;
-            }
-            KeyCode::Char('a') if ctrl => self.cursor = 0,
-            KeyCode::Char('e') if ctrl => self.cursor = self.len(),
+        let request = match key.code {
+            KeyCode::Char('u') if ctrl => InputRequest::DeleteLine,
+            KeyCode::Char('a') if ctrl => InputRequest::GoToStart,
+            KeyCode::Char('e') if ctrl => InputRequest::GoToEnd,
             KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
-                self.insert(c.encode_utf8(&mut [0; 4]));
+                InputRequest::InsertChar(c)
             }
-            KeyCode::Backspace if self.cursor > 0 => {
-                self.cursor -= 1;
-                let at = self.byte(self.cursor);
-                self.text.remove(at);
-            }
-            KeyCode::Delete if self.cursor < self.len() => {
-                let at = self.byte(self.cursor);
-                self.text.remove(at);
-            }
-            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
-            KeyCode::Right => self.cursor = (self.cursor + 1).min(self.len()),
-            KeyCode::Home => self.cursor = 0,
-            KeyCode::End => self.cursor = self.len(),
-            KeyCode::Backspace | KeyCode::Delete => {}
+            KeyCode::Backspace => InputRequest::DeletePrevChar,
+            KeyCode::Delete => InputRequest::DeleteNextChar,
+            KeyCode::Left => InputRequest::GoToPrevChar,
+            KeyCode::Right => InputRequest::GoToNextChar,
+            KeyCode::Home => InputRequest::GoToStart,
+            KeyCode::End => InputRequest::GoToEnd,
             _ => return false,
-        }
+        };
+        self.0.handle(request);
         true
     }
 }
@@ -279,7 +263,7 @@ impl LoginForm {
     /// Whether a line shows as stars: a hidden one, or the address while
     /// it holds a login link or an invitation.
     pub fn shown_hidden(&self, field: LoginField) -> bool {
-        field.hidden() || links::holds_secret_link(&self.text(field).text)
+        field.hidden() || links::holds_secret_link(self.text(field).text())
     }
 
     /// Moves to the next line, or back, round the ends.
@@ -302,7 +286,7 @@ impl LoginForm {
     /// Back to logging in with a password, on the address or the password.
     pub fn log_in_mode(&mut self) {
         self.mode = LoginMode::LogIn;
-        self.field = if self.address.text.contains('@') {
+        self.field = if self.address.text().contains('@') {
             LoginField::Password
         } else {
             LoginField::Address
@@ -743,7 +727,7 @@ impl Model {
         parts.push(match (self.connected, self.attached) {
             (_, _) if self.reconnecting => {
                 let address = if self.address.is_empty() {
-                    self.login.address.text.trim()
+                    self.login.address.text().trim()
                 } else {
                     &self.address
                 };
@@ -811,7 +795,7 @@ impl Model {
     /// typed, or the line holds a login link or an invitation.
     pub fn hides_input(&self) -> bool {
         matches!(self.pending, Some(Pending::Hidden(_)))
-            || links::holds_secret_link(&self.input.text)
+            || links::holds_secret_link(self.input.text())
     }
 
     // --- keys ---------------------------------------------------------------
@@ -883,7 +867,7 @@ impl Model {
 
     /// F3: log in on the server's web page, as the address typed.
     fn browser_start(&mut self) -> Vec<Action> {
-        let address = self.login.address.text.trim().to_string();
+        let address = self.login.address.text().trim().to_string();
         if !address.contains('@') || links::holds_secret_link(&address) {
             self.login.field = LoginField::Address;
             self.login.message = vec![
@@ -908,7 +892,7 @@ impl Model {
         if self.login.mode != LoginMode::Browser {
             return;
         }
-        let address = printable(self.login.address.text.trim());
+        let address = printable(self.login.address.text().trim());
         self.login.message = vec![
             if opened {
                 "Your browser should open at the page to approve the login. If it does not, open this address in a browser, on this or any other device, such as a phone:".to_string()
@@ -964,7 +948,7 @@ impl Model {
                 if self
                     .login
                     .address
-                    .text
+                    .text()
                     .rsplit_once('@')
                     .is_some_and(|(_, d)| !d.trim().eq_ignore_ascii_case(&domain))
                 {
@@ -1017,7 +1001,7 @@ impl Model {
         if let Some(link) = self.login.link.take() {
             return vec![Action::LoginLink(link)];
         }
-        let address = self.login.address.text.trim().to_string();
+        let address = self.login.address.text().trim().to_string();
         if address.to_lowercase().contains("heimdall:") {
             self.login.address.take();
             self.link_at_address(&address);
@@ -1054,7 +1038,7 @@ impl Model {
     fn signup_enter(&mut self) -> Vec<Action> {
         let form = &mut self.login;
         if form.field == LoginField::Address
-            && form.address.text.to_lowercase().contains("heimdall:")
+            && form.address.text().to_lowercase().contains("heimdall:")
         {
             let text = form.address.take();
             self.link_at_address(&text);
@@ -1070,7 +1054,7 @@ impl Model {
             Vec::new()
         };
         // An invitation link may say the server and domain too.
-        let invite = form.invite.text.trim().to_string();
+        let invite = form.invite.text().trim().to_string();
         let invite = if invite.is_empty() {
             None
         } else {
@@ -1091,18 +1075,19 @@ impl Model {
                 }
             }
         };
-        let address = match commands::complete_address(&form.address.text, form.domain.as_deref()) {
+        let address = match commands::complete_address(form.address.text(), form.domain.as_deref())
+        {
             Ok(address) => address,
             Err(why) => return problem(form, LoginField::Address, &why),
         };
-        if form.password.text.is_empty() {
+        if form.password.text().is_empty() {
             return problem(
                 form,
                 LoginField::Password,
                 "Type a password for the new account.",
             );
         }
-        if form.password.text != form.again.text {
+        if form.password.text() != form.again.text() {
             form.password.take();
             form.again.take();
             return problem(
@@ -1118,7 +1103,7 @@ impl Model {
             address,
             password: form.password.take(),
             invite,
-            note: form.note.text.trim().to_string(),
+            note: form.note.text().trim().to_string(),
             server: form.server.clone(),
         }]
     }
@@ -2287,12 +2272,12 @@ mod tests {
         assert!(
             matches!(&a[..], [Action::Engine(Command::SendMessage { to: Target::Contact(c), text, .. })] if c == "Echo" && text == "hello there")
         );
-        assert!(m.input.text.is_empty());
+        assert!(m.input.text().is_empty());
         // Up brings it back.
         m.key(key(KeyCode::Up));
-        assert_eq!(m.input.text, "msg hello there");
+        assert_eq!(m.input.text(), "msg hello there");
         m.key(key(KeyCode::Down));
-        assert_eq!(m.input.text, "");
+        assert_eq!(m.input.text(), "");
         type_text(&mut m, "go lob");
         m.key(key(KeyCode::Enter));
         assert_eq!(m.current, Some(Target::Channel("Lobby".into())));
@@ -2472,7 +2457,7 @@ mod tests {
         m.key(key(KeyCode::Up));
         assert!(m.key(key(KeyCode::Enter)).is_empty());
         assert_eq!(m.focus, Focus::Command);
-        assert_eq!(m.input.text, "history reply 1 ");
+        assert_eq!(m.input.text(), "history reply 1 ");
 
         // A live message from someone else goes to the log and the history.
         m.event(Event::Item {
@@ -2530,7 +2515,7 @@ mod tests {
         // Enter on a message starts a reply that names it.
         m.history_pane.selected = 1;
         assert!(m.key(key(KeyCode::Enter)).is_empty());
-        assert_eq!(m.input.text, "history reply 2 ");
+        assert_eq!(m.input.text(), "history reply 2 ");
         // The list changes before the answer is sent: it still answers
         // the message Enter was pressed on.
         m.event(Event::ItemRemoved {
@@ -2596,7 +2581,7 @@ mod tests {
         assert!(m.key(control_o).is_empty());
         assert_eq!(m.history_pane.selected, 0);
         assert_eq!(m.focus, Focus::History);
-        assert!(m.input.text.is_empty());
+        assert!(m.input.text().is_empty());
         for (at, said) in [
             (0, "That item does not answer another."),
             (2, "The message it answers was deleted."),
@@ -2691,7 +2676,7 @@ mod tests {
         type_text(&mut m, "secret");
         let a = m.key(key(KeyCode::Enter));
         assert!(matches!(&a[..], [Action::Login { password: Some(p), .. }] if p == "secret"));
-        assert!(m.login.password.text.is_empty());
+        assert!(m.login.password.text().is_empty());
     }
 
     #[test]
@@ -2739,13 +2724,13 @@ mod tests {
         type_text(&mut m, "hÃ©llo");
         m.key(key(KeyCode::Left));
         m.key(key(KeyCode::Backspace));
-        assert_eq!(m.input.text, "hÃ©lo");
+        assert_eq!(m.input.text(), "hÃ©lo");
         assert_eq!(m.input.before_cursor(), "hÃ©l");
         m.key(key(KeyCode::Home));
         m.key(key(KeyCode::Delete));
-        assert_eq!(m.input.text, "Ã©lo");
+        assert_eq!(m.input.text(), "Ã©lo");
         m.paste("a\nb");
-        assert_eq!(m.input.text, "a bÃ©lo");
+        assert_eq!(m.input.text(), "a bÃ©lo");
     }
 
     #[test]
@@ -2803,7 +2788,7 @@ mod tests {
         m.key(key(KeyCode::Down));
         enter(&mut m);
         assert_eq!(m.focus, Focus::Command);
-        assert_eq!(m.input.text, "settings set status ");
+        assert_eq!(m.input.text(), "settings set status ");
 
         // This computer's: kept, and the engine told.
         let a = m.submit("settings set say-listeners off");
@@ -3007,8 +2992,8 @@ mod tests {
         m.paste(INVITE);
         assert_eq!(m.login.mode, LoginMode::SignUp);
         assert_eq!(m.login.field, LoginField::Address);
-        assert_eq!(m.login.invite.text, "abcdefghijklmnopqrstuv");
-        assert!(m.login.address.text.is_empty());
+        assert_eq!(m.login.invite.text(), "abcdefghijklmnopqrstuv");
+        assert!(m.login.address.text().is_empty());
         // Nothing of the code is said.
         assert!(!m.login.message.iter().any(|l| l.contains("abcdefgh")));
         type_text(&mut m, "kim");
@@ -3039,7 +3024,7 @@ mod tests {
         assert_eq!(invite.as_deref(), Some("abcdefghijklmnopqrstuv"));
         assert_eq!(note, "Kim from the book club");
         assert_eq!(server.as_deref(), Some("wss://ptt.example.org/ws"));
-        assert!(m.login.password.text.is_empty() && m.login.again.text.is_empty());
+        assert!(m.login.password.text().is_empty() && m.login.again.text().is_empty());
     }
 
     #[test]
@@ -3127,7 +3112,7 @@ mod tests {
         m.login.address.set("");
         m.paste(CHANNEL);
         assert_eq!(m.login.join_after.as_deref(), Some(CHANNEL));
-        assert!(m.login.address.text.is_empty());
+        assert!(m.login.address.text().is_empty());
     }
 
     #[test]

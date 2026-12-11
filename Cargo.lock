@@ -2791,6 +2791,7 @@ dependencies = [
  "heimdall-proto",
  "ratatui",
  "textwrap",
+ "tui-input",
  "webbrowser",
 ]
 
@@ -8043,6 +8044,16 @@ dependencies = [
  "wasm-bindgen",
  "web-sys",
  "windows 0.58.0",
+]
+
+[[package]]
+name = "tui-input"
+version = "0.15.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "da8d027d629991c80c0bd619f8456b973e343cc9fe0c0c775670dca8be89c6fa"
+dependencies = [
+ "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]

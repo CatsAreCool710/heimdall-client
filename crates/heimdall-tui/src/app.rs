@@ -695,7 +695,7 @@ impl App {
                     return;
                 }
                 let address = if self.model.address.is_empty() {
-                    self.model.login.address.text.clone()
+                    self.model.login.address.text().to_string()
                 } else {
                     self.model.address.clone()
                 };

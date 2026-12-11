@@ -182,7 +182,7 @@ fn draw_login(frame: &mut Frame, model: &mut Model) {
         lines.push(Line::raw(format!(
             "{}{}",
             field.label(),
-            shown(&typed.text)
+            shown(typed.text())
         )));
         if field == form.field {
             cursor_row = first_row + i;
@@ -330,12 +330,12 @@ fn draw_main(frame: &mut Frame, model: &mut Model) {
     // stars.
     let (text, before_cursor) = if model.hides_input() {
         (
-            "*".repeat(model.input.text.chars().count()),
-            "*".repeat(model.input.cursor),
+            "*".repeat(model.input.text().chars().count()),
+            "*".repeat(model.input.before_cursor().chars().count()),
         )
     } else {
         (
-            model.input.text.clone(),
+            model.input.text().to_string(),
             model.input.before_cursor().to_string(),
         )
     };
