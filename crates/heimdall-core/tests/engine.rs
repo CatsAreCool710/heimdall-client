@@ -570,6 +570,38 @@ async fn invite_only_channels_and_their_sealed_welcome() {
         .await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_channel_starts_with_its_rules_and_invitations() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    befriend(&mut kim, &mut sam).await;
+
+    kim.send(Command::NewChannel(engine::NewChannel {
+        name: "Garden".into(),
+        invite_only: true,
+        rules: vec![
+            Moderate::TalkLimit(30),
+            Moderate::Welcome("Bring gloves.".into()),
+        ],
+        invite: vec!["Sam".into()],
+    }));
+    kim.wait_say("Created the invite-only channel Garden").await;
+    kim.wait_say("Turns in Garden can be up to 30 seconds")
+        .await;
+    kim.wait_say("Invited Sam to Garden").await;
+
+    sam.wait_say("Kim invites you to the invite-only channel Garden")
+        .await;
+    accept_invitation(&mut sam, "Garden").await;
+    sam.wait_say("Welcome to Garden: Bring gloves.").await;
+    sam.send(Command::Moderate {
+        channel: "Garden".into(),
+        what: Moderate::Show,
+    });
+    sam.wait_say("Turns up to 30 seconds").await;
+}
+
 /// Joins the waiting invitation to `channel`.
 async fn accept_invitation(client: &mut Client, channel: &str) {
     let event = client

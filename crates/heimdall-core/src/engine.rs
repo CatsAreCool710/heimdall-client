@@ -46,6 +46,24 @@ mod messages;
 mod moderation;
 mod people;
 pub use moderation::Moderate;
+
+/// A new channel, and how it starts: see [`Command::NewChannel`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NewChannel {
+    pub name: String,
+    /// Only those invited can join, and the server does not know its
+    /// name; otherwise anyone on the server can find it and join.
+    #[serde(default)]
+    pub invite_only: bool,
+    /// Rules to set once it is made, as its admin: such as
+    /// [`Moderate::TalkLimit`], [`Moderate::History`] and
+    /// [`Moderate::Welcome`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<Moderate>,
+    /// Contacts to invite once it is made, by name or address.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invite: Vec<String>,
+}
 pub use people::{Hearer, describe_audience};
 
 /// How to log in.
@@ -378,6 +396,9 @@ pub enum Command {
     /// Make a new invite-only channel and add it: only those invited can
     /// join, and the server does not know its name.
     CreatePrivateChannel(String),
+    /// Make a new channel, public or invite-only, set up as it says once
+    /// it is made: its rules, and who is invited.
+    NewChannel(NewChannel),
     /// Invite a contact to a channel.
     InviteToChannel {
         channel: String,
@@ -1724,6 +1745,9 @@ struct Session<'a, M: Mic, S: Speaker> {
     creating: HashMap<String, moderation::TrustedRoster>,
     /// Invite-only channels asked for, by room: name, key and first roster.
     creating_private: HashMap<String, (String, RoomKey, moderation::TrustedRoster)>,
+    /// How channels being made start, by [`heimdall_proto::channel_key`]:
+    /// done once this account is seen to be the admin.
+    channel_setup: HashMap<String, NewChannel>,
     /// This account's signed device list, as the server has it, checked.
     device_list: Option<heimdall_proto::DeviceList>,
     /// The version of the device list this device sent last.
@@ -2741,6 +2765,7 @@ async fn session<M: Mic, S: Speaker>(
         channel_asks: HashMap::new(),
         creating: HashMap::new(),
         creating_private: HashMap::new(),
+        channel_setup: HashMap::new(),
         device_list: None,
         list_sent: None,
         list_versions: HashMap::new(),
@@ -3914,6 +3939,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         if self.room_clean(id) {
             out.extend(self.check_welcome(id));
             out.extend(self.try_move(id));
+            out.extend(self.set_up_channel(id));
         }
         // A move made by another admin can be read.
         out.extend(self.check_moved(id));
@@ -6133,20 +6159,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 self.channel_link(&channel);
                 Vec::new()
             }
-            Command::CreateChannel(name) => {
-                // Its first roster names this account as its admin.
-                let id = RoomKey::for_channel(&name, &self.domain).id();
-                let Some((roster, trusted)) = self.first_roster(&id) else {
-                    self.say("This device is not linked to your account yet.");
-                    return Ok(Vec::new());
-                };
-                self.channel_asks.insert(name.clone(), true);
-                self.creating.insert(name.clone(), trusted);
-                vec![room(RoomRequest::ChannelCreate {
-                    name,
-                    roster: Some(roster),
-                })]
-            }
+            Command::CreateChannel(name) => self.create_channel(name),
+            Command::NewChannel(new) => self.new_channel(new),
             Command::AddContact(name) => self.add_contact(&name),
             Command::Remove(Target::Channel(name)) => {
                 let id = self.channel_id(&name);

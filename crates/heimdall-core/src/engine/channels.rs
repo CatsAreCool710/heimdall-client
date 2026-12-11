@@ -14,8 +14,8 @@ use heimdall_proto::{
 };
 use sha2::Digest;
 
-use super::moderation::RuleChange;
-use super::{InvitationInfo, Mic, Out, Session, Speaker, one_line, room};
+use super::moderation::{Moderate, RuleChange};
+use super::{InvitationInfo, Mic, NewChannel, Out, Session, Speaker, one_line, room};
 use crate::audio::Tone;
 
 impl<M: Mic, S: Speaker> Session<'_, M, S> {
@@ -50,6 +50,95 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
 
     /// Makes an invite-only channel: a random key, and this account its
     /// admin. The server is told only its room and its first roster.
+    /// Makes a public channel and adds it: anyone on the server can find
+    /// it by its name and join.
+    pub(super) fn create_channel(&mut self, name: String) -> Vec<Out> {
+        // Its first roster names this account as its admin.
+        let id = RoomKey::for_channel(&name, &self.domain).id();
+        let Some((roster, trusted)) = self.first_roster(&id) else {
+            self.say("This device is not linked to your account yet.");
+            return Vec::new();
+        };
+        self.channel_asks.insert(name.clone(), true);
+        self.creating.insert(name.clone(), trusted);
+        vec![room(RoomRequest::ChannelCreate {
+            name,
+            roster: Some(roster),
+        })]
+    }
+
+    /// Makes a channel, and keeps how it starts for when it is made.
+    pub(super) fn new_channel(&mut self, mut new: NewChannel) -> Vec<Out> {
+        new.name = one_line(&new.name, 64);
+        if new.name.is_empty() {
+            return Vec::new();
+        }
+        if self.has_channel(&new.name) {
+            self.say(format!("{} is already in your channels.", new.name));
+            return Vec::new();
+        }
+        let name = new.name.clone();
+        let invite_only = new.invite_only;
+        if !new.rules.is_empty() || !new.invite.is_empty() {
+            self.channel_setup
+                .insert(heimdall_proto::channel_key(&name), new);
+        }
+        if invite_only {
+            self.create_private_channel(name)
+        } else {
+            self.create_channel(name)
+        }
+    }
+
+    /// A channel being made with [`super::Command::NewChannel`]: once
+    /// this account is seen to be its admin, its first rules are taken
+    /// and its encryption is ready, its rules and invitations go.
+    pub(super) fn set_up_channel(&mut self, id: &str) -> Vec<Out> {
+        if self.channel_setup.is_empty() {
+            return Vec::new();
+        }
+        let Some(super::Target::Channel(name)) = self.rooms.get(id).map(|r| r.conversation.clone())
+        else {
+            return Vec::new();
+        };
+        let key = heimdall_proto::channel_key(&name);
+        if !self.channel_setup.contains_key(&key)
+            || self.acting_admin(id).is_none()
+            // Its first rules taken, so what is set next builds on them.
+            || self.channel_rules(id).is_none()
+            || !self.keys.is_ready(id)
+            || !self.room_clean(id)
+        {
+            return Vec::new();
+        }
+        // Its rules first; then, once they are taken, the invitations, so
+        // those invited join a channel with its welcome in place.
+        if self.pending_rules.contains_key(id) {
+            return Vec::new();
+        }
+        let Some(mut setup) = self.channel_setup.remove(&key) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if !setup.rules.is_empty() {
+            // The welcome first: it goes with the rules that name it, and
+            // the server takes it only with them.
+            let mut rules = std::mem::take(&mut setup.rules);
+            rules.sort_by_key(|r| !matches!(r, Moderate::Welcome(_)));
+            for rule in rules {
+                out.extend(self.moderate(&name, rule));
+            }
+            if !setup.invite.is_empty() {
+                self.channel_setup.insert(key, setup);
+            }
+            return out;
+        }
+        for who in setup.invite {
+            out.extend(self.invite_to_channel(&name, &who));
+        }
+        out
+    }
+
     pub(super) fn create_private_channel(&mut self, name: String) -> Vec<Out> {
         let name = one_line(&name, 64);
         if name.is_empty() {

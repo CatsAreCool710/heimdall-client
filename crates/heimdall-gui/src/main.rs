@@ -27,6 +27,7 @@ mod account;
 mod autostart;
 mod compose;
 mod global_key;
+mod new_channel;
 mod notifications;
 #[cfg(target_os = "linux")]
 mod portal_key;
@@ -2342,17 +2343,15 @@ fn action(app: &Shared, id: i32) {
             });
         }
         ID_NEW_CHANNEL => {
-            let Some(name) = ask(&frame, "Name of the new channel:", "New channel") else {
-                return;
-            };
-            let kinds = [
-                "Public: anyone on the server can find it by its name and join".to_string(),
-                "Invite only: only people its members invite can join, and the server does not know its name".to_string(),
-            ];
-            match choose(&frame, "Who can join it?", "New channel", &kinds, 0) {
-                Some(0) => app.borrow().send(Command::CreateChannel(name)),
-                Some(_) => app.borrow().send(Command::CreatePrivateChannel(name)),
-                None => {}
+            let contacts: Vec<String> = app.borrow().items[CONTACTS]
+                .iter()
+                .filter_map(|i| match i {
+                    Item::Contact(c) if !is_echo(&c.name) => Some(c.name.clone()),
+                    _ => None,
+                })
+                .collect();
+            if let Some(new) = new_channel::ask(&frame, &contacts) {
+                app.borrow().send(Command::NewChannel(new));
             }
         }
         ID_CH_INVITE => {
@@ -2950,8 +2949,9 @@ fn channel_command(app: &Shared, frame: &Frame, id: i32) {
 }
 
 /// How long the server keeps a conversation's messages and voice.
-fn retention_dialog(frame: &Frame, name: &str) -> Option<Retention> {
-    let presets: [(&str, Retention); 5] = [
+/// The choices for how long the server keeps history, shortest first.
+fn retention_presets() -> [(&'static str, Retention); 5] {
+    [
         ("Keep nothing", Retention::NONE),
         (
             "A day of messages, an hour of voice",
@@ -2978,7 +2978,11 @@ fn retention_dialog(frame: &Frame, name: &str) -> Option<Retention> {
             },
         ),
         ("As long as the server allows", Retention::ANY),
-    ];
+    ]
+}
+
+fn retention_dialog(frame: &Frame, name: &str) -> Option<Retention> {
+    let presets = retention_presets();
     let choices: Vec<String> = presets.iter().map(|(l, _)| l.to_string()).collect();
     let question = format!(
         "How long the server keeps {name}'s messages and voice for those who miss them. For a contact, the shorter of your two choices counts."
@@ -4616,6 +4620,33 @@ fn main() {
             );
             let list = ListBox::builder(&panel).build();
             sizer.add(&list, 1, SizerFlag::Expand | SizerFlag::Top, gap / 2);
+            // What each tab's own buttons do, under its list. They wrap
+            // onto another row when the window is narrow.
+            let row = WrapSizer::builder(Orientation::Horizontal).build();
+            let defs: &[(&str, i32)] = if tab == CHANNELS {
+                &[
+                    ("New channel...", ID_NEW_CHANNEL),
+                    ("Add channel...", ID_ADD_CHANNEL),
+                    ("Invite someone...", ID_CH_INVITE),
+                    ("Remove channel", ID_REMOVE),
+                ]
+            } else {
+                &[
+                    ("Add contact...", ID_ADD_CONTACT),
+                    ("Invitations...", ID_INVITATIONS),
+                    ("Who is online", ID_WHO),
+                    ("Remove contact", ID_REMOVE),
+                ]
+            };
+            let buttons: Vec<(Button, i32)> = defs
+                .iter()
+                .map(|&(label, id)| {
+                    let b = Button::builder(&panel).with_label(label).build();
+                    row.add(&b, 0, SizerFlag::All, gap / 2);
+                    (b, id)
+                })
+                .collect();
+            sizer.add_sizer(&row, 0, SizerFlag::Expand, 0);
             panel.set_sizer(sizer, true);
             let name = if tab == CHANNELS {
                 "Channels"
@@ -4623,10 +4654,14 @@ fn main() {
                 "Contacts"
             };
             tabs.add_page(&panel, name, tab == CHANNELS, None);
-            (label, list)
+            (label, list, buttons)
         });
-        let list_labels = pages.map(|(label, _)| label);
-        let conversation_lists = pages.map(|(_, list)| list);
+        let [
+            (channels_label, channels_list, channel_buttons),
+            (contacts_label, contacts_list, contact_buttons),
+        ] = pages;
+        let list_labels = [channels_label, contacts_label];
+        let conversation_lists = [channels_list, contacts_list];
         left.add(&tabs, 1, SizerFlag::Expand | SizerFlag::All, gap);
         let right = BoxSizer::builder(Orientation::Vertical).build();
         let history = labelled(
@@ -4636,11 +4671,9 @@ fn main() {
             |p| ListBox::builder(p).build(),
             1,
         );
-        lists.add_sizer(&left, 2, SizerFlag::Expand, 0);
-        lists.add_sizer(&right, 3, SizerFlag::Expand, 0);
-        ms.add_sizer(&lists, 3, SizerFlag::Expand | SizerFlag::Top, gap / 2);
-        // The buttons wrap onto a second row when the window is narrow or
-        // the text is large, instead of being cut off.
+        // What to do in the selected conversation, under its history.
+        // They wrap onto a second row when the window is narrow or the
+        // text is large, instead of being cut off.
         let buttons = WrapSizer::builder(Orientation::Horizontal).build();
         let button = |label: &str, id: i32| {
             let b = Button::builder(&main_page).with_label(label).build();
@@ -4654,19 +4687,22 @@ fn main() {
             talk_button.0.set_font(&font);
         }
         buttons.add_spacer(gap);
-        let others = [
-            button("New channel", ID_NEW_CHANNEL),
-            button("Add channel", ID_ADD_CHANNEL),
-            button("Add contact", ID_ADD_CONTACT),
-            button("Remove", ID_REMOVE),
-            button("Who is online", ID_WHO),
+        let mut others = vec![
+            button("Message...", ID_MESSAGE),
+            button("Nudge", ID_NUDGE),
+            button("Conversation settings...", ID_CONVERSATION_SWITCHES),
         ];
-        ms.add_sizer(
+        others.extend(channel_buttons);
+        others.extend(contact_buttons);
+        right.add_sizer(
             &buttons,
             0,
             SizerFlag::Expand | SizerFlag::Left | SizerFlag::Right,
             gap / 2,
         );
+        lists.add_sizer(&left, 2, SizerFlag::Expand, 0);
+        lists.add_sizer(&right, 3, SizerFlag::Expand, 0);
+        ms.add_sizer(&lists, 3, SizerFlag::Expand | SizerFlag::Top, gap / 2);
         let activity = labelled(
             &main_page,
             &ms,
@@ -4943,7 +4979,7 @@ fn main() {
             let app = app.clone();
             frame.on_menu(move |event| action(&app, event.get_id()));
         }
-        for (b, id) in std::iter::once(talk_button).chain(others) {
+        for (b, id) in std::iter::once(talk_button).chain(others.iter().cloned()) {
             let app = app.clone();
             b.on_click(move |_| action(&app, id));
         }
@@ -5060,7 +5096,7 @@ fn main() {
         release_talk_on(&main_page, &app);
         release_talk_on(&book, &app);
         release_talk_on(&frame, &app);
-        for (b, _) in std::iter::once(talk_button).chain(others) {
+        for (b, _) in std::iter::once(talk_button).chain(others.iter().cloned()) {
             release_talk_on(&b, &app);
         }
 

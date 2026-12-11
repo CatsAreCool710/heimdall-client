@@ -63,14 +63,17 @@ Once logged in, the window has, from top to bottom:
    "Channels (hold ` to talk)" or "Contacts (hold ` to talk)", naming your
    talk key. Ctrl+Tab and Ctrl+Shift+Tab move between them;
    the selected row of the tab shown is the conversation you talk to. It
-   starts on Contacts, with Echo, until you have a channel. On the right,
-   "History of the selected conversation", the wider one.
-3. **A row of buttons**: Talk (in bold), New channel, Add channel, Add
-   contact, Remove, Who is online. They wrap onto a second row in a
-   narrow window. Each does what the menu item of the same name does.
-4. **Activity**, a read-only text box that keeps a line for everything
+   starts on Contacts, with Echo, until you have a channel. Under each
+   list are its tab's own buttons: on Channels, New channel, Add channel,
+   Invite someone and Remove channel; on Contacts, Add contact,
+   Invitations, Who is online and Remove contact. On the right, "History
+   of the selected conversation", the wider one, and under it what to do
+   in that conversation: Talk (in bold), Message, Nudge and Conversation
+   settings. Buttons wrap onto another row in a narrow window. Each does
+   what the menu item of the same name does.
+3. **Activity**, a read-only text box that keeps a line for everything
    the app announced, newest at the bottom.
-5. **The status bar**, in two parts: on the left who you are logged in as
+4. **The status bar**, in two parts: on the left who you are logged in as
    and your status; on the right who you are talking to while you talk.
 
 The window's title is "Heimdall -" and your address.
@@ -90,8 +93,8 @@ counted in one sentence, as in "2 contacts online.", with no sound; Echo
 counts while it is on your list. After
 that, each contact coming online or going is said, with a sound.
 
-Tab goes through them in that order: conversations, history, buttons,
-activity. Alt+V goes to the conversations, Alt+Y to the history and
+Tab goes through them in that order: the conversation list and its
+buttons, the history and its buttons, activity. Alt+V goes to the conversations, Alt+Y to the history and
 Alt+A to the activity log.
 
 Everything the app says through your screen reader is also written in
@@ -326,7 +329,7 @@ lists them.
 
 | Item | Shortcut | What it does |
 |------|----------|--------------|
-| New channel... | Ctrl+N | Asks for a name, then who can join: public (anyone on the server can find it by name; the server can see who is in it) or invite only (only people its members invite; the server does not know its name). |
+| New channel... | Ctrl+N | One dialog: its name; who can join, anyone on the server (they find it by name; the server can see who is in it) or only people its members invite (the server does not know its name); the longest turn; how much history the server keeps; a welcome message for people who join; and contacts to invite. Everything but the name can be left as it is and changed later from the Channel menu. Its rules are set, and then the invitations sent, as soon as the channel is made. |
 | Add channel... | Ctrl+Shift+A | Adds an existing channel by its name, or by a link to it. |
 | Add contact... | Ctrl+K | Adds a person by name or address, as in `kim` or `kim@example.org`. You can talk once they add you back. |
 | Invitations... | Ctrl+Shift+J | Lists the people who added you as a contact and the invitations to channels that wait for you. Accept or decline a contact request, join or decline an invitation. Declining a contact request does not tell them. |

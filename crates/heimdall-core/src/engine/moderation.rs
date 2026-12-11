@@ -192,7 +192,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     /// The account secret to sign admin actions in room `id` with: there
     /// when this account is an admin of the channel and the server's chain
     /// of rosters is the one this device follows.
-    fn acting_admin(&self, id: &str) -> Option<AccountSecret> {
+    pub(super) fn acting_admin(&self, id: &str) -> Option<AccountSecret> {
         let r = self.rooms.get(id)?;
         let Target::Channel(name) = &r.conversation else {
             return None;
@@ -383,6 +383,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         if first_rules && self.acting_admin(id).is_some() {
             out.extend(self.publish(id, RuleChange::Start));
         }
+        // A channel just made: how it was asked to start.
+        out.extend(self.set_up_channel(id));
         // Changes that waited for the channel's state can go now.
         out.extend(self.send_rules(id));
         // New rules may rule members out.
@@ -502,6 +504,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             pending.retries = 0;
             if pending.changes.is_empty() {
                 self.pending_rules.remove(id);
+                // A new channel's invitations wait for its rules.
+                out.extend(self.set_up_channel(id));
             } else {
                 out.extend(self.send_rules(id));
             }

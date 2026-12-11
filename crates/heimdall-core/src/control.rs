@@ -79,6 +79,7 @@ pub fn allowed(command: &Command) -> bool {
             | Command::AddChannel(_)
             | Command::CreateChannel(_)
             | Command::CreatePrivateChannel(_)
+            | Command::NewChannel(_)
             | Command::InviteToChannel { .. }
             | Command::AcceptInvitation(_)
             | Command::DeclineInvitation(_)
