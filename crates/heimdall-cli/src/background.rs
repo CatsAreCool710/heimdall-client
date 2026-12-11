@@ -64,7 +64,7 @@ pub(crate) fn one_shot(args: &Args) -> ExitCode {
     let (with_words, wants_words) = recovery(&line);
     if with_words || wants_words {
         err!(
-            "Recovery words are never taken on the command line, where the shell's history and other programs can see them. Recover in the program running Heimdall: for Heimdall in the background, stop it ({STOP_BACKGROUND}), run heimdall-cli on its own and type account recover; it asks for the words without showing them."
+            "Recovery keys are never accepted on the command line, where the shell's history and other programs can see them. Recover in the program running Heimdall: for Heimdall in the background, stop it ({STOP_BACKGROUND}), run heimdall-cli on its own and type account recover; it asks for your recovery key without showing it."
         );
         return ExitCode::FAILURE;
     }
@@ -419,7 +419,7 @@ pub(crate) fn one_shot(args: &Args) -> ExitCode {
         if check_talk {
             match (h.talking, &h.talking_to) {
                 (Some(true), to) => out!(
-                    "Talking to {}. heimdall-cli talk off ends the turn.",
+                    "Talking to {}. heimdall-cli talk off stops talking.",
                     printable(to.as_ref().map_or("a conversation", engine::target_name))
                 ),
                 (Some(false), _) if toggled => out!("Stopped talking."),
@@ -429,7 +429,7 @@ pub(crate) fn one_shot(args: &Args) -> ExitCode {
         if let Some(target) = &talk_to {
             if h.talking == Some(true) {
                 out!(
-                    "Talking to {}. heimdall-cli stop ends the turn.",
+                    "Talking to {}. heimdall-cli stop stops talking.",
                     printable(engine::target_name(target))
                 );
             } else {
@@ -581,7 +581,7 @@ pub(crate) fn daemon(args: &Args) -> ExitCode {
             engine::start(login, move |event| {
                 hub.publish(&event);
                 if let Some(Err(e)) = tokens.event(&event) {
-                    out!("Could not keep the login: {}.", printable(&e.why));
+                    out!("Could not save the login: {}.", printable(&e.why));
                 }
                 match event {
                     // Back after a lost connection: the engine has said
@@ -634,7 +634,7 @@ pub(crate) fn daemon(args: &Args) -> ExitCode {
                 return give_up(
                     &hub,
                     &format!(
-                        "The server turned down the login for {address}: it is no longer good. Log in again with heimdall-cli login {address}; Heimdall in the background uses that login when it next starts."
+                        "The server refused the login for {address}: it is no longer valid. Log in again with heimdall-cli login {address}; Heimdall in the background uses that login when it next starts."
                     ),
                 );
             }
@@ -645,15 +645,15 @@ pub(crate) fn daemon(args: &Args) -> ExitCode {
                 return give_up(
                     &hub,
                     &format!(
-                        "The server turned the login for {address} away until something changes, as it said. The login is kept: once that is sorted out, start Heimdall again (systemctl --user restart heimdall.service)."
+                        "The server refused the login for {address} for now, as its message says. The login is still saved: once that is sorted out, start Heimdall again (systemctl --user restart heimdall.service)."
                     ),
                 );
             }
             Note::Closed { .. } => {}
             Note::Gone => {
-                err!("Heimdall's engine stopped unexpectedly.");
+                err!("Heimdall stopped unexpectedly.");
                 hub.publish(&Event::Closed(
-                    "Heimdall in the background stopped unexpectedly; it starts again.".into(),
+                    "Heimdall in the background stopped unexpectedly; restarting.".into(),
                 ));
             }
         }

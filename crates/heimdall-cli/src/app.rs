@@ -39,13 +39,13 @@ use rustyline::{
 /// Heimdall push-to-talk in a terminal.
 ///
 /// With no command it is interactive: type commands, F1 or Enter talks. It
-/// works the Heimdall already running here, if there is one, or else logs
+/// controls the Heimdall already running here, if there is one, or else logs
 /// in itself. `heimdall-cli login [ADDRESS]` (or just `heimdall-cli
-/// ADDRESS`) always logs in itself and keeps the login, for the daemon
+/// ADDRESS`) always logs in itself and saves the login, for the daemon
 /// too. With a command after it, such as `heimdall-cli contact add
 /// sam@example.org` or `heimdall-cli talk Lobby`, it does that through the
 /// Heimdall already running (`heimdall-cli daemon`, the terminal UI, or
-/// another heimdall-cli) and ends. `heimdall-cli daemon` runs Heimdall in
+/// another heimdall-cli) and exits. `heimdall-cli daemon` runs Heimdall in
 /// the background, without a terminal or a desktop.
 #[derive(Parser, Debug)]
 #[command(version = heimdall_core::VERSION, long_version = heimdall_core::BUILD_INFO, about, disable_help_subcommand = true)]
@@ -83,18 +83,18 @@ pub(crate) struct Args {
 #[derive(Subcommand, Debug)]
 enum Mode {
     /// Logs in here, with your password (or --browser, or --link), and
-    /// keeps the login on this computer, for heimdall-cli daemon too. It
-    /// never works a Heimdall already running. Then it stays as the
+    /// saves the login on this computer, for heimdall-cli daemon too. It
+    /// never controls a Heimdall already running. Then it stays as the
     /// interactive client; or, if Heimdall already runs here (such as
-    /// started by systemd), it leaves the login to that one and ends.
+    /// started by systemd), it leaves the login to that one and exits.
     Login {
         /// Your address. Without one, the last address used.
         #[arg(value_name = "ADDRESS")]
         who: Option<String>,
         /// Log in with a login link from the account page, pasted when
         /// asked (it is not shown). A link works like a password, so it is
-        /// never taken on the command line. An invitation link signs up
-        /// with it instead; a channel link is added once logged in.
+        /// never accepted on the command line. An invite link signs up
+        /// with it instead; a channel link is joined once logged in.
         #[arg(long)]
         link: bool,
     },
@@ -110,28 +110,28 @@ enum Mode {
     },
     /// Any command typed in heimdall-cli, such as `contact add
     /// sam@example.org` or `talk Lobby`, or your address to log in as.
-    /// `account signup` makes a new account (see `heimdall-cli account
+    /// `account signup` creates a new account (see `heimdall-cli account
     /// signup --help`).
     #[command(external_subcommand)]
     Command(Vec<String>),
 }
 
-/// Makes a new account on a Heimdall server, then logs in and keeps the
+/// Creates a new account on a Heimdall server, then logs in and saves the
 /// login, as heimdall-cli login does. The password is asked for twice,
-/// without being shown. A server may need an invitation, or have an admin
+/// without being shown. A server may need an invite, or have an admin
 /// approve the account first.
 #[derive(Parser, Debug)]
 #[command(name = "heimdall-cli account signup", disable_help_subcommand = true)]
 struct SignupArgs {
-    /// The address to make, name@domain. Asked for if not given.
+    /// The address to create, name@domain. Asked for if not given.
     #[arg(value_name = "ADDRESS")]
     who: Option<String>,
-    /// Sign up with an invitation: its code or link is asked for, and not
-    /// shown. It works like a password, so it is never taken on the
-    /// command line. An invitation link can also say which server it is.
+    /// Sign up with an invite: its code or link is asked for, and not
+    /// shown. It works like a password, so it is never accepted on the
+    /// command line. An invite link can also say which server it is.
     #[arg(long)]
     invite: bool,
-    /// The address to make, as an option.
+    /// The address to create, as an option.
     #[arg(long, short)]
     address: Option<String>,
     /// The server, if it cannot be found from the address's domain: a
@@ -144,7 +144,7 @@ struct SignupArgs {
 }
 
 /// Said when `account signup` is given what it does not take.
-const SIGNUP_USAGE: &str = "Type heimdall-cli account signup, then if you like the address to make, and --invite to give an invitation (it is asked for, not shown). heimdall-cli account signup --help says more.";
+const SIGNUP_USAGE: &str = "Type heimdall-cli account signup, optionally followed by the address to create, and --invite to use an invite (it is asked for, not shown). heimdall-cli account signup --help says more.";
 
 /// Whether words are `account signup`, which makes an account here rather
 /// than going to the Heimdall already running.
@@ -456,7 +456,7 @@ fn toggle(state: &Arc<Mutex<State>>, engine: &Engine, printer: &Printer) {
             drop(s);
             print(
                 printer,
-                "Choose a conversation first: type list, then go and its name.",
+                "Select a conversation first: type list, then go and its name.",
             );
             return;
         }
@@ -493,7 +493,7 @@ fn send(engine: &Engine, command: Command) {
     }
 }
 
-pub(crate) const LINK_NOT_ON_COMMAND_LINE: &str = "A login link or an invitation works like a password, and on the command line the shell's history and other programs can see it. Run heimdall-cli login --link, or heimdall-cli account signup --invite, and paste it when asked, where it is not shown.";
+pub(crate) const LINK_NOT_ON_COMMAND_LINE: &str = "A login link or invite link works like a password, and on the command line the shell's history and other programs can see it. Run heimdall-cli login --link, or heimdall-cli account signup --invite, and paste it when asked, where it is not shown.";
 
 /// The input line's helper: a line holding a login link or an invitation
 /// shows as stars, so a link pasted where an address or a command is typed
@@ -862,7 +862,7 @@ fn hosted(
             Typed::Invite(i) => invited = Some(i),
             Typed::Channel { link, what } => {
                 out!(
-                    "That is {}. It is added once you are logged in.",
+                    "That is {}. You will join it once you are logged in.",
                     printable(&what)
                 );
                 *join_after.lock() = Some(link);
@@ -944,7 +944,7 @@ fn hosted(
                 }
                 Typed::Channel { link, what } => {
                     out!(
-                        "That is {}. It is added once you are logged in.",
+                        "That is {}. You will join it once you are logged in.",
                         printable(&what)
                     );
                     *join_after.lock() = Some(link);
@@ -1149,7 +1149,7 @@ fn hosted(
                 if let Some(invited) = signup_invited {
                     if !invited {
                         out!(
-                            "If you have an invitation from the server, sign up with it: heimdall-cli account signup --invite."
+                            "If you have an invite from the server, sign up with it: heimdall-cli account signup --invite."
                         );
                     }
                     if start != Start::Usual {
@@ -1174,11 +1174,11 @@ fn hosted(
                     // one goes.
                     let kept = remember && links::saved_token(&address).is_some();
                     out!(
-                        "{} Heimdall already runs on this computer, so this terminal leaves it to that one: work it with heimdall-cli on its own, or a command such as heimdall-cli talk Lobby. If it was logged in before, as you or someone else, restart it to use this login: systemctl --user restart heimdall.service.",
+                        "{} Heimdall already runs on this computer, so this terminal leaves it to that one: control it with heimdall-cli on its own, or a command such as heimdall-cli talk Lobby. If it was logged in before, as you or someone else, restart it to use this login: systemctl --user restart heimdall.service.",
                         if kept {
-                            "Logged in, and the login is kept on this computer."
+                            "Logged in, and the login is saved on this computer."
                         } else {
-                            "Logged in, but the login is not kept on this computer."
+                            "Logged in, but the login is not saved on this computer."
                         }
                     );
                     mute.store(true, Ordering::SeqCst);
@@ -1238,7 +1238,7 @@ fn attached(
     printer: &Printer,
 ) -> anyhow::Result<ExitCode> {
     out!(
-        "Heimdall is already running on this computer; this terminal works it, with no login of its own. To log in here instead, run heimdall-cli login."
+        "Heimdall is already running on this computer; this terminal controls it, with no login of its own. To log in here instead, run heimdall-cli login."
     );
     {
         let mut s = state.lock();
@@ -1278,7 +1278,7 @@ fn attached(
             drop(held);
             *engine.lock() = None;
             out!(
-                "Nothing to work here, so this terminal leaves. To log in, run heimdall-cli login."
+                "Nothing to control here, so this terminal exits. To log in, run heimdall-cli login."
             );
             return Ok(ExitCode::FAILURE);
         }
@@ -1367,7 +1367,7 @@ fn input_loop(
             continue;
         }
         let input = if wants_words && !state.lock().attached {
-            match rpassword::prompt_password("Your twelve recovery words (not shown): ") {
+            match rpassword::prompt_password("Your recovery key, its twelve words (not shown): ") {
                 Ok(words) if !words.trim().is_empty() => Input::Engine(Command::Recover(
                     words
                         .split_whitespace()
@@ -1376,7 +1376,7 @@ fn input_loop(
                         .into(),
                 )),
                 _ => {
-                    out!("Left as it was.");
+                    out!("Nothing changed.");
                     continue;
                 }
             }
@@ -1507,19 +1507,19 @@ fn input_loop(
             }
             Input::ChangePassword => {
                 let Some(old) = hidden("Your current password (it is not shown): ") else {
-                    out!("Left as it was.");
+                    out!("Nothing changed.");
                     continue;
                 };
                 let Some(new) = hidden("The new password: ") else {
-                    out!("Left as it was.");
+                    out!("Nothing changed.");
                     continue;
                 };
-                if hidden("The new password again: ").as_ref() != Some(&new) {
-                    out!("The new passwords differ. Left as it was.");
+                if hidden("Confirm new password: ").as_ref() != Some(&new) {
+                    out!("The new passwords do not match. Nothing changed.");
                     continue;
                 }
                 if let Err(problem) = heimdall_core::check_new_password(&new) {
-                    out!("{}. Left as it was.", printable(&problem));
+                    out!("{}. Nothing changed.", printable(&problem));
                     continue;
                 }
                 out!("Changing the password...");
@@ -1542,7 +1542,7 @@ fn input_loop(
                                 note_asked(&mut state.lock(), &command);
                                 send(&engine, command);
                             }
-                            Ok(_) => out!("Left as it was."),
+                            Ok(_) => out!("Nothing changed."),
                             Err(_) => break false,
                         }
                     }
@@ -1551,13 +1551,13 @@ fn input_loop(
             Input::PasteLink => {
                 match rpassword::prompt_password("Paste the link (it is not shown): ") {
                     Ok(text) if !text.trim().is_empty() => open_pasted(&text, &state, &engine),
-                    _ => out!("Left as it was."),
+                    _ => out!("Nothing changed."),
                 }
             }
             Input::Confirm(command, question) => {
                 match line.read(&format!("{question} Type yes to go ahead: ")) {
                     Ok(a) if a.trim().eq_ignore_ascii_case("yes") => send(&engine, command),
-                    Ok(_) => out!("Left as it was."),
+                    Ok(_) => out!("Nothing changed."),
                     Err(_) => break false,
                 }
             }
@@ -1581,12 +1581,12 @@ fn input_loop(
             }
             Input::Logout if state.lock().attached => {
                 out!(
-                    "This terminal works the Heimdall already running on this computer, which keeps the login. To log out, stop it ({STOP_BACKGROUND}, or quit the program running it), then run heimdall-cli and type account logout."
+                    "This terminal controls the Heimdall already running on this computer, which saves the login. To log out, stop it ({STOP_BACKGROUND}, or quit the program running it), then run heimdall-cli and type account logout."
                 );
             }
             Input::Login if state.lock().attached => {
                 out!(
-                    "This terminal works the Heimdall already running on this computer, which logs in by itself. To log in again, as yourself or someone else, run heimdall-cli login; Heimdall in the background uses that login from its next start (systemctl --user restart heimdall.service)."
+                    "This terminal controls the Heimdall already running on this computer, which logs in by itself. To log in again, as yourself or someone else, run heimdall-cli login; Heimdall in the background uses that login from its next start (systemctl --user restart heimdall.service)."
                 );
             }
             Input::Logout => {
@@ -1594,7 +1594,7 @@ fn input_loop(
                 if !address.is_empty() && links::saved_token(&address).is_some() {
                     // This deletes the account's keys on this computer.
                     match line.read(
-                        "Log out for good? This computer's encryption keys for the account are deleted too, so using it here again needs another of your devices or your recovery key. Type yes to go ahead: ",
+                        "Log out? This computer's encryption keys for the account are deleted too, so using it here again needs another of your devices or your recovery key. Type yes to go ahead: ",
                     ) {
                         Ok(a) if a.trim().eq_ignore_ascii_case("yes") => {}
                         Ok(_) => {
@@ -1627,7 +1627,7 @@ fn input_loop(
 
 /// Said in a terminal working the Heimdall running elsewhere, for what
 /// only that program does.
-const ONLY_WHERE_RUNNING: &str = "This terminal works the Heimdall already running on this computer. Linking devices, new keys, recovery, changing the password and logging out other devices are done there. For Heimdall running in the background, stop it (systemctl --user stop heimdall.socket heimdall.service), then run heimdall-cli on its own.";
+const ONLY_WHERE_RUNNING: &str = "This terminal controls the Heimdall already running on this computer. Linking devices, new keys, recovery, changing the password and logging out other devices are done there. For Heimdall running in the background, stop it (systemctl --user stop heimdall.socket heimdall.service), then run heimdall-cli on its own.";
 
 /// What to say when the engine says talking is `on`, to `to`. A turn is
 /// announced as it starts; its end only when this terminal stopped it or a
@@ -1662,7 +1662,7 @@ pub(crate) fn list(s: &State) {
     }
     for (i, item) in s.items.iter().enumerate() {
         let chosen = if s.current.as_ref() == Some(&item.target()) {
-            ", chosen"
+            ", selected"
         } else {
             ""
         };
@@ -1697,7 +1697,7 @@ fn browser_login(server: &str, address: &str) -> Option<engine::Hidden> {
         printable(&login.user_code)
     );
     out!(
-        "The code works for {} minutes. Waiting for the approval; press Control+C to give up.",
+        "The code works for {} minutes. Waiting for approval; press Control+C to cancel.",
         login.expires_in.as_secs().div_ceil(60)
     );
     match login.finish(&AtomicBool::new(false)) {
@@ -1755,7 +1755,7 @@ fn confirm_login_link(line: &mut Line, link: &LoginLink) -> Option<bool> {
         .ok()?;
     let yes = answer.trim().eq_ignore_ascii_case("yes");
     if !yes {
-        out!("Left as it was.");
+        out!("Nothing changed.");
     }
     Some(yes)
 }
@@ -1776,13 +1776,13 @@ fn ask_signup(
     let mut code = invited.as_ref().map(|i| i.code.clone());
     if ask_invite && code.is_none() {
         loop {
-            let Ok(text) = rpassword::prompt_password(
-                "Your invitation, its code or link (it is not shown), or Enter for none: ",
-            ) else {
+            let Ok(text) =
+                rpassword::prompt_password("Invite code or link (not shown), or Enter for none: ")
+            else {
                 return Next::Quit;
             };
             if text.trim().is_empty() {
-                out!("Signing up without an invitation.");
+                out!("Signing up without an invite.");
                 break;
             }
             match links::invite_code(&text) {
@@ -1793,14 +1793,14 @@ fn ask_signup(
                     }
                     break;
                 }
-                None => out!(
-                    "That is not an invitation code or link. Try again, or press Enter for none."
-                ),
+                None => {
+                    out!("That is not an invite code or link. Try again, or press Enter for none.")
+                }
             }
         }
     }
     if let Some(i) = &invited {
-        out!("The invitation is for {}.", printable(&i.domain));
+        out!("The invite is for {}.", printable(&i.domain));
     }
 
     let address = loop {
@@ -1829,7 +1829,7 @@ fn ask_signup(
             }
             Typed::Invite(i) => {
                 out!(
-                    "That is an invitation to sign up on {}: it is used for this sign-up.",
+                    "That is an invite to sign up on {}: it is used for this sign-up.",
                     printable(&i.domain)
                 );
                 code = Some(i.code.clone());
@@ -1842,7 +1842,7 @@ fn ask_signup(
             },
             Typed::Channel { link, what } => {
                 out!(
-                    "That is {}. It is added once you are logged in.",
+                    "That is {}. You will join it once you are logged in.",
                     printable(&what)
                 );
                 *join_after.lock() = Some(link);
@@ -1862,21 +1862,20 @@ fn ask_signup(
             out!("No password typed. Type one, or press Control+D to stop.");
             continue;
         }
-        let Ok(again) = rpassword::prompt_password("The same password again: ") else {
+        let Ok(again) = rpassword::prompt_password("Confirm password: ") else {
             return Next::Quit;
         };
         if again != first {
-            out!("The two passwords differ. Type them again.");
+            out!("The passwords do not match. Type them again.");
             continue;
         }
         break first;
     };
-    let note = match line
-        .read("A note for the server's admins, if they approve new accounts, or Enter for none: ")
-    {
-        Ok(note) => note.trim().to_string(),
-        Err(_) => return Next::Quit,
-    };
+    let note =
+        match line.read("Note to the admins (if sign-ups need approval), or Enter for none: ") {
+            Ok(note) => note.trim().to_string(),
+            Err(_) => return Next::Quit,
+        };
     Next::SignUp(Box::new(SignupDetails {
         address,
         password,
@@ -2058,7 +2057,7 @@ pub(crate) fn on_event(
             match &s.current {
                 Some(t) if !s.items.iter().any(|i| &i.target() == t) => {
                     s.current = None;
-                    say("The conversation you had chosen is gone from your lists. Choose another with go.".into());
+                    say("The selected conversation is gone from your lists. Choose another with go.".into());
                 }
                 None if first => {
                     // Start on Echo, so F1 can be tried at once.
@@ -2109,7 +2108,7 @@ pub(crate) fn on_event(
         } => {
             let name = engine::target_name(&conversation);
             if items.is_empty() {
-                say(format!("Nothing kept of {name} on this computer."));
+                say(format!("No history of {name} on this computer."));
             } else {
                 say(format!("History of {name}:"));
                 for line in commands::history_lines(&items) {
@@ -2133,7 +2132,7 @@ pub(crate) fn on_event(
             }
         }
         Event::NeedsLink { .. } => say(
-            "Here, type account startover to start over with new keys, or account recover to give your twelve recovery words.".into(),
+            "Here, type account startover to start over with new keys, or account recover to enter your recovery key.".into(),
         ),
         Event::SignupPending { .. } => state.lock().signup_pending = true,
         Event::SecondFactorNeeded { totp, problem } => {
@@ -2143,9 +2142,9 @@ pub(crate) fn on_event(
                     say(problem);
                 }
                 say(if totp {
-                    "Your account asks for a second factor. Type account code followed by the 6-digit code from your authenticator app, or a backup code.".into()
+                    "Two-step verification is on. Type account code followed by the 6-digit code from your authenticator app, or a backup code.".into()
                 } else {
-                    "Your account asks for a second factor. Type account code followed by a backup code, or log in with heimdall-cli login --browser to use a passkey.".into()
+                    "Two-step verification is on. Type account code followed by a backup code, or log in with heimdall-cli login --browser to use a passkey.".into()
                 });
             }
         }
@@ -2193,7 +2192,7 @@ pub(crate) fn on_event(
             if attached {
                 if reason == control::STOPPED {
                     if !quitting {
-                        say("The Heimdall this terminal worked has stopped. Press Control+D to leave, then run heimdall-cli again: it works the next Heimdall started here, or logs in itself.".into());
+                        say("The Heimdall this terminal controlled has stopped. Press Control+D to leave, then run heimdall-cli again: it controls the next Heimdall started here, or logs in itself.".into());
                     }
                     let _ = closed.send(());
                 } else if !quitting {
