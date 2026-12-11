@@ -2516,32 +2516,6 @@ fn crash_dialog(app: &Shared) {
     dialog.destroy();
 }
 
-/// Shows a new recovery key, once.
-fn recovery_key_dialog(app: &Shared, words: &engine::Hidden) {
-    let frame = app.borrow().w.frame;
-    let numbered: Vec<String> = words
-        .expose()
-        .split_whitespace()
-        .enumerate()
-        .map(|(i, w)| format!("{}. {w}", i + 1))
-        .collect();
-    let text = format!(
-        "Your recovery key is these twelve words:
-
-{}
-
-Write them down and keep them somewhere safe, away from this computer. If you lose your devices, they get you back into your account on a new one, with your contacts and channels. Anyone who has them can do the same, so keep them private.
-
-They are not shown again. To make new ones, choose File, Make a new recovery key.",
-        numbered.join("
-")
-    );
-    MessageDialog::builder(&frame, &text, "Your recovery key")
-        .with_style(MessageDialogStyle::OK | MessageDialogStyle::IconInformation)
-        .build()
-        .show_modal();
-}
-
 /// Shows the safety words to compare with a contact and asks whether
 /// they match. A verified contact whose keys changed gets the new keys
 /// accepted if they do.
@@ -3673,7 +3647,9 @@ fn main() {
                                 safety_words_dialog(&app, &contact, &words)
                             }
                             Some(Event::NeedsLink { code }) => needs_link_dialog(&app, &code),
-                            Some(Event::RecoveryKey { words }) => recovery_key_dialog(&app, &words),
+                            Some(Event::RecoveryKey { words }) => {
+                                account::recovery_key_dialog(&app, &words)
+                            }
                             Some(Event::Closed(_)) => account::signup_again(&app),
                             _ => {}
                         }

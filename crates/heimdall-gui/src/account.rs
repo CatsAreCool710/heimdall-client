@@ -1306,6 +1306,63 @@ fn totp_setup_dialog(app: &Shared, secret: &str, uri: &str) {
     }
 }
 
+/// Shows a new recovery key, once.
+pub(crate) fn recovery_key_dialog(app: &Shared, words: &Hidden) {
+    let frame = app.borrow().w.frame;
+    let dialog = Dialog::builder(&frame, "Your recovery key").build();
+    let sizer = BoxSizer::builder(Orientation::Vertical).build();
+    text(
+        &dialog,
+        &sizer,
+        "Your recovery key is these twelve words, shown this once. If you lose your devices, they get you back into your account on a new one, with your contacts and channels. Anyone who has them can do the same, so keep them private: write them down, or keep them in a password manager, away from this computer.",
+    );
+    let shown = field(
+        &dialog,
+        &sizer,
+        "Recovery &key",
+        TextCtrlStyle::MultiLine | TextCtrlStyle::ReadOnly,
+    );
+    let numbered: Vec<String> = words
+        .expose()
+        .split_whitespace()
+        .enumerate()
+        .map(|(i, w)| format!("{}. {w}", i + 1))
+        .collect();
+    shown.change_value(&numbered.join("\n"));
+    text(
+        &dialog,
+        &sizer,
+        "They are not shown again. To make new ones, choose File, Make a new recovery key.",
+    );
+    let row = button_row(&dialog, &sizer);
+    let copy = button(&dialog, &row, "&Copy to clipboard");
+    cancel_button(&dialog, &row, "Close");
+    finish(&dialog, sizer);
+    {
+        // The words alone, one space apart, as restoring takes them.
+        let plain = words
+            .expose()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let app = app.clone();
+        copy.on_click(move |_| {
+            if Clipboard::get().set_text(&plain) {
+                tell(
+                    &app,
+                    "Copied the recovery key. Paste it somewhere safe, then copy something else over it: clipboard history may keep a copy.",
+                    false,
+                );
+            } else {
+                tell(&app, "Could not copy to the clipboard.", false);
+            }
+        });
+    }
+    shown.set_focus();
+    dialog.show_modal();
+    dialog.destroy();
+}
+
 /// New backup codes, shown once.
 fn backup_codes_dialog(app: &Shared, codes: &[String]) {
     let frame = app.borrow().w.frame;
