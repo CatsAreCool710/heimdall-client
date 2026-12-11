@@ -20,7 +20,9 @@ use heimdall_core::engine::{
 use heimdall_core::links::HeimdallLink;
 use heimdall_core::terminal::Saved;
 use heimdall_core::{links, logs, oauth, sounds};
-use heimdall_proto::{AdminRequest, ClientMessage, DeviceInfo, InviteLink, Target, is_echo};
+use heimdall_proto::{
+    AdminRequest, ClientMessage, DeviceInfo, InviteLink, ServerRole, Target, is_echo,
+};
 use parking_lot::Mutex;
 use rustyline::completion::Completer;
 use rustyline::config::Configurer;
@@ -200,8 +202,9 @@ pub(crate) struct State {
     pub(crate) refused: bool,
     /// Show the admin state when it comes, as it was asked for.
     pub(crate) show_admin: bool,
-    /// A server admin, as of the last word from the server.
-    pub(crate) admin: bool,
+    /// This account's place on the server's staff, as of the last word
+    /// from the server.
+    pub(crate) role: Option<ServerRole>,
     pub(crate) pending_seen: HashSet<String>,
     pub(crate) lists_seen: bool,
     /// Invitations to channels waiting for an answer.
@@ -1417,11 +1420,10 @@ fn input_loop(
             Input::List => list(&state.lock()),
             Input::Help => {
                 let s = state.lock();
-                let channel_admin = s
-                    .items
-                    .iter()
-                    .any(|i| matches!(i, Item::Channel(c) if c.admin));
-                out!("{}", commands::help(s.admin, channel_admin));
+                out!(
+                    "{}",
+                    commands::help(s.role, commands::highest_level(&s.items))
+                );
             }
             Input::Sounds(arg) => out!("{}", printable(&sounds::command(&arg))),
             Input::Settings(ask) => {
@@ -1435,6 +1437,16 @@ fn input_loop(
                 Err(text) => out!("{}", printable(&text)),
             },
             Input::Original(item) => out!("{}", printable(&original(&state.lock(), item))),
+            Input::ReportItem { item, reason } => {
+                let command = {
+                    let s = state.lock();
+                    commands::report_item(s.shown_of.clone(), item.of(&s.shown), &reason)
+                };
+                match command {
+                    Ok(command) => send(&engine, command),
+                    Err(text) => out!("{}", printable(&text)),
+                }
+            }
             Input::React { item, emoji } => {
                 let command = {
                     let s = state.lock();
@@ -1947,18 +1959,18 @@ pub(crate) fn on_event(
         // Back: the engine has said "Reconnected."; the session carried
         // on, so there is nothing to set up or say again.
         Event::Connected {
-            admin,
+            role,
             resumed: true,
             ..
         } => {
             let mut s = state.lock();
             s.reconnecting = false;
             s.connected = true;
-            s.admin = admin;
+            s.role = role;
         }
         Event::Connected {
             server,
-            admin,
+            role,
             address: theirs,
             ..
         } => {
@@ -1971,7 +1983,7 @@ pub(crate) fn on_event(
             let mut s = state.lock();
             s.connected = true;
             s.reconnecting = false;
-            s.admin = admin;
+            s.role = role;
             s.address = address.clone();
             let attached = s.attached;
             drop(s);
@@ -1983,8 +1995,8 @@ pub(crate) fn on_event(
                 });
             }
             say("F1 or Enter talks; type help for commands.".into());
-            if admin {
-                say("You are an admin of this server: type admin.".into());
+            if let Some(role) = role {
+                say(commands::staff_greeting(role).into());
             }
         }
         Event::OwnStatus(status) => state.lock().status = status,
@@ -1998,6 +2010,9 @@ pub(crate) fn on_event(
         Event::PushKey(_) | Event::ServerName(_) => {}
         // Only the desktop and phone apps ask for one, to show as a QR code.
         Event::LoginLink { .. } => {}
+        // Asked for by the desktop and phone apps' channel settings;
+        // channel info says the same here.
+        Event::ChannelStaff { .. } => {}
         // Said as event_lines has them.
         Event::Audience { .. }
         | Event::Warning(_)
@@ -2010,31 +2025,25 @@ pub(crate) fn on_event(
         | Event::KeysChanged { .. }
         | Event::Security(_) => {}
         // The engine has said it; help lists the commands from now on.
-        Event::AdminChanged { admin, .. } => {
-            state.lock().admin = admin;
-            if admin {
-                say("Type admin for server administration.".into());
+        Event::AdminChanged { role } => {
+            state.lock().role = role;
+            if role.is_some() {
+                say("Type help for what you may do now.".into());
             }
         }
-        Event::Admin {
-            pending,
-            accounts,
-            bots,
-            settings,
-        } => {
+        Event::Admin { .. } => {
             let lines = {
                 let mut s = state.lock();
                 let show = std::mem::take(&mut s.show_admin);
-                commands::admin_lines(
-                    show,
-                    &mut s.pending_seen,
-                    &pending,
-                    &accounts,
-                    &bots,
-                    &settings,
-                )
+                let role = s.role;
+                commands::admin_lines(show, &mut s.pending_seen, role, &event)
             };
             for line in lines {
+                say(line);
+            }
+        }
+        Event::ServerChannels(channels) => {
+            for line in commands::server_channel_lines(&channels) {
                 say(line);
             }
         }

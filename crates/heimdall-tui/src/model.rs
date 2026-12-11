@@ -17,7 +17,9 @@ use heimdall_core::history::{HistoryItem, ItemKind};
 use heimdall_core::links::{self, HeimdallLink};
 use heimdall_core::logs::Level;
 use heimdall_core::talk_latch::{Do, Latch, Mode};
-use heimdall_proto::{AdminRequest, ClientMessage, DeviceInfo, Status, Target, is_echo};
+use heimdall_proto::{
+    AdminRequest, ClientMessage, DeviceInfo, ServerRole, Status, Target, is_echo,
+};
 use tui_input::InputRequest;
 
 /// Lines kept in the activity log.
@@ -475,7 +477,9 @@ pub struct Model {
     pub attached: bool,
     pub address: String,
     pub own_status: Option<Status>,
-    pub admin: bool,
+    /// This account's place on the server's staff, as of the last word
+    /// from the server.
+    pub role: Option<ServerRole>,
     pub invitations: Vec<InvitationInfo>,
     /// People who added us, waiting for an answer.
     pub contact_requests: Vec<ContactRequestInfo>,
@@ -538,7 +542,7 @@ impl Model {
             attached: false,
             address: String::new(),
             own_status: None,
-            admin: false,
+            role: None,
             invitations: Vec::new(),
             contact_requests: Vec::new(),
             deafened: false,
@@ -626,14 +630,10 @@ impl Model {
     /// The help pane's paragraphs: the keys, then the commands this user
     /// may use.
     pub fn help_lines(&self) -> Vec<String> {
-        let channel_admin = self
-            .items
-            .iter()
-            .any(|i| matches!(i, Item::Channel(c) if c.admin));
         KEYS.lines()
             .map(str::to_string)
             .chain(
-                commands::help(self.admin, channel_admin)
+                commands::help(self.role, commands::highest_level(&self.items))
                     .lines()
                     .map(|l| l.trim().to_string()),
             )
@@ -1658,6 +1658,13 @@ impl Model {
             Input::Sounds(arg) => return vec![Action::Sounds(arg)],
             Input::Settings(ask) => return self.settings_ask(ask),
             Input::Reply { item, text } => return self.reply(item, text),
+            Input::ReportItem { item, reason } => {
+                match commands::report_item(self.history_of.clone(), item.of(&self.history), &reason)
+                {
+                    Ok(command) => return self.engine_command(command),
+                    Err(e) => self.say(e),
+                }
+            }
             Input::React { item, emoji } => {
                 match commands::reaction(self.history_of.clone(), item.of(&self.history), &emoji) {
                     Ok(command) => return self.engine_command(command),
@@ -1795,20 +1802,20 @@ impl Model {
             // Back: the engine has said "Reconnected."; the session
             // carried on, so nothing is said or set up again.
             Event::Connected {
-                admin,
+                role,
                 resumed: true,
                 ..
             } => {
                 self.reconnecting = false;
                 self.connected = true;
-                self.admin = admin;
+                self.role = role;
             }
-            Event::Connected { address, admin, .. } => {
+            Event::Connected { address, role, .. } => {
                 self.connected = true;
                 self.reconnecting = false;
                 self.ever_connected = true;
                 self.refused = false;
-                self.admin = admin;
+                self.role = role;
                 self.address = address;
                 // In: what a sign-up or browser login needed goes.
                 self.login.forget_signup();
@@ -1817,8 +1824,8 @@ impl Model {
                     "Connected as {}. F1 talks to the chosen conversation; F12 shows the keys and commands.",
                     self.address
                 ));
-                if admin {
-                    self.say("You are an admin of this server: type admin.");
+                if let Some(role) = role {
+                    self.say(commands::staff_greeting(role));
                 }
             }
             Event::OwnStatus(status) => {
@@ -1835,6 +1842,9 @@ impl Model {
             Event::PushKey(_) | Event::ServerName(_) => {}
             // Only the desktop and phone apps ask for one, to show as a QR code.
             Event::LoginLink { .. } => {}
+            // Asked for by the desktop and phone apps' channel settings;
+            // channel info says the same here.
+            Event::ChannelStaff { .. } => {}
             // Said as event_lines has them.
             Event::Audience { .. }
             | Event::Warning(_)
@@ -1846,28 +1856,23 @@ impl Model {
             | Event::SafetyWords { .. }
             | Event::KeysChanged { .. }
             | Event::Security(_) => {}
-            Event::AdminChanged { admin, .. } => {
-                self.admin = admin;
-                if admin {
-                    self.say("Type admin for server administration.");
+            // The engine has said it; help lists the commands from now on.
+            Event::AdminChanged { role } => {
+                self.role = role;
+                if role.is_some() {
+                    self.say("Type help for what you may do now.");
                 }
             }
-            Event::Admin {
-                pending,
-                accounts,
-                bots,
-                settings,
-            } => {
+            Event::Admin { .. } => {
                 let show = std::mem::take(&mut self.show_admin);
-                let lines = commands::admin_lines(
-                    show,
-                    &mut self.pending_seen,
-                    &pending,
-                    &accounts,
-                    &bots,
-                    &settings,
-                );
+                let lines =
+                    commands::admin_lines(show, &mut self.pending_seen, self.role, &event);
                 for line in lines {
+                    self.say(line);
+                }
+            }
+            Event::ServerChannels(channels) => {
+                for line in commands::server_channel_lines(&channels) {
                     self.say(line);
                 }
             }
@@ -2135,7 +2140,6 @@ mod tests {
             channels: vec![ChannelInfo {
                 name: "Lobby".into(),
                 online: 2,
-                admin: false,
                 private: false,
                 ..Default::default()
             }],
@@ -2170,8 +2174,7 @@ mod tests {
             name: "kim".into(),
             address: "kim@example.org".into(),
             server: "wss://heimdall.example.org/ws".into(),
-            admin: false,
-            owner: false,
+            role: None,
             quic: true,
             web: true,
             resumed: false,
@@ -2757,8 +2760,7 @@ mod tests {
             name: "kim".into(),
             address: "kim@example.org".into(),
             server: "wss://heimdall.example.org/ws".into(),
-            admin: false,
-            owner: false,
+            role: None,
             quic: true,
             web: true,
             resumed: true,
@@ -2984,6 +2986,117 @@ mod tests {
         m.submit("server invite list");
         m.event(Event::Invites(vec![]));
         assert_eq!(m.log.last().unwrap(), "No invitations are waiting.");
+    }
+
+    #[test]
+    fn staff_see_what_their_role_and_level_allow() {
+        use heimdall_proto::{ServerRole, moderation::Level};
+        let mut m = connected();
+        let heads = |m: &Model| {
+            m.help_lines()
+                .iter()
+                .filter(|l| l.starts_with("Server ") || l.starts_with("Channel "))
+                .map(|l| l.split(':').next().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert!(heads(&m).is_empty());
+        m.event(Event::AdminChanged {
+            role: Some(ServerRole::Moderator),
+        });
+        assert_eq!(m.log.last().unwrap(), "Type help for what you may do now.");
+        m.event(Event::Lists {
+            channels: vec![ChannelInfo {
+                name: "Lobby".into(),
+                level: Some(Level::Admin),
+                ..Default::default()
+            }],
+            contacts: Vec::new(),
+        });
+        assert_eq!(
+            heads(&m),
+            ["Channel staff", "Channel admins", "Server moderators"]
+        );
+        assert!(m.items[0].label().contains("you are an admin"));
+
+        // Reports asked for are shown, numbered; new ones are news once.
+        let report = heimdall_proto::Report {
+            id: 9,
+            from: "ana@example.org".into(),
+            about: "sam@example.org".into(),
+            room: None,
+            channel: None,
+            reason: "spam".into(),
+            quoted: None,
+            at: 0,
+        };
+        let state = Event::Admin {
+            pending: Vec::new(),
+            accounts: Vec::new(),
+            bots: Vec::new(),
+            settings: heimdall_proto::ServerSettings {
+                name: None,
+                signups: heimdall_proto::SignupMode::Closed,
+                talk_seconds: 90,
+                history: heimdall_proto::Retention::NONE,
+                invites: heimdall_proto::InviteRules {
+                    members: false,
+                    days: 7,
+                    per_member: 0,
+                },
+                announcement_days: 7,
+                channels: Default::default(),
+            },
+            reports: vec![report],
+            blocked_names: vec!["Help".into()],
+        };
+        m.event(state.clone());
+        assert_eq!(
+            m.log.last().unwrap(),
+            "New report 9: ana@example.org reported sam@example.org. Type server reports to read it."
+        );
+        let a = m.submit("server reports");
+        assert!(matches!(
+            &a[..],
+            [Action::Engine(Command::Send(ClientMessage::Admin(
+                AdminRequest::State
+            )))]
+        ));
+        m.event(state);
+        assert!(m.log.iter().any(|l| l.starts_with("Report 9, ")));
+        // A moderator is not shown the blocked names: those are admins'.
+        assert!(!m.log.iter().any(|l| l.contains("Blocked")));
+        m.event(Event::ServerChannels(vec![heimdall_proto::ServerChannel {
+            room: "r".into(),
+            name: Some("Lobby".into()),
+            created_at: 0,
+            owners: vec!["kim@example.org".into()],
+            members: 2,
+            online: 1,
+            removed: Vec::new(),
+        }]));
+        assert!(
+            m.log
+                .iter()
+                .any(|l| l == "Lobby: owners kim@example.org; 2 members, 1 online now.")
+        );
+    }
+
+    #[test]
+    fn history_items_are_reported_with_their_words() {
+        let mut m = connected();
+        m.event(Event::History {
+            conversation: Target::Contact("Echo".into()),
+            items: vec![text_item(1, "buy now")],
+        });
+        let a = m.submit("history report 1 spam");
+        let quoted = text_item(1, "buy now").line();
+        assert!(matches!(
+            &a[..],
+            [Action::Engine(Command::Report { who, conversation: Some(_), reason, quoted: Some(q) })]
+                if who == "sam@example.org" && reason == "spam" && *q == quoted
+        ));
+        m.submit("history report 2 spam");
+        assert_eq!(m.log.last().unwrap(), "The history shown has items 1 to 1.");
     }
 
     #[test]

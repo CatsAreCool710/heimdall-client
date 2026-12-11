@@ -152,7 +152,7 @@ last heard: kim@example.org
 | `missed` | Says where turns wait to be played. |
 | `solo [NAME]` | Hears only that conversation; `solo off` hears them all again. |
 | `status available`, `away`, `busy` or `invisible` `[MESSAGE]` | Sets your status, with a message if you like. `back` is `status available`. Invisible shows you offline to your contacts; the server still knows you are connected, and members of your conversations still see you in them. |
-| `help` (or `h`, `?`) | Lists the commands. Admin commands show only to admins. |
+| `help` (or `h`, `?`) | Lists the commands. Staff commands show only to those whose role on the server, or level on a channel's staff, lets them use them. |
 | `log off`, `normal` or `detailed` | Sets the diagnostic log's level; see [logs](troubleshooting.md#logs). |
 | `quit` | Quits. |
 
@@ -177,6 +177,7 @@ turns heard, sent or missed, sealed with a key only it has.
 | `history reply N TEXT` | Answers item N of the history last shown. The message says which item it answers, sealed with it, and those who get it hear "replying to" and the start of that item. |
 | `history reply last TEXT` | Answers the newest message from someone else in the history last shown, counting those that came since. |
 | `history original N` | Shows the message that item N answers. |
+| `history report N REASON` | Tells the server's moderators about whoever sent item N of the history last shown, with the item's words copied in as plain text. The copy proves nothing: it is what you copied, not the signed message. |
 | `history react N EMOJI` | Reacts to item N of the history last shown with an emoji or a short word; the same again takes it back. The reaction is sealed like a message, so the server does not learn who reacted to what. |
 | `history emoji WORDS` | Lists the emoji whose names have the words, such as `history emoji thumbs up`, each with its name and short codes. A short code such as `:thumbsup:` becomes its emoji in messages and reactions; emoji typed or pasted in work as they are. |
 | `history clear [NAME]` | Deletes a conversation's history from this computer, after asking. |
@@ -216,31 +217,38 @@ unless you name one. Type the group's name alone for a hint.
 | `channel voice off`, `channel voice on` | Mutes everyone's voice in the channel, or hears them again. |
 | `channel volume PERCENT` | How loud the channel plays on every device of your account, 0 to 200, or `default` for 100. A contact's own volume counts as well: 50 here and 150 for Kim plays Kim at 75. |
 | `channel volume here PERCENT`, `channel volume here account` | This computer's own volume for the channel, counted instead of the account's; `account` follows the account's again. |
-| `channel info` | Its admins, rules and welcome message. |
+| `channel info` | Its staff (owners, admins and moderators), rules and welcome message, and the most history the server lets channels keep. |
+| `channel report NAME REASON` | Tells the server's moderators about someone in the channel. |
 | `channel share` | A link to give out. For an invite-only channel it lets whoever holds it join, until the channel moves to a new key. |
 | `channel invite NAME` | Invites a contact. |
 | `channel invitations` | Lists invitations waiting. `join N` or `decline N` answers one; `auto on` joins those from verified contacts at once, `auto off` has them wait. |
 
 End a command with `in CHANNEL` for another than the chosen one, as in
 `channel who in Lobby`. `who`, `hear`, `info`, `share`, `mute`, `unmute`,
-`private` and `public` also take the channel's name straight after.
+`private`, `public` and `close` also take the channel's name straight after.
 
-For a channel's admins:
+A channel's staff are its owners, admins and moderators. Each level may
+do what the levels below it may, and nobody acts on someone above them.
+`help` lists what your highest level allows.
 
-| Command | What it does |
-|---------|--------------|
-| `channel limit SECONDS` | The longest turn; 0 for the server's. |
-| `channel kick NAME` | Puts someone out. |
-| `channel ban NAME`, `channel unban NAME` | Bans or lets back in. Banning asks first, and in an invite-only channel moves it to a new key. |
-| `channel admin NAME`, `channel unadmin NAME` | Makes or unmakes an admin. |
-| `channel keep DAYS HOURS`, `channel keep off` | How long the server keeps the channel's history. |
-| `channel quality LOWEST HIGHEST`, `channel quality ONE`, `channel quality any` | The voice quality members send at: `ultra-low`, `very-low`, `low`, `medium`, `standard` or `high`. |
-| `channel private` | Makes it invite-only, after asking: members move to a new key and the server forgets its name. |
-| `channel public` | Makes it public, after asking. |
-| `channel welcome TEXT`, `channel welcome off` | Sets or clears the chosen channel's welcome message. |
+| Command | Who | What it does |
+|---------|-----|--------------|
+| `channel kick NAME` | Moderators | Puts someone out; they can come back. |
+| `channel limit SECONDS` | Admins | The longest turn; 0 for the server's. |
+| `channel ban NAME`, `channel unban NAME` | Admins | Bans or lets back in. Banning asks first, and in an invite-only channel moves it to a new key. |
+| `channel keep DAYS HOURS`, `channel keep off` | Admins | How long the server keeps the channel's history. |
+| `channel quality LOWEST HIGHEST`, `channel quality ONE`, `channel quality any` | Admins | The voice quality members send at: `ultra-low`, `very-low`, `low`, `medium`, `standard` or `high`. |
+| `channel welcome TEXT`, `channel welcome off` | Admins | Sets or clears the chosen channel's welcome message. |
+| `channel mod NAME`, `channel unstaff NAME` | Admins | Makes someone a moderator, or takes them off the staff. Admins choose only moderators. |
+| `channel admin NAME`, `channel owner NAME` | Owners | Makes someone an admin or an owner. |
+| `channel staff NAME LEVEL` | Admins, owners | Sets someone's level: `owner`, `admin`, `moderator` or `none`. |
+| `channel private` | Owners | Makes it invite-only, after asking: members move to a new key and the server forgets its name. |
+| `channel public` | Owners | Makes it public, after asking. |
+| `channel close` | Owners | Closes it for everyone, after asking: its history and settings are deleted on the server, and this cannot be undone. |
 
-Admins act under their own account's keys; an admin who talks while
-someone else is talking takes the floor.
+Staff act under their own account's keys; staff who talk while
+someone else is talking take the floor. A channel always keeps at least
+one owner.
 
 ### `contact`
 
@@ -252,6 +260,7 @@ someone else is talking takes the floor.
 | `contact verify [NAME]`, `contact unverify [NAME]` | Marks the contact verified, or not. |
 | `contact accept [NAME]` | Takes their new keys. |
 | `contact requests` | Lists people who added you and wait for an answer. `accept N` adds that one back, so you can talk; `decline N` turns it down without telling them. |
+| `contact report NAME REASON` | Tells the server's moderators about someone: a contact, or anyone by their address. To quote what they said, use `history report`. |
 | `contact hear [NAME]` | Who can hear your conversation with them: anyone besides the two of you is a warning. |
 | `contact mute [NAME]`, `contact unmute [NAME]` | Mutes or unmutes them. |
 | `contact read on`, `off` or `default` `[NAME]` | Reads their messages out as they come, or not. |
@@ -297,27 +306,33 @@ Anyone may use these, if the server lets members invite:
 | `server invite list` | Lists those waiting. |
 | `server invite revoke ID` | Withdraws one. |
 
-For server admins:
+The server's staff are its moderators, admins and owners. Each role may
+do what the roles below it may; `help` lists what yours allows.
 
-| Command | What it does |
-|---------|--------------|
-| `server` | Shows the server's settings, waiting requests and accounts. |
-| `server set NAME VALUE` | Changes one of the server's settings: `name` (the server's name, shown when people log in; `off` for none), `signups` (`closed`, `approval` or `open`), `turn` (the longest turn, up to `10m`), `text-days`, `text-count`, `voice-hours` and `voice-count` (history the server keeps), `member-invites` (`on` or `off`), `invite-days`, `invites-per-member` and `announcement-days` (how long announcements wait for those away). |
-| `server signups closed`, `approval` or `open` | Sets who may sign up. |
-| `server approve NAME`, `server reject NAME` | Answers a sign-up request. |
-| `server approve-bot NAME`, `server reject-bot NAME` | Answers a request to be marked as a bot, after reading what the bot does; `reject-bot` also takes a bot's mark away. |
-| `server disable NAME`, `server enable NAME` | Disables or enables an account. |
-| `server announce TEXT` | Tells everyone. |
-| `server motd TEXT`, `server motd off` | Sets or clears the message of the day. |
-| `server restart 5m [REASON]` | Restarts the server in five minutes (or `1h30m`, `90s`; a bare number is minutes), telling everyone now, ten minutes, one minute and ten seconds before. The reason is optional. |
-| `server restart off` | Calls off the planned restart; everyone hears that too. |
-| `server turn 90s` | Sets the longest turn anywhere on the server, up to ten minutes (or `2m`; a bare number is seconds). Channels may set shorter ones. |
-| `server make-admin NAME`, `server remove-admin NAME` | Makes an account an admin, or takes its admin rights. |
+| Command | Who | What it does |
+|---------|-----|--------------|
+| `server`, `server reports` | Moderators | Shows what your role lets you see: reports waiting, numbered, for everyone on the staff; the settings, waiting requests, accounts and blocked channel names for admins and owners. New reports and requests are told as they come. A report's quoted words are what the reporter copied, not proof. |
+| `server dismiss N` | Moderators | Deletes report N once it is dealt with. |
+| `server channels` | Moderators | Lists the server's channels: name (or room, for an invite-only one), owners, members, who is online now, and who is kept out. Never what is said in them. |
+| `server close CHANNEL` | Moderators | Closes a channel for everyone, after asking: its history and settings are deleted, and this cannot be undone. |
+| `server channel-remove NAME from CHANNEL` | Moderators | Keeps an account out of a channel. |
+| `server channel-allow NAME in CHANNEL` | Moderators | Lets it back in. |
+| `server signups closed`, `approval` or `open` | Owners | Sets who may sign up. |
+| `server approve NAME`, `server reject NAME` | Admins | Answers a sign-up request. |
+| `server approve-bot NAME`, `server reject-bot NAME` | Admins | Answers a request to be marked as a bot, after reading what the bot does; `reject-bot` also takes a bot's mark away. |
+| `server disable NAME`, `server enable NAME` | Admins | Disables or enables an account. |
+| `server announce TEXT` | Admins | Tells everyone. |
+| `server motd TEXT`, `server motd off` | Admins | Sets or clears the message of the day. |
+| `server block NAME`, `server unblock NAME` | Admins | Stops anyone making a public channel by that name, or allows it again. A channel that has it already stays until closed. |
+| `server set NAME VALUE` | Owners | Changes one of the server's settings: `name` (the server's name, shown when people log in; `off` for none), `signups` (`closed`, `approval` or `open`), `turn` (the longest turn, up to `10m`), `text-days`, `text-count`, `voice-hours` and `voice-count` (history the server keeps), `member-invites` (`on` or `off`), `invite-days`, `invites-per-member`, `announcement-days` (how long announcements wait for those away), `public-channels` and `private-channels` (who may make them: `everyone`, `staff` or `nobody`), `channels-per-account` and `members-per-channel` (0 for no limit), and `auto-join` (public channels everyone joins once, separated by commas, or `none`; none at first). |
+| `server restart 5m [REASON]` | Owners | Restarts the server in five minutes (or `1h30m`, `90s`; a bare number is minutes), telling everyone now, ten minutes, one minute and ten seconds before. The reason is optional. |
+| `server restart off` | Owners | Calls off the planned restart; everyone hears that too. |
+| `server turn 90s` | Owners | Sets the longest turn anywhere on the server, up to ten minutes (or `2m`; a bare number is seconds). Channels may set shorter ones. |
+| `server staff NAME moderator`, `admin` or `none` | Owners | Chooses the server's staff. Owners are made on the server itself, and no owner's role changes from here. |
 
-Admins use the commands above except these, which are for the server's
-owners: `server set`, `server signups`, `server restart`, `server turn`,
-`server make-admin` and `server remove-admin`. Keeping less history
-deletes, within a minute, what is older or over the new limits.
+An invite-only channel has no name the server knows: give its room from
+`server channels` instead. Keeping less history deletes, within a minute,
+what is older or over the new limits.
 
 ### `settings`
 

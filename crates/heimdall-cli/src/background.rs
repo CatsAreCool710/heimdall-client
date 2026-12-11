@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use heimdall_core::commands::{self, Context, Input, Item};
+use heimdall_core::commands::{self, Context, Input};
 use heimdall_core::control::{self, Hub};
 use heimdall_core::engine::{
     self, Command, CommandSender, Event, Login, Refusal, Secret, printable,
@@ -76,7 +76,13 @@ pub(crate) fn one_shot(args: &Args) -> ExitCode {
             return ExitCode::FAILURE;
         }
         Some("help" | "h" | "?") if !control::running() => {
-            out!("{}", commands::help(true, true));
+            out!(
+                "{}",
+                commands::help(
+                    Some(heimdall_proto::ServerRole::Owner),
+                    Some(heimdall_proto::moderation::Level::Owner)
+                )
+            );
             return ExitCode::SUCCESS;
         }
         _ => {}
@@ -142,6 +148,7 @@ pub(crate) fn one_shot(args: &Args) -> ExitCode {
                         | Event::Audience { .. }
                         | Event::Warning(_)
                         | Event::Admin { .. }
+                        | Event::ServerChannels(_)
                         | Event::Devices(_)
                         | Event::Invites(_)
                         | Event::InviteCreated { .. }
@@ -271,11 +278,10 @@ pub(crate) fn one_shot(args: &Args) -> ExitCode {
         }
         Input::Help => {
             let s = state.lock();
-            let channel_admin = s
-                .items
-                .iter()
-                .any(|i| matches!(i, Item::Channel(c) if c.admin));
-            out!("{}", commands::help(s.admin, channel_admin));
+            out!(
+                "{}",
+                commands::help(s.role, commands::highest_level(&s.items))
+            );
         }
         Input::Missed => missed(&state.lock()),
         Input::Sounds(arg) => {
@@ -329,9 +335,12 @@ pub(crate) fn one_shot(args: &Args) -> ExitCode {
         Input::Say(text) => fail(&mut code, &text),
         // They count in a history shown before, which a single command
         // has not.
-        Input::Reply { .. } | Input::Original(_) | Input::React { .. } => fail(
+        Input::Reply { .. }
+        | Input::Original(_)
+        | Input::React { .. }
+        | Input::ReportItem { .. } => fail(
             &mut code,
-            "history reply, history original and history react work on the history shown: start heimdall-cli or heimdall-tui, type history, then the command.",
+            "history reply, history original, history react and history report work on the history shown: start heimdall-cli or heimdall-tui, type history, then the command.",
         ),
         Input::Engine(command) | Input::Confirm(command, _) if !control::allowed(&command) => fail(
             &mut code,
