@@ -310,6 +310,29 @@ pub fn check_server_settings(now: String, change: String) -> SettingsCheck {
     }
 }
 
+/// The least server role that may send an `AdminRequest`, given as JSON
+/// (`{"action":"channels"}`): "moderator", "admin" or "owner". Null for
+/// JSON that is not one. Offer each staff member only what their role
+/// (`role` in `Connected` and `AdminChanged`) reaches.
+#[uniffi::export]
+pub fn admin_request_needs(request: String) -> Option<String> {
+    serde_json::from_str::<heimdall_proto::AdminRequest>(&request)
+        .ok()
+        .map(|r| r.needs().name().to_string())
+}
+
+/// The least level on a channel's staff that may do a `Moderate`, given
+/// as JSON (`{"Kick":"sam"}`, `"Close"`): "moderator", "admin" or
+/// "owner". Null for JSON that is not one. Offer each only what the
+/// channel's `level` reaches; choosing anyone above a moderator also
+/// needs an owner.
+#[uniffi::export]
+pub fn moderate_needs(what: String) -> Option<String> {
+    serde_json::from_str::<engine::Moderate>(&what)
+        .ok()
+        .map(|m| m.needs().name().to_string())
+}
+
 // ---------------------------------------------------------------------------
 // Callbacks
 // ---------------------------------------------------------------------------
@@ -1163,8 +1186,7 @@ mod tests {
             name: "kim".into(),
             address: address.into(),
             server: "wss://heimdall.example.org".into(),
-            admin: false,
-            owner: false,
+            role: None,
             quic: true,
             web: true,
             resumed: false,
@@ -1179,6 +1201,183 @@ mod tests {
         assert!(filter(&mut tokens, refused).is_some());
         assert!(!has_saved_login(address.into()));
         assert!(safe.0.lock().is_empty());
+    }
+
+    #[test]
+    fn staff_needs_are_read_from_json() {
+        assert_eq!(
+            admin_request_needs(r#"{"action":"channels"}"#.into()).as_deref(),
+            Some("moderator")
+        );
+        assert_eq!(
+            admin_request_needs(r#"{"action":"block_name","name":"Help"}"#.into()).as_deref(),
+            Some("admin")
+        );
+        assert_eq!(
+            admin_request_needs(r#"{"action":"set_role","name":"sam","role":"moderator"}"#.into())
+                .as_deref(),
+            Some("owner")
+        );
+        assert_eq!(admin_request_needs("talk".into()), None);
+        assert_eq!(
+            moderate_needs(r#"{"Kick":"sam"}"#.into()).as_deref(),
+            Some("moderator")
+        );
+        assert_eq!(
+            moderate_needs(r#"{"Staff":["sam","moderator"]}"#.into()).as_deref(),
+            Some("admin")
+        );
+        assert_eq!(
+            moderate_needs(r#""Close""#.into()).as_deref(),
+            Some("owner")
+        );
+        assert_eq!(moderate_needs("{}".into()), None);
+    }
+
+    #[test]
+    fn staff_commands_are_the_control_sockets_json() {
+        let read = |json: &str| serde_json::from_str::<Command>(json).unwrap();
+        assert_eq!(
+            read(
+                r#"{"Report":{"who":"sam@example.org","conversation":{"kind":"channel","name":"Lobby"},"reason":"spam","quoted":"Sam, 14:02: buy now"}}"#
+            ),
+            Command::Report {
+                who: "sam@example.org".into(),
+                conversation: Some(heimdall_proto::Target::Channel("Lobby".into())),
+                reason: "spam".into(),
+                quoted: Some("Sam, 14:02: buy now".into()),
+            }
+        );
+        assert_eq!(
+            read(r#"{"ServerChannel":[{"Remove":"sam"},"Lobby"]}"#),
+            Command::ServerChannel(
+                engine::ServerChannelAction::Remove("sam".into()),
+                "Lobby".into()
+            )
+        );
+        assert_eq!(
+            read(r#"{"ServerChannel":["Close","r1"]}"#),
+            Command::ServerChannel(engine::ServerChannelAction::Close, "r1".into())
+        );
+        assert_eq!(
+            read(r#"{"Moderate":{"channel":"Lobby","what":{"Staff":["sam",null]}}}"#),
+            Command::Moderate {
+                channel: "Lobby".into(),
+                what: engine::Moderate::Staff("sam".into(), None),
+            }
+        );
+        assert_eq!(
+            read(r#"{"Moderate":{"channel":"Lobby","what":"Close"}}"#),
+            Command::Moderate {
+                channel: "Lobby".into(),
+                what: engine::Moderate::Close,
+            }
+        );
+        assert_eq!(
+            read(r#"{"ChannelStaff":"Lobby"}"#),
+            Command::ChannelStaff("Lobby".into())
+        );
+    }
+
+    #[test]
+    fn staff_events_are_json_the_app_reads() {
+        use heimdall_proto::{ServerRole, moderation::Level};
+        let json = |event: &Event| {
+            struct Lines(Mutex<Vec<String>>);
+            impl EventSink for Lines {
+                fn event(&self, json: String) {
+                    self.0.lock().push(json);
+                }
+            }
+            let lines = Lines(Mutex::new(Vec::new()));
+            send_event(&lines, event);
+            let line = lines.0.lock().remove(0);
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()
+        };
+        let connected = json(&Event::Connected {
+            name: "kim".into(),
+            address: "kim@example.org".into(),
+            server: "wss://heimdall.example.org".into(),
+            role: Some(ServerRole::Moderator),
+            quic: true,
+            web: true,
+            resumed: false,
+        });
+        assert_eq!(connected["Connected"]["role"], "moderator");
+        // No role: no field.
+        let changed = json(&Event::AdminChanged { role: None });
+        assert_eq!(changed, serde_json::json!({"AdminChanged": {}}));
+        let lists = json(&Event::Lists {
+            channels: vec![heimdall_proto::ChannelInfo {
+                name: "Lobby".into(),
+                level: Some(Level::Admin),
+                ..Default::default()
+            }],
+            contacts: Vec::new(),
+        });
+        assert_eq!(lists["Lists"]["channels"][0]["level"], "admin");
+        let channels = json(&Event::ServerChannels(vec![
+            heimdall_proto::ServerChannel {
+                room: "r1".into(),
+                name: None,
+                created_at: 5,
+                owners: vec!["kim@example.org".into()],
+                members: 3,
+                online: 1,
+                removed: Vec::new(),
+            },
+        ]));
+        assert_eq!(
+            channels,
+            serde_json::json!({"ServerChannels": [{
+                "room": "r1", "created_at": 5, "owners": ["kim@example.org"],
+                "members": 3, "online": 1
+            }]})
+        );
+        let staff = json(&Event::ChannelStaff {
+            channel: "Lobby".into(),
+            staff: vec![engine::StaffMember {
+                address: "kim@example.org".into(),
+                name: "Kim".into(),
+                level: Level::Owner,
+            }],
+            summary: "Lobby: Owners: Kim.".into(),
+        });
+        assert_eq!(staff["ChannelStaff"]["staff"][0]["level"], "owner");
+        assert_eq!(staff["ChannelStaff"]["summary"], "Lobby: Owners: Kim.");
+        let admin = json(&Event::Admin {
+            pending: Vec::new(),
+            accounts: vec![heimdall_proto::AccountInfo {
+                name: "sam".into(),
+                role: Some(ServerRole::Admin),
+                disabled: false,
+                bot: false,
+            }],
+            bots: Vec::new(),
+            settings: serde_json::from_str(
+                r#"{"signups":"closed","talk_seconds":60,
+                "history":{"text_days":30,"text_count":1000,"voice_hours":24,"voice_count":100},
+                "invites":{"members":false,"days":7,"per_member":0},"announcement_days":7}"#,
+            )
+            .unwrap(),
+            reports: vec![heimdall_proto::Report {
+                id: 4,
+                from: "kim@example.org".into(),
+                about: "sam@example.org".into(),
+                room: None,
+                channel: Some("Lobby".into()),
+                reason: "spam".into(),
+                quoted: None,
+                at: 7,
+            }],
+            blocked_names: vec!["Help".into()],
+        });
+        let body = &admin["Admin"];
+        assert_eq!(body["accounts"][0]["role"], "admin");
+        assert_eq!(body["reports"][0]["id"], 4);
+        assert_eq!(body["reports"][0]["channel"], "Lobby");
+        assert_eq!(body["blocked_names"][0], "Help");
+        assert_eq!(body["settings"]["channels"]["public"], "everyone");
     }
 
     #[test]
