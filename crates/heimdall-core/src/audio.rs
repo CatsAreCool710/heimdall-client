@@ -756,12 +756,18 @@ pub enum Tone {
     CutOff,
     /// A few seconds of your turn are left.
     TimeWarning,
-    /// Someone added you as a contact, or made you a channel admin.
+    /// Someone invited you to a channel.
     Invitation,
+    /// Someone asked to add you as a contact.
+    ContactRequest,
     /// A contact's keys changed.
     KeysChanged,
     /// A text message came.
     Message,
+    /// A message answering one of yours came.
+    Reply,
+    /// Someone reacted to one of your messages.
+    Reaction,
     /// Your text message went out.
     MessageSent,
     /// Someone nudged you.
@@ -770,16 +776,22 @@ pub enum Tone {
     Missed,
     /// An announcement from the server's admins.
     Announcement,
+    /// You deafened this device.
+    Deafened,
+    /// You undeafened it.
+    Undeafened,
 }
 
 impl Tone {
     /// Every sound, in the order they are listed to the user.
-    pub const ALL: [Tone; 18] = [
+    pub const ALL: [Tone; 23] = [
         Tone::Granted,
         Tone::OwnEnd,
         Tone::Busy,
         Tone::CutOff,
         Tone::TimeWarning,
+        Tone::Deafened,
+        Tone::Undeafened,
         Tone::IncomingStart,
         Tone::IncomingEnd,
         Tone::Connected,
@@ -787,8 +799,11 @@ impl Tone {
         Tone::ContactOnline,
         Tone::ContactOffline,
         Tone::Invitation,
+        Tone::ContactRequest,
         Tone::KeysChanged,
         Tone::Message,
+        Tone::Reply,
+        Tone::Reaction,
         Tone::MessageSent,
         Tone::Nudge,
         Tone::Missed,
@@ -816,6 +831,11 @@ impl Tone {
             Tone::Nudge => "nudge",
             Tone::Missed => "missed",
             Tone::Announcement => "announcement",
+            Tone::ContactRequest => "contact_request",
+            Tone::Reply => "reply",
+            Tone::Reaction => "reaction",
+            Tone::Deafened => "deafened",
+            Tone::Undeafened => "undeafened",
         }
     }
 
@@ -833,7 +853,12 @@ impl Tone {
             Tone::ContactOffline => "A contact goes offline",
             Tone::CutOff => "Your turn is ended for you: time limit, admin or room",
             Tone::TimeWarning => "Five seconds of your turn are left",
-            Tone::Invitation => "Someone adds you as a contact or makes you an admin",
+            Tone::Invitation => "Someone invites you to a channel",
+            Tone::ContactRequest => "Someone asks to add you as a contact",
+            Tone::Reply => "Someone answers one of your messages",
+            Tone::Reaction => "Someone reacts to one of your messages",
+            Tone::Deafened => "You deafen this device",
+            Tone::Undeafened => "You undeafen it",
             Tone::KeysChanged => "A contact's keys changed",
             Tone::Message => "A text message comes",
             Tone::MessageSent => "Your text message is sent",
@@ -1229,6 +1254,27 @@ pub(crate) fn make_tone(tone: Tone, rate: u32) -> Vec<f32> {
         // Two quick high notes: short, so it rides over talk.
         Tone::Message => &[(1760.0, 35), (0.0, 25), (2093.0, 45)],
         Tone::MessageSent => &[(1568.0, 30)],
+        // The message notes, and one higher: it is to you.
+        Tone::Reply => &[
+            (1760.0, 35),
+            (0.0, 25),
+            (2093.0, 35),
+            (0.0, 25),
+            (2637.0, 50),
+        ],
+        // A quick upward blip.
+        Tone::Reaction => &[(1318.5, 30), (1975.5, 45)],
+        // Down for quiet, up for sound again.
+        Tone::Deafened => &[(659.3, 60), (0.0, 20), (440.0, 100)],
+        Tone::Undeafened => &[(440.0, 60), (0.0, 20), (659.3, 100)],
+        // The invitation's notes, coming back down.
+        Tone::ContactRequest => &[
+            (1318.5, 60),
+            (0.0, 30),
+            (1568.0, 60),
+            (0.0, 30),
+            (1318.5, 90),
+        ],
         // A knock, knock.
         Tone::Nudge => &[(392.0, 50), (0.0, 70), (392.0, 50), (0.0, 140), (587.3, 90)],
         Tone::Missed => &[(659.3, 70), (0.0, 40), (523.3, 70), (0.0, 40), (659.3, 110)],

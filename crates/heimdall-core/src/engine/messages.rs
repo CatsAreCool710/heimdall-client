@@ -574,7 +574,15 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             item.filter(|i| !i.own && i.at.abs_diff(unix_now() as i64) <= NOTE_FRESH_SECONDS)
             && self.wants_alerts(&id)
         {
-            self.speaker.tone(Tone::Message);
+            let to_you = matches!(
+                &item.reply,
+                Some(crate::history::Reply {
+                    original: crate::history::Original::Known { own: true, .. },
+                    ..
+                })
+            );
+            self.speaker
+                .tone(if to_you { Tone::Reply } else { Tone::Message });
             if let (ItemKind::Text { text }, Some(conversation)) =
                 (&item.kind, self.conversation_of(&id))
             {
@@ -630,6 +638,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 item.excerpt()
             ));
             if self.wants_alerts(id) {
+                self.speaker.tone(Tone::Reaction);
                 self.notify(
                     &format!("{who} reacted {emoji}"),
                     &format!("To your message{place}: {}", item.excerpt()),

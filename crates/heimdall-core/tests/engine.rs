@@ -1554,7 +1554,9 @@ async fn messages_and_nudges_between_contacts_and_catching_up() {
     assert_eq!(conversation, to_kim);
     assert_eq!(item.from, "kim@example.org");
     assert!(!item.own);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The sound plays just before the notification is offered.
+    sam.wait(|e| matches!(e, Event::Notify { body, .. } if body == "on my way"))
+        .await;
     assert!(sam.played().iter().any(|p| p == "tone Message"));
 
     // A nudge, and a second straight after is not heard.
@@ -1757,6 +1759,12 @@ async fn replies_name_what_they_answer_live_after_catching_up_and_once_it_is_del
     assert_eq!(name, "You");
     assert_eq!(from, "kim@example.org");
     assert_eq!(excerpt, "where are you");
+    // An answer to one of yours has its own sound, not the message's.
+    kim.wait(|e| matches!(e, Event::Notify { body, .. } if body == "on my way"))
+        .await;
+    let played = kim.played();
+    assert!(played.iter().any(|p| p == "tone Reply"), "{played:?}");
+    assert!(!played.iter().any(|p| p == "tone Message"), "{played:?}");
     assert!(
         answer
             .announcement("Sam")
@@ -2995,6 +3003,8 @@ async fn reactions_reach_the_sender_and_can_be_taken_back() {
         .await;
     kim.wait(|e| matches!(e, Event::Notify { title, .. } if title == "Sam reacted 👍"))
         .await;
+    // With a sound of its own, after the notification is offered.
+    assert!(kim.played().iter().any(|p| p == "tone Reaction"));
     let Event::Item { item: theirs, .. } = kim
         .wait(|e| matches!(e, Event::Item { item, .. } if !item.reactions.is_empty()))
         .await

@@ -71,15 +71,20 @@ sounds of others' turns starting and ending from playing.
 | `busy` | You cannot talk: someone else is, or it was refused |
 | `cut_off` | Your turn is ended for you: time limit, admin or room |
 | `time_warning` | Five seconds of your turn are left |
+| `deafened` | You deafen this device |
+| `undeafened` | You undeafen it |
 | `incoming_start` | Someone starts talking |
 | `incoming_end` | Someone stops talking |
 | `connected` | Logged in |
 | `connection_lost` | The connection is lost or the session ends |
 | `contact_online` | A contact comes online (not for those already online when you log in, who are counted instead) |
 | `contact_offline` | A contact goes offline |
-| `invitation` | Someone adds you as a contact or makes you an admin |
+| `invitation` | Someone invites you to a channel |
+| `contact_request` | Someone asks to add you as a contact |
 | `keys_changed` | A contact's keys changed |
 | `message` | A text message comes |
+| `reply` | Someone answers one of your messages, in place of `message` |
+| `reaction` | Someone reacts to one of your messages |
 | `message_sent` | Your text message is sent |
 | `nudge` | Someone nudges you |
 | `missed` | Turns you missed wait to be played |

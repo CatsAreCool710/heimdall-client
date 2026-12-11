@@ -4971,7 +4971,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         let key = heimdall_proto::to_b64(&invite.identity.identity_key);
         match self.contact(&name).cloned() {
             None => {
-                self.speaker.tone(Tone::Invitation);
+                self.speaker.tone(Tone::ContactRequest);
                 {
                     let shown = self.full_address(&address);
                     self.say(contact_request_text(&shown));
@@ -5024,7 +5024,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 {
                     out.push(room(RoomRequest::Close { room: mine }));
                 } else {
-                    self.speaker.tone(Tone::Invitation);
+                    self.speaker.tone(Tone::ContactRequest);
                     {
                         let shown = self.full_address(&address);
                         self.say(contact_request_text(&shown));
@@ -5230,6 +5230,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             tracing::warn!("keeping deafened: {e:#}");
         }
         self.emit(Event::Deafened(on));
+        self.speaker
+            .tone(if on { Tone::Deafened } else { Tone::Undeafened });
         self.say(if on {
             "Deafened: nobody's voice plays until you turn it off. Turns are still said."
         } else {
