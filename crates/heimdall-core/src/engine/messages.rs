@@ -570,10 +570,22 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         if seq > 0 && self.rooms.get(&id).is_some_and(|r| r.caught_up) {
             let _ = self.history.advance(&id, seq, 0);
         }
-        if item.is_some_and(|i| !i.own && i.at.abs_diff(unix_now() as i64) <= NOTE_FRESH_SECONDS)
+        if let Some(item) =
+            item.filter(|i| !i.own && i.at.abs_diff(unix_now() as i64) <= NOTE_FRESH_SECONDS)
             && self.wants_alerts(&id)
         {
             self.speaker.tone(Tone::Message);
+            if let (ItemKind::Text { text }, Some(conversation)) =
+                (&item.kind, self.conversation_of(&id))
+            {
+                let from = self.display(&item.from);
+                let title = match &conversation {
+                    Target::Channel(c) => format!("{from} in {c}"),
+                    Target::Contact(_) => from,
+                };
+                let body = text.clone();
+                self.notify(&title, &body);
+            }
         }
     }
 
@@ -617,6 +629,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 "{who} reacted {emoji} to your message{place}: {}",
                 item.excerpt()
             ));
+            if self.wants_alerts(id) {
+                self.notify(
+                    &format!("{who} reacted {emoji}"),
+                    &format!("To your message{place}: {}", item.excerpt()),
+                );
+            }
         }
         self.item_changed(id, item, false);
     }
@@ -1089,6 +1107,11 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             Target::Channel(c) => format!("{from} nudged {c}."),
             Target::Contact(_) => format!("{from} nudged you."),
         });
+        let body = match &conversation {
+            Target::Channel(c) => format!("{from} nudged {c}."),
+            Target::Contact(_) => format!("{from} nudged you."),
+        };
+        self.notify("Nudge", &body);
         self.emit(Event::Nudged { conversation, from });
     }
 

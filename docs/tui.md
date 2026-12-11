@@ -135,6 +135,9 @@ and Control+U clears it.
   back. Reactions read at the end of the item's line, such as
   `Reactions: 👍 from Sam and You`, and a reaction to your own message is
   said as it comes.
+- `history emoji WORDS` finds emoji by name, with their short codes; a
+  short code such as `:thumbsup:` becomes its emoji in messages and
+  reactions.
 - Turns you missed show in the status line and the history. Enter on one
   plays it; `play`, `play again` and `play stop` work as in
   [the terminal client](terminal-client.md#messages-nudges-and-history).

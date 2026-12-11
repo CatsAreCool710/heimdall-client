@@ -49,6 +49,8 @@ SetCompressor /SOLID lzma
 !define EXE "heimdall.exe"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Heimdall"
 !define APP_KEY "Software\Heimdall"
+!define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
+!define STARTUP_APPROVED_KEY "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 
 Name "${APP}"
 OutFile "${OUTFILE}"
@@ -224,6 +226,15 @@ Section /o "Desktop shortcut" SecDesktop
   ${EndIf}
 SectionEnd
 
+; Chosen on a first install, and in the app's settings (Window) after.
+; The same entry the app makes: Settings, Apps, Startup lists it.
+Section /o "Start ${APP} when I log in to Windows" SecStartup
+  ${If} $Installed == ""
+    WriteRegStr HKCU "${RUN_KEY}" "${APP}" '"$INSTDIR\${EXE}"'
+    WriteRegBin HKCU "${STARTUP_APPROVED_KEY}" "${APP}" 020000000000000000000000
+  ${EndIf}
+SectionEnd
+
 Function .onInit
   SetShellVarContext current
   StrCpy $WelcomeTitle "Set up ${APP} ${VERSION}"
@@ -278,6 +289,16 @@ Section "Uninstall"
   ${If} $0 == '"$INSTDIR\${EXE}" "%1"'
     DeleteRegKey HKCU "Software\Classes\heimdall"
   ${EndIf}
+
+  ; Starting at login, if it is still this copy that starts.
+  ReadRegStr $0 HKCU "${RUN_KEY}" "${APP}"
+  ${If} $0 == '"$INSTDIR\${EXE}"'
+    DeleteRegValue HKCU "${RUN_KEY}" "${APP}"
+    DeleteRegValue HKCU "${STARTUP_APPROVED_KEY}" "${APP}"
+  ${EndIf}
+
+  ; Its name for notifications.
+  DeleteRegKey HKCU "Software\Classes\AppUserModelId\Heimdall.PushToTalk"
 
   DeleteRegKey HKCU "${UNINST_KEY}"
   DeleteRegKey HKCU "${APP_KEY}"

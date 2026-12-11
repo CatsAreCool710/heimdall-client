@@ -17,6 +17,9 @@ app speak through NVDA and other screen readers, and their licences in a
 The installer installs for the current user only, without administrator
 rights, into `%LOCALAPPDATA%\Programs\Heimdall`, with a Start menu
 shortcut, an optional desktop shortcut and an entry in Installed apps.
+It can also start Heimdall when you log in to Windows, off at first;
+the app's File, Settings, Window changes that later, as do Settings,
+Apps, Startup and Task Manager.
 
 | What | Where |
 |------|-------|
@@ -130,7 +133,10 @@ The systemd user units are installed but not enabled; see
 with the desktop app, `heimdall-cli`, a menu entry and a short README. Run
 either program from the unpacked folder, or copy them somewhere on your
 `PATH`, such as `~/.local/bin`. For a menu entry, copy `heimdall.desktop`
-to `~/.local/share/applications`. They need GTK 3, ALSA (or PipeWire's
+to `~/.local/share/applications`. To start it when you log in, turn on
+File, Settings, Window, "Start Heimdall when I log in" once it is where
+it will stay; see [the desktop app](desktop-app.md#the-notification-area).
+They need GTK 3, ALSA (or PipeWire's
 ALSA support), Speech Dispatcher and OpenSSL:
 
 ```sh

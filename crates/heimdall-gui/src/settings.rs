@@ -393,6 +393,7 @@ pub(crate) fn settings_dialog(app: &Shared) {
             "Audio",
             "Sounds",
             "Speech",
+            "Notifications",
             "History",
             "Scripting",
             "Diagnostics",
@@ -432,6 +433,16 @@ pub(crate) fn settings_dialog(app: &Shared) {
         speak,
     );
     let read = paged.check(3, "&Read messages out as they come", read);
+    let notify_now = app.borrow().notifications;
+    let notify = paged.check(
+        4,
+        "Show desktop &notifications when Heimdall is not in front",
+        notify_now,
+    );
+    paged.text(
+        4,
+        "They come for messages, reactions to your messages, nudges, contact requests and invitations: never for a muted conversation, nor while your status is busy.",
+    );
     paged.text(
         3,
         "A conversation can have its own: select it, then Conversations, Conversation settings.",
@@ -441,36 +452,36 @@ pub(crate) fn settings_dialog(app: &Shared) {
     sounds_page(&paged, 2, app);
 
     paged.text(
-        4,
+        5,
         "How much this computer keeps of your conversations. Older items go first when a limit is reached.",
     );
     let texts = paged.number(
-        4,
+        5,
         "Most &messages per conversation",
         limits.texts,
         1_000_000,
     );
     let turns = paged.number(
-        4,
+        5,
         "Most voice &turns per conversation",
         limits.turns,
         100_000,
     );
     let megabytes = paged.number(
-        4,
+        5,
         "Most &space in all, in megabytes",
         (limits.total_bytes >> 20) as u32,
         100_000,
     );
-    paged.command(4, "C&lear all history...", app, crate::ID_CLEAR_ALL_HISTORY);
+    paged.command(5, "C&lear all history...", app, crate::ID_CLEAR_ALL_HISTORY);
 
     let scripting = paged.check(
-        5,
+        6,
         "&Let scripts and other programs control Heimdall",
         control_socket,
     );
     paged.text(
-        5,
+        6,
         "Scripts and other programs of yours can talk, send messages and follow events while you are logged in.",
     );
 
@@ -486,38 +497,47 @@ pub(crate) fn settings_dialog(app: &Shared) {
         logs::Level::Detailed => 2,
         logs::Level::Everything => 3,
     };
-    let level = paged.choice(6, "Diagnostic &log", &level_names, level_at);
+    let level = paged.choice(7, "Diagnostic &log", &level_names, level_at);
     paged.text(
-        6,
+        7,
         "The log stays on this computer. A detailed log names your conversations, so share it only with someone you trust. Everything is for hunting one bug: it logs every step, grows fast, and goes back to Normal when Heimdall next starts. To send the logs with a bug report, use Help, Save a diagnostic report.",
     );
-    paged.command(6, "Open the log &folder", app, crate::ID_LOG_FOLDER);
+    paged.command(7, "Open the log &folder", app, crate::ID_LOG_FOLDER);
 
     #[cfg(any(windows, target_os = "linux"))]
     let tray_checks = {
         paged.text(
-            8,
+            9,
             "Heimdall can keep running in the notification area, beside the clock, with its window hidden. Starting Heimdall again, or choosing its icon there, brings the window back; File, Quit closes it.",
         );
         (
             paged.check(
-                8,
+                9,
                 "&Closing the window (Alt+F4) puts Heimdall in the notification area",
                 tray.close,
             ),
             paged.check(
-                8,
+                9,
                 "&Minimising puts Heimdall in the notification area",
                 tray.minimize,
             ),
             paged.check(
-                8,
+                9,
                 "&Start in the notification area when the login is saved",
                 tray.start,
             ),
+            paged.check(
+                9,
+                if cfg!(windows) {
+                    "Start Heimdall when I &log in to Windows"
+                } else {
+                    "Start Heimdall when I &log in"
+                },
+                crate::autostart::is_on(),
+            ),
         )
     };
-    let sort_here = sort_page(&paged, 7, app);
+    let sort_here = sort_page(&paged, 8, app);
     #[cfg(not(any(windows, target_os = "linux")))]
     let _ = tray;
     let app = app.clone();
@@ -534,6 +554,17 @@ pub(crate) fn settings_dialog(app: &Shared) {
             };
             if wanted != a.tray_settings {
                 a.set_tray_settings(wanted);
+            }
+            let login = tray_checks.3.get_value();
+            if login != crate::autostart::is_on() {
+                match crate::autostart::set(login) {
+                    Ok(()) => a.say(if login {
+                        "Heimdall starts when you log in."
+                    } else {
+                        "Heimdall no longer starts when you log in."
+                    }),
+                    Err(e) => a.say(&format!("Could not change starting at login: {e}")),
+                }
             }
         }
         let wanted_mode = if mode.get_selection() == Some(1) {
@@ -552,6 +583,9 @@ pub(crate) fn settings_dialog(app: &Shared) {
         }
         if read.get_value() != a.read_messages {
             a.set_read_messages(read.get_value());
+        }
+        if notify.get_value() != a.notifications {
+            a.set_notifications(notify.get_value());
         }
         let limits = Limits {
             texts: texts.value().max(1) as u32,

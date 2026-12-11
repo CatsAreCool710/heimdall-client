@@ -750,6 +750,11 @@ pub enum Event {
     LoginRefused(Refusal),
     /// Someone nudged us, or a channel we are in.
     Nudged { conversation: Target, from: String },
+    /// Worth a desktop or phone notification, for an app not in front: a
+    /// message, a reaction to ours, a nudge, a contact request or an
+    /// invitation. Never for a muted conversation, nor while busy. What
+    /// it says is said or shown as usual too.
+    Notify { title: String, body: String },
     /// A history item came or changed: a message (`live` when it just
     /// came, to be read out), a turn heard, missed or played.
     Item {
@@ -4229,6 +4234,18 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         self.announce_all(false)
     }
 
+    /// Tells the app something is worth a notification, unless we are
+    /// busy.
+    pub(super) fn notify(&mut self, title: &str, body: &str) {
+        if self.vault.status.availability == Availability::Busy {
+            return;
+        }
+        self.emit(Event::Notify {
+            title: title.to_string(),
+            body: body.to_string(),
+        });
+    }
+
     fn announce_all(&mut self, hello: bool) -> Vec<Out> {
         let ids: Vec<String> = self.rooms.keys().cloned().collect();
         ids.iter()
@@ -4819,6 +4836,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 {
                     let shown = self.full_address(&address);
                     self.say(contact_request_text(&shown));
+                    self.notify("Contact request", &format!("{shown} wants to add you."));
                 }
                 // Someone removed before, back with other keys: the server
                 // alone may be behind it.
@@ -4871,6 +4889,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     {
                         let shown = self.full_address(&address);
                         self.say(contact_request_text(&shown));
+                        self.notify("Contact request", &format!("{shown} wants to add you."));
                     }
                 }
                 out.extend(self.edit(move |v| {
@@ -6045,7 +6064,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             }
             Command::Moderate { channel, what } => self.moderate(&channel, what),
             Command::Nudge(to) => self.nudge(to),
-            Command::SendMessage { to, text, reply_to } => self.send_message(to, text, reply_to),
+            Command::SendMessage { to, text, reply_to } => {
+                self.send_message(to, crate::emoji::expand(&text), reply_to)
+            }
             Command::History(of) => {
                 self.show_history(of);
                 Vec::new()
@@ -6079,7 +6100,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 id,
                 emoji,
                 on,
-            } => self.react(conversation, id, &emoji, on),
+            } => self.react(conversation, id, &crate::emoji::expand(&emoji), on),
             Command::ClearHistory(of) => {
                 self.clear_history(of);
                 Vec::new()

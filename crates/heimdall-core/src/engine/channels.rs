@@ -265,6 +265,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         self.say(format!(
             "{from} invites you to {kind}{channel}.{stranger} Join or decline it in Invitations."
         ));
+        self.notify(
+            "Invitation",
+            &format!("{from} invites you to {kind}{channel}."),
+        );
         let invitation = Invitation {
             from: address,
             channel,

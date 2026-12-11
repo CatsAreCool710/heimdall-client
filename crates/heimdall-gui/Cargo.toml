@@ -23,6 +23,11 @@ global-hotkey = "0.11.0"
 anyhow = "1.0.105"
 tracing = "0.1.44"
 system-idle-time = "1.0.4"
+notify-rust = "4.19.0"
+auto-launch = "0.6.1"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56.0"
 
 # The notification area icon on Linux goes through Ayatana AppIndicator,
 # which current desktops show; the older tray most do not.

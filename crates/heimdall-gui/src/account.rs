@@ -254,7 +254,7 @@ fn index_of<T>(rows: &[T], id: Option<i64>, id_of: impl Fn(&T) -> i64) -> Option
 // Building dialogs.
 
 /// A wrapped line of text in a dialog.
-fn text(dialog: &Dialog, sizer: &BoxSizer, label: &str) -> StaticText {
+pub(crate) fn text(dialog: &Dialog, sizer: &BoxSizer, label: &str) -> StaticText {
     let border = dialog.from_dip_int(crate::GAP);
     let text = StaticText::builder(dialog).with_label(label).build();
     text.wrap(dialog.from_dip_int(TEXT_WIDTH));
@@ -263,7 +263,12 @@ fn text(dialog: &Dialog, sizer: &BoxSizer, label: &str) -> StaticText {
 }
 
 /// A label and then its text box, so screen readers pair them.
-fn field(dialog: &Dialog, sizer: &BoxSizer, label: &str, style: TextCtrlStyle) -> TextCtrl {
+pub(crate) fn field(
+    dialog: &Dialog,
+    sizer: &BoxSizer,
+    label: &str,
+    style: TextCtrlStyle,
+) -> TextCtrl {
     let border = dialog.from_dip_int(crate::GAP);
     let text = StaticText::builder(dialog).with_label(label).build();
     sizer.add(
@@ -281,21 +286,21 @@ fn field(dialog: &Dialog, sizer: &BoxSizer, label: &str, style: TextCtrlStyle) -
 }
 
 /// A button in a row of them.
-fn button(dialog: &Dialog, row: &BoxSizer, label: &str) -> Button {
+pub(crate) fn button(dialog: &Dialog, row: &BoxSizer, label: &str) -> Button {
     let b = Button::builder(dialog).with_label(label).build();
     row.add(&b, 0, SizerFlag::All, dialog.from_dip_int(crate::GAP) / 2);
     b
 }
 
 /// A row of buttons, added to `sizer`.
-fn button_row(dialog: &Dialog, sizer: &BoxSizer) -> BoxSizer {
+pub(crate) fn button_row(dialog: &Dialog, sizer: &BoxSizer) -> BoxSizer {
     let row = BoxSizer::builder(Orientation::Horizontal).build();
     sizer.add_sizer(&row, 0, SizerFlag::All, dialog.from_dip_int(crate::GAP) / 2);
     row
 }
 
 /// The dialog's Cancel or Close button: Escape presses it too.
-fn cancel_button(dialog: &Dialog, row: &BoxSizer, label: &str) -> Button {
+pub(crate) fn cancel_button(dialog: &Dialog, row: &BoxSizer, label: &str) -> Button {
     let b = Button::builder(dialog)
         .with_id(ID_CANCEL)
         .with_label(label)
@@ -327,7 +332,7 @@ fn copy_on_click(app: &Shared, from: TextCtrl, copy: Button, what: &'static str)
     });
 }
 
-fn finish(dialog: &Dialog, sizer: BoxSizer) {
+pub(crate) fn finish(dialog: &Dialog, sizer: BoxSizer) {
     dialog.set_sizer_and_fit(sizer, true);
     dialog.centre();
 }

@@ -1899,6 +1899,8 @@ impl Model {
             Event::OwnProfile { display_name } => self.settings.display_name = display_name,
             // Set by programs that use the engine, not here.
             Event::OwnBot { .. } => {}
+            // Said as it comes already; a terminal has no notifications.
+            Event::Notify { .. } => {}
             Event::Audience {
                 conversation,
                 hearers,

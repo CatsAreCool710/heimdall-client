@@ -272,6 +272,30 @@ fn history_item(sub: &str, args: &str) -> Input {
     }
 }
 
+/// `history emoji WORDS`: the emoji whose names hold the words, each with
+/// its short codes, to type in a message or a reaction.
+pub fn emoji_lines(words: &str) -> String {
+    if words.trim().is_empty() {
+        return "Type history emoji and a word, such as history emoji heart. Short codes such as :thumbsup: become emoji in messages and reactions.".into();
+    }
+    let found = crate::emoji::search(words);
+    if found.is_empty() {
+        return format!("No emoji is called {}.", words.trim());
+    }
+    found
+        .iter()
+        .map(|e| {
+            let codes: Vec<String> = e.shortcodes().map(|c| format!(":{c}:")).collect();
+            if codes.is_empty() {
+                crate::emoji::described(e)
+            } else {
+                format!("{} ({})", crate::emoji::described(e), codes.join(", "))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// `history react N EMOJI`: the command for item `found` of the history
 /// of `to`, adding the reaction, or taking it back if it is there.
 pub fn reaction(
@@ -490,7 +514,7 @@ Channels: channel create NAME, or channel create private NAME for an invite-only
   channel mute and channel unmute; channel read on, off or default reads its messages aloud or not, whatever the app's setting. channel volume PERCENT sets how loud it plays on every device of your account, 0 to 200, or default; a contact's own volume counts too. channel volume here PERCENT sets it for this computer only; channel volume here account follows the account's again. channel voice off mutes its voices; channel voice on hears them again. channel pin and channel unpin put it at the top of the lists or not, on every device; channel pin here and channel unpin here on this device only; channel pin here account follows the account's again.
   channel invitations lists invitations waiting; channel invitations join N or decline N answers one; channel invitations auto on joins those from verified contacts at once, auto off has them wait.
 Contacts: contact add ADDRESS, contact remove [NAME], contact words [NAME] shows the safety words, contact verify [NAME], contact unverify [NAME], contact accept [NAME] takes their new keys. contact requests lists who added you; contact requests accept N or decline N answers one. contact hear [NAME] says who can hear your conversation. contact mute [NAME], contact unmute [NAME], contact read on, off or default [NAME]. contact volume PERCENT [NAME] sets how loud they play, everywhere, channels too, on every device of your account: 0 to 200, or default. contact volume here PERCENT [NAME] sets it for this computer only; contact volume here account [NAME] follows the account's again. contact voice off [NAME] mutes their voice everywhere; contact voice on hears it again. contact pin [NAME] and contact unpin [NAME] put them at the top of the lists or not, on every device; contact pin here [NAME] and contact unpin here [NAME] on this device only; contact pin here account [NAME] follows the account's again. settings set sort added, name, online or recent orders the lists on every device; settings set sort-here does it on this device only, or account to follow the account's.
-History: history [NAME] shows what this device kept, each item with a number. history reply N TEXT answers item N of the history last shown, and history reply last TEXT the newest message from someone else in it; the answer says which message it answers, sealed with it. history original N shows the message that item N answers. history clear [NAME], or history clear all, deletes it from this device. history keep [NAME] DAYS HOURS sets how long the server keeps a conversation's messages and voice; history keep [NAME] off keeps none.
+History: history [NAME] shows what this device kept, each item with a number. history reply N TEXT answers item N of the history last shown, and history reply last TEXT the newest message from someone else in it; the answer says which message it answers, sealed with it. history original N shows the message that item N answers. history react N EMOJI reacts to item N, and the same again takes it back. history emoji WORDS finds emoji by name, with their short codes: a short code such as :thumbsup: becomes the emoji in messages and reactions. history clear [NAME], or history clear all, deletes it from this device. history keep [NAME] DAYS HOURS sets how long the server keeps a conversation's messages and voice; history keep [NAME] off keeps none.
 Account: account devices lists the devices that stay logged in as you; account forget-device N logs out number N. account password changes your password and logs out your other devices. account paste asks for a Heimdall link (not shown) and opens it. account link CODE links a new device. account recovery makes a new recovery key. account recover WORDS restores keys on an unlinked device. account startover makes new keys on an unlinked device. account changekeys shuts out every other device. account login after a disconnect. account logout forgets this computer's login and keys, after asking.
   account security shows your second factors. account totp on sets up an authenticator app; account totp confirm CODE finishes; account totp off CODE turns it off. account backup-codes CODE makes new backup codes. account passkeys lists passkeys; account passkey remove N removes one. account code CODE answers a login that asks for a code. account approve CODE logs in a browser that shows that code.
 Channel admins: channel limit SECONDS, kick NAME, ban NAME, unban NAME, admin NAME, unadmin NAME, keep DAYS HOURS or keep off, private makes it invite-only, public makes it public; each can end with in CHANNEL. channel welcome TEXT or welcome off sets the chosen channel's welcome message.
@@ -533,6 +557,7 @@ pub fn parse(line: &str, ctx: &Context) -> Input {
             let (sub, args) = split_word(rest);
             match sub.as_str() {
                 "reply" | "original" | "react" => return history_item(&sub, args),
+                "emoji" => return Input::Say(emoji_lines(args)),
                 "clear" | "keep" | "show" => ("history", sub, args),
                 // history NAME shows that conversation's.
                 _ => ("history", "show".to_string(), rest),
@@ -1852,6 +1877,10 @@ mod tests {
             Input::React { item: Pick::Number(2), emoji } if emoji == "👍"
         ));
         assert!(matches!(run("history react 2", None), Input::Say(_)));
+        assert!(matches!(
+            run("history emoji thumbs up", None),
+            Input::Say(text) if text.contains("👍 thumbs up (:+1:") || text.contains("👍 thumbs up (:thumbsup:")
+        ));
         // No number, no text, or a number that is none: told how.
         for line in [
             "history reply",

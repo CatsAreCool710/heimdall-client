@@ -2056,6 +2056,8 @@ pub(crate) fn on_event(
         Event::OwnProfile { display_name } => state.lock().display_name = display_name,
         // Set by programs that use the engine, not here.
         Event::OwnBot { .. } => {}
+        // Said as it comes already; a terminal has no notifications.
+        Event::Notify { .. } => {}
         Event::Audience {
             conversation,
             hearers,

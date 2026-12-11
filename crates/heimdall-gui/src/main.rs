@@ -23,7 +23,11 @@ use heimdall_core::links;
 use heimdall_core::logs;
 use heimdall_core::sounds;
 mod account;
+#[cfg(any(windows, target_os = "linux"))]
+mod autostart;
+mod compose;
 mod global_key;
+mod notifications;
 #[cfg(target_os = "linux")]
 mod portal_key;
 mod scripting;
@@ -490,6 +494,10 @@ struct App {
     /// Incoming messages are read out, unless a conversation says
     /// otherwise.
     read_messages: bool,
+    /// Show desktop notifications while the window is not in front.
+    notifications: bool,
+    /// The window is the one in front.
+    active: bool,
     /// Say who can hear as a turn starts.
     say_listeners: bool,
     /// Talking goes to the conversation last heard from.
@@ -1473,6 +1481,11 @@ impl App {
                 settings::audience_dialog(app, conversation, hearers, online, strangers)
             }),
             Event::Warning(text) => account::soon(move |app| settings::warning_box(app, &text)),
+            Event::Notify { title, body } => {
+                if self.notifications && !self.active {
+                    notifications::show(&title, &body);
+                }
+            }
             Event::Admin {
                 signups,
                 pending,
@@ -1920,6 +1933,11 @@ impl App {
         self.speech.enabled = true;
         self.speech.say(text);
         self.speech.enabled = on;
+    }
+
+    fn set_notifications(&mut self, on: bool) {
+        self.notifications = on;
+        self.keep_bool("notifications", on);
     }
 
     fn set_read_messages(&mut self, on: bool) {
@@ -2711,7 +2729,7 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
             } else {
                 "Message"
             };
-            if let Some(text) = ask(&frame, &question, title) {
+            if let Some(text) = compose::message(&frame, &question, title) {
                 app.borrow().send(Command::SendMessage {
                     to,
                     text,
@@ -2997,14 +3015,14 @@ fn history_command(app: &Shared, frame: &Frame, id: i32) {
                     }
                 })
                 .collect();
-            rows.push("Something else...".into());
+            rows.push("Find another emoji...".into());
             let Some(i) = choose(frame, "React with:", "React", &rows, 0) else {
                 return;
             };
             let emoji = match REACTIONS.get(i) {
                 Some((emoji, _)) => emoji.to_string(),
-                None => match ask(frame, "An emoji or a short word:", "React") {
-                    Some(text) => text.trim().to_string(),
+                None => match compose::pick(frame) {
+                    Some(text) => text,
                     None => return,
                 },
             };
@@ -4418,6 +4436,7 @@ fn main() {
         // Make heimdall:// links (logins, invitations, channels) open this
         // app. Harmless if it fails.
         let _ = links::register_scheme();
+        notifications::register();
 
         let config = settings();
         // Logging everything is for one session: normal again now.
@@ -4454,6 +4473,7 @@ fn main() {
         status_bar.set_status_widths(&[-3, -2]);
         frame.set_status_text("Not logged in", 0);
         let read_messages = config.read_bool("read_messages", true);
+        let notifications = config.read_bool("notifications", true);
         let say_listeners = config.read_bool("say_listeners", true);
         let reply_mode = config.read_bool("reply_mode", false);
         let tray_settings = TraySettings {
@@ -4724,6 +4744,8 @@ fn main() {
             last_unread: None,
             solo_on: None,
             read_messages,
+            notifications,
+            active: true,
             say_listeners,
             reply_mode,
             last_heard: None,
@@ -5006,10 +5028,14 @@ fn main() {
         {
             let app = app.clone();
             frame.on_activate(move |event| {
-                if let WindowEventData::Activate(data) = &event
-                    && !data.is_active()
-                {
-                    with_app(&app, |a| a.stop_talking_because("the window lost focus."));
+                if let WindowEventData::Activate(data) = &event {
+                    let active = data.is_active();
+                    with_app(&app, move |a| {
+                        a.active = active;
+                        if !active {
+                            a.stop_talking_because("the window lost focus.");
+                        }
+                    });
                 }
                 event.skip(true);
             });

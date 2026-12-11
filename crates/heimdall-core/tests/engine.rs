@@ -2958,7 +2958,7 @@ async fn reactions_reach_the_sender_and_can_be_taken_back() {
 
     kim.send(Command::SendMessage {
         to: to_sam.clone(),
-        text: "on my way".into(),
+        text: "on my way :smile:".into(),
         reply_to: None,
     });
     let Event::Item { item, .. } = sam
@@ -2967,12 +2967,20 @@ async fn reactions_reach_the_sender_and_can_be_taken_back() {
     else {
         unreachable!()
     };
+    // A desktop notification is offered, with the short code an emoji.
+    sam.wait(|e| {
+        *e == Event::Notify {
+            title: "Kim".into(),
+            body: "on my way 😄".into(),
+        }
+    })
+    .await;
 
     // Sam reacts; Kim hears it, and Kim's item carries it.
     sam.send(Command::React {
         conversation: to_kim.clone(),
         id: item.id,
-        emoji: "👍".into(),
+        emoji: ":thumbsup:".into(),
         on: true,
     });
     let Event::Item { item: own, .. } = sam
@@ -2983,7 +2991,9 @@ async fn reactions_reach_the_sender_and_can_be_taken_back() {
     };
     assert!(own.reactions[0].own);
     assert_eq!(own.reactions[0].name, "You");
-    kim.wait_say("Sam reacted 👍 to your message: on my way")
+    kim.wait_say("Sam reacted 👍 to your message: on my way 😄")
+        .await;
+    kim.wait(|e| matches!(e, Event::Notify { title, .. } if title == "Sam reacted 👍"))
         .await;
     let Event::Item { item: theirs, .. } = kim
         .wait(|e| matches!(e, Event::Item { item, .. } if !item.reactions.is_empty()))
@@ -2993,7 +3003,9 @@ async fn reactions_reach_the_sender_and_can_be_taken_back() {
     };
     assert_eq!(theirs.reactions[0].from, "sam@example.org");
     assert!(
-        theirs.line().ends_with("on my way. Reactions: 👍 from Sam"),
+        theirs
+            .line()
+            .ends_with("on my way 😄. Reactions: 👍 from Sam"),
         "{}",
         theirs.line()
     );

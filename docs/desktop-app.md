@@ -174,7 +174,20 @@ plays incoming turns. In File, Settings, Window:
 - "Start in the notification area when the login is saved": Heimdall
   logs in by itself and stays out of the way.
 
-All are off at first. Going there says so. To bring the window back,
+All are off at first. Going there says so.
+
+"Start Heimdall when I log in", on the same page, starts it at login,
+off at first; with the login saved and starting in the notification
+area on too, it is there and logged in without a window. On Windows it
+is the usual startup entry, so Settings, Apps, Startup and Task Manager
+list it too, and switching it off there is the same. The installer
+offers it on a first install. On Linux it is an autostart file,
+`~/.config/autostart/Heimdall.desktop`, that GNOME, KDE, Xfce, Cinnamon,
+MATE and LXQt run at login; it starts the program where it is now, so
+move Heimdall to where it will stay (such as `~/.local/bin`) before
+turning it on. A window manager without autostart, such as i3 or sway,
+needs `exec heimdall` (or the full path) in its own configuration
+instead. To bring the window back,
 start Heimdall again (from the Start menu or a shortcut), or use its
 icon's menu: Show Heimdall, Talk or stop talking, and Quit. On Windows,
 Windows+B moves to the notification area; Enter on Heimdall's icon shows
@@ -206,8 +219,8 @@ turn), Go to the original (a reply), React, Reply by talking, Delete from this
 computer, Delete for everyone (your own items, or any item for a
 channel's admins) and Clear this conversation's history.
 
-React offers common emoji, each with what it means, and Something else
-for any emoji or short word; one you already gave says so, and choosing
+React offers common emoji, each with what it means, and Find another
+emoji, which finds one by name, as in [writing messages](#messages-and-nudges); one you already gave says so, and choosing
 it takes it back. Reactions read at the end of the item, such as
 "Reactions: 👍 from Sam and You", and a reaction to your own message is
 said as it comes. They are sealed like messages: the server does not
@@ -241,6 +254,16 @@ from any other message.
 
 - **Ctrl+M** (Talk, Write a message) writes a message to the selected
   conversation. Messages are at most 2,000 characters on one line.
+  Emoji... (Alt+E) beside Send asks for a word, such as heart or thumbs,
+  lists the emoji whose names have it, each read with its name, and puts
+  the chosen one where the cursor was. Short codes work too, in messages
+  and reactions, from any Heimdall app: `:thumbsup:` is sent as 👍.
+- While Heimdall's window is not in front, a message, a reaction to
+  yours, a nudge, a contact request or an invitation also shows as a
+  desktop notification: a Windows notification, or one from the Linux
+  desktop's notification service. None come for a muted conversation,
+  nor while your status is busy. File, Settings, Notifications turns
+  them off.
 - An incoming message plays a sound and is read out, as in "Kim in
   Testers: on my way", and is written in the activity log and the
   history. The conversation list counts it as unread until you select
@@ -451,11 +474,12 @@ the Account dialog.
 | Audio | Microphone and Speakers, each "The system's default" or one by name; "Deafen"; "Noise suppression": off (at first), low, medium or high; "While you talk, other conversations' voices": play as usual, play quieter (at first) or silent; "Hear yourself when you talk from another device of your account", off at first. See [audio on this computer](settings.md#audio-on-this-computer). They hold for every Heimdall app on this computer, and change at once. |
 | Sounds | The sound pack, and each sound to play, turn on or off, or change. See [the Sounds page](#the-sounds-page). |
 | Speech | "Speak announcements through the screen reader"; "Read messages out as they come". |
+| Notifications | "Show desktop notifications when Heimdall is not in front", on at first. See [messages and nudges](#messages-and-nudges). |
 | History | Most messages per conversation (10,000 at first), most voice turns per conversation (1,000), most space in all (200 megabytes); Clear all history. |
 | Scripting | "Let scripts and other programs control Heimdall". See [scripting](scripting.md). |
 | Diagnostics | The diagnostic log: off, normal, detailed, or "Everything (trace), until Heimdall next starts"; Open the log folder. |
 | Lists | Sort the conversation lists on this computer: as your account says, or an order of its own. |
-| Window | Closing, minimising or starting puts Heimdall in [the notification area](#the-notification-area). Windows and Linux. |
+| Window | Closing, minimising or starting puts Heimdall in [the notification area](#the-notification-area); "Start Heimdall when I log in". Windows and Linux. |
 
 ### The Sounds page
 

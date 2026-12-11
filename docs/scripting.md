@@ -90,6 +90,12 @@ when any of this changes, and on connecting, to know where talking goes:
 that conversation as this computer numbers it, taken from an `Item` or
 `History` event; an item's `reply` field says what it answers in turn.
 
+A `Notify` event, with a `title` and a `body`, comes for what would make
+a desktop notification: a message, a reaction to your own, a nudge, a
+contact request or an invitation, never for a muted conversation nor
+while busy. Messages and reactions sent turn short codes such as
+`:thumbsup:` into emoji.
+
 The full list of commands and events is the `Command` and `Event` types
 in `crates/heimdall-core/src/engine.rs`. They are still changing as
 Heimdall develops: do not rely on them staying the same between versions.

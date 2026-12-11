@@ -9,6 +9,7 @@ pub mod audio_settings;
 pub mod commands;
 pub mod control;
 pub mod crash;
+pub mod emoji;
 pub mod engine;
 pub mod history;
 pub mod links;
