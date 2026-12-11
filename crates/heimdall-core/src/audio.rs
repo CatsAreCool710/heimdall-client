@@ -28,14 +28,15 @@ pub enum Codec {
     /// Opus, for every quality but the lowest.
     #[default]
     Opus,
-    /// Codec2 at 3,200 bit/s, 8 kHz, for [`Quality::VeryLow`].
+    /// Codec2 at 1,600 bit/s, 8 kHz, for [`Quality::UltraLow`].
+    #[serde(rename = "codec2_1600")]
     Codec2,
 }
 
 /// What a quality is encoded with.
 pub fn codec_of(quality: Quality) -> Codec {
     match quality {
-        Quality::VeryLow => Codec::Codec2,
+        Quality::UltraLow => Codec::Codec2,
         _ => Codec::Opus,
     }
 }
@@ -45,29 +46,34 @@ pub fn codec_of(quality: Quality) -> Codec {
 /// leaks words even when encrypted.
 fn bitrate(quality: Quality) -> u32 {
     match quality {
-        Quality::VeryLow | Quality::Low => 12_000,
+        Quality::UltraLow | Quality::VeryLow => 8_000,
+        Quality::Low => 12_000,
+        Quality::Medium => 16_000,
         Quality::Standard => 24_000,
         Quality::High => 48_000,
     }
 }
 
-/// Samples at 48 kHz in each packet: 60 ms at low quality and below, a
-/// third as many packets, as their headers cost about as much as the
-/// voice in them; 20 ms otherwise.
+/// Samples at 48 kHz in each packet. Every packet carries some 107
+/// bytes besides the voice (sealing, and the network's headers), so
+/// the less voice a packet holds, the longer it is made: 120 ms at
+/// ultra low, 60 at very low and low, 40 at medium, 20 above.
 fn packet_samples(quality: Quality) -> usize {
     match quality {
+        Quality::UltraLow => FRAME_SAMPLES * 6,
         Quality::VeryLow | Quality::Low => FRAME_SAMPLES * 3,
+        Quality::Medium => FRAME_SAMPLES * 2,
         Quality::Standard | Quality::High => FRAME_SAMPLES,
     }
 }
 
-/// Codec2's rate, mode and frames: 3,200 bit/s, 20 ms frames of 8 bytes,
-/// three to a packet. Each packet also carries the one before's frames,
+/// Codec2's rate, mode and frames: 1,600 bit/s, 40 ms frames of 8 bytes,
+/// three to a packet of 120 ms. Each packet also carries the one before's frames,
 /// so one packet lost is played from the next: Codec2 has no loss
 /// concealment of its own, and this costs 24 bytes a packet.
 const CODEC2_RATE: u32 = 8_000;
-const CODEC2_MODE: codec2::Codec2Mode = codec2::Codec2Mode::MODE_3200;
-const CODEC2_FRAME_SAMPLES: usize = 160;
+const CODEC2_MODE: codec2::Codec2Mode = codec2::Codec2Mode::MODE_1600;
+const CODEC2_FRAME_SAMPLES: usize = 320;
 const CODEC2_FRAME_BYTES: usize = 8;
 const CODEC2_FRAMES: usize = 3;
 const CODEC2_PACKET_BYTES: usize = CODEC2_FRAME_BYTES * CODEC2_FRAMES;
@@ -91,14 +97,16 @@ const MOST_PREBUFFER_MS: u32 = 800;
 /// How much the wait shrinks after a smooth turn.
 const PREBUFFER_STEP_MS: u32 = 20;
 
-/// How long a packet plays: an Opus packet says, 20 or 60 ms; Codec2's
-/// are always 60.
+/// How long a packet plays: an Opus packet says, 20 to 60 ms; Codec2's
+/// are always 120.
 pub fn packet_duration(codec: Codec, packet: &[u8]) -> std::time::Duration {
     let samples = match codec {
         Codec::Opus => opusic_c::utils::get_nb_samples(packet, SampleRate::Hz48000)
             .unwrap_or(FRAME_SAMPLES)
             .min(MAX_PACKET_SAMPLES),
-        Codec::Codec2 => FRAME_SAMPLES * CODEC2_FRAMES,
+        Codec::Codec2 => {
+            CODEC2_FRAME_SAMPLES * CODEC2_FRAMES * (SAMPLE_RATE / CODEC2_RATE) as usize
+        }
     };
     std::time::Duration::from_micros(samples as u64 * 1_000_000 / u64::from(SAMPLE_RATE))
 }
@@ -538,10 +546,16 @@ where
 fn new_opus_encoder(quality: Quality) -> Encoder {
     let mut enc =
         Encoder::new(Channels::Mono, SampleRate::Hz48000, Application::Voip).expect("opus encoder");
-    if quality == Quality::High {
-        // All of what was heard, to 20 kHz.
-        enc.set_bandwidth(opusic_c::Bandwidth::Full)
-            .expect("set bandwidth");
+    // Very low keeps to the telephone's band, to 4 kHz, so its few bits
+    // go to the voice; medium to 8 kHz; high to all that was heard, 20.
+    let band = match quality {
+        Quality::VeryLow => Some(opusic_c::Bandwidth::Narrow),
+        Quality::Medium => Some(opusic_c::Bandwidth::Wide),
+        Quality::High => Some(opusic_c::Bandwidth::Full),
+        _ => None,
+    };
+    if let Some(band) = band {
+        enc.set_bandwidth(band).expect("set bandwidth");
     }
     enc.set_bitrate(Bitrate::Value(bitrate(quality)))
         .expect("set bitrate");
@@ -2214,7 +2228,7 @@ mod tests {
     #[test]
     fn mic_encoder_makes_whole_constant_bitrate_frames() {
         // 50 ms at 16 kHz: two whole 20 ms frames, and 10 ms left over.
-        let mut encoder = MicEncoder::new(16_000);
+        let mut encoder = MicEncoder::with_quality(16_000, Quality::Standard);
         let tone: Vec<f32> = (0..800).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
         let mut frames = encoder.push(&tone);
         let rest = encoder.flush();
@@ -2554,17 +2568,48 @@ mod tests {
     }
 
     #[test]
-    fn very_low_quality_is_codec2_and_a_lost_packet_plays_from_the_next() {
+    fn each_quality_costs_what_its_choice_says() {
+        // Besides the voice, each packet carries the app's header (kind
+        // and number, 5 bytes), its sealing, and the network's: IPv4 20,
+        // UDP 8, QUIC's short header 11 and tag 16, the datagram's frame 3.
+        const NETWORK: usize = 20 + 8 + 11 + 16 + 3;
+        const BESIDES: usize = 5 + heimdall_e2ee::AUDIO_SEAL_BYTES + NETWORK;
+        let tone: Vec<f32> = (0..SAMPLE_RATE as usize * 3)
+            .map(|i| (i as f32 / 48_000.0 * 300.0 * std::f32::consts::TAU).sin() * 0.4)
+            .collect();
+        let mut costs = Vec::new();
+        for quality in Quality::ALL {
+            let mut packets = MicEncoder::with_quality(SAMPLE_RATE, quality).push(&tone);
+            let voice = packets.pop().unwrap().len();
+            assert!(
+                packets[1..].iter().all(|p| p.len() == voice),
+                "{quality:?}: constant"
+            );
+            let codec = codec_of(quality);
+            let each = packet_duration(codec, &packets[1]).as_secs_f64();
+            let kbits = ((voice + BESIDES) * 8) as f64 / each / 1000.0;
+            let said = format!("about {} kbit/s", kbits.round());
+            assert!(
+                crate::audio_settings::quality_words(quality).contains(&said),
+                "{quality:?}: {said}"
+            );
+            costs.push(kbits);
+        }
+        assert!(costs.is_sorted(), "{costs:?}");
+    }
+
+    #[test]
+    fn ultra_low_quality_is_codec2_and_a_lost_packet_plays_from_the_next() {
         let tone: Vec<f32> = (0..SAMPLE_RATE as usize)
             .map(|i| (i as f32 / 48_000.0 * 300.0 * std::f32::consts::TAU).sin() * 0.4)
             .collect();
-        let mut encoder = MicEncoder::with_quality(SAMPLE_RATE, Quality::VeryLow);
+        let mut encoder = MicEncoder::with_quality(SAMPLE_RATE, Quality::UltraLow);
         let mut packets = encoder.push(&tone);
         packets.extend(encoder.flush());
-        // 60 ms each: about 17 in a second, the first with no packet
+        // 120 ms each: about 9 in a second, the first with no packet
         // before it, the rest carrying the one before too.
         assert!(
-            (16..=18).contains(&packets.len()),
+            (8..=10).contains(&packets.len()),
             "{} packets",
             packets.len()
         );
@@ -2580,10 +2625,10 @@ mod tests {
         );
         assert_eq!(
             packet_duration(Codec::Codec2, &packets[3]),
-            std::time::Duration::from_millis(60)
+            std::time::Duration::from_millis(120)
         );
 
-        // Decoded at Codec2's own rate, so no resampling: 480 samples a
+        // Decoded at Codec2's own rate, so no resampling: 960 samples a
         // packet, and packet 5 lost is played from packet 6's copy.
         const PACKET: usize = CODEC2_FRAME_SAMPLES * CODEC2_FRAMES;
         let loudness = |s: &[f32]| s.iter().map(|x| x * x).sum::<f32>() / s.len() as f32;
@@ -2814,7 +2859,7 @@ mod tests {
         use crate::audio_settings::NoiseSuppression;
         // 50 ms at 48 kHz, and the 10 ms RNNoise holds back: 60 ms, so
         // three 20 ms frames.
-        let mut encoder = MicEncoder::new(SAMPLE_RATE);
+        let mut encoder = MicEncoder::with_quality(SAMPLE_RATE, Quality::Standard);
         encoder.denoiser = Denoiser::new(NoiseSuppression::Medium);
         let tone: Vec<f32> = (0..2_400).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
         let mut frames = encoder.push(&tone);

@@ -522,7 +522,7 @@ fn aad(room: &str, uid: &str, column: &str) -> Vec<u8> {
 fn codec_name(codec: crate::audio::Codec) -> &'static str {
     match codec {
         crate::audio::Codec::Opus => "opus",
-        crate::audio::Codec::Codec2 => "codec2",
+        crate::audio::Codec::Codec2 => "codec2_1600",
     }
 }
 
@@ -1041,7 +1041,7 @@ impl History {
         .ok()
         .flatten();
         match name.as_deref() {
-            Some("codec2") => crate::audio::Codec::Codec2,
+            Some("codec2_1600") => crate::audio::Codec::Codec2,
             _ => crate::audio::Codec::Opus,
         }
     }

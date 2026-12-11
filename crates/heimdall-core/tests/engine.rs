@@ -599,16 +599,17 @@ async fn channel_admins_take_over_set_limits_and_ban() {
     kim.send(Command::TalkStop);
     sam.wait_say("Kim done").await;
 
-    // A quality rule: everyone sends at very low there, so the turn's
+    // A quality rule: everyone sends at ultra low there, so the turn's
     // signed note says Codec2 and Sam's speakers decode it so.
     kim.send(moderate(Moderate::Quality(Some(QualityRange {
-        lowest: VoiceQuality::VeryLow,
-        highest: VoiceQuality::VeryLow,
+        lowest: VoiceQuality::UltraLow,
+        highest: VoiceQuality::UltraLow,
     }))));
-    sam.wait_say("Voice in General is now sent at very low quality only")
+    sam.wait_say("Voice in General is now sent at ultra low quality only")
         .await;
     sam.send(moderate(Moderate::Show));
-    sam.wait_say("Voice is sent at very low quality only").await;
+    sam.wait_say("Voice is sent at ultra low quality only")
+        .await;
     kim.send(Command::TalkStart(general.clone()));
     sam.wait_say("Kim talking in General").await;
     kim.send(Command::TalkStop);

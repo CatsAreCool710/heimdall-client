@@ -1359,7 +1359,7 @@ fn moderate(what: &str, arg: &str) -> Result<Moderate, String> {
 fn channel_quality(arg: &str) -> Result<Moderate, String> {
     use heimdall_proto::moderation::{QualityRange, VoiceQuality};
     let wrong = || {
-        "Type channel quality followed by the lowest and highest quality allowed, from very-low, low, standard and high, or one of them alone, or any.".to_string()
+        "Type channel quality followed by the lowest and highest quality allowed, from ultra-low, very-low, low, medium, standard and high, or one of them alone, or any.".to_string()
     };
     let words: Vec<&str> = arg.split_whitespace().filter(|w| *w != "to").collect();
     let quality = |w: &str| VoiceQuality::named(w).ok_or_else(wrong);

@@ -5736,7 +5736,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
 
     /// How our last turn went out, with automatic quality: on a
     /// connection that did not keep up, turns go one step lower, down to
-    /// very low; after [`SMOOTH_TURNS_TO_RISE`] smooth ones, a step back
+    /// ultra low; after [`SMOOTH_TURNS_TO_RISE`] smooth ones, a step back
     /// up, to standard at most. Said when it changes.
     fn connection_judged(&mut self, poor: bool) {
         use crate::audio_settings::QualityChoice;

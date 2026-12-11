@@ -144,8 +144,8 @@ pub const SETTINGS: &[Setting] = &[
     },
     Setting {
         name: "quality",
-        about: "How clearly your voice is sent, and so how much data it takes: very low is about 9 kbit/s and robotic, low 19, standard 46, high 70. Auto is standard, a step lower by itself while your connection cannot keep up.",
-        values: "auto, very-low, low, standard or high",
+        about: "How clearly your voice is sent, and so how much data it takes: ultra low is about 10 kbit/s and robotic, very low 22, low 26, medium 37, standard 67, high 91. Auto is standard, a step lower by itself while your connection cannot keep up.",
+        values: "auto, ultra-low, very-low, low, medium, standard or high",
         account: false,
     },
     Setting {

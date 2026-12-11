@@ -143,21 +143,25 @@ pub use heimdall_proto::moderation::VoiceQuality as Quality;
 #[serde(rename_all = "snake_case")]
 pub enum QualityChoice {
     /// Standard at first; on a connection that could not keep up, a step
-    /// lower, down to very low, and back up once turns go smoothly. Never
+    /// lower, down to ultra low, and back up once turns go smoothly. Never
     /// above standard: high is only ever chosen.
     #[default]
     Auto,
+    UltraLow,
     VeryLow,
     Low,
+    Medium,
     Standard,
     High,
 }
 
 impl QualityChoice {
-    pub const ALL: [QualityChoice; 5] = [
+    pub const ALL: [QualityChoice; 7] = [
         QualityChoice::Auto,
+        QualityChoice::UltraLow,
         QualityChoice::VeryLow,
         QualityChoice::Low,
+        QualityChoice::Medium,
         QualityChoice::Standard,
         QualityChoice::High,
     ];
@@ -169,8 +173,10 @@ impl QualityChoice {
     pub fn fixed(self) -> Option<Quality> {
         match self {
             QualityChoice::Auto => None,
+            QualityChoice::UltraLow => Some(Quality::UltraLow),
             QualityChoice::VeryLow => Some(Quality::VeryLow),
             QualityChoice::Low => Some(Quality::Low),
+            QualityChoice::Medium => Some(Quality::Medium),
             QualityChoice::Standard => Some(Quality::Standard),
             QualityChoice::High => Some(Quality::High),
         }
@@ -204,10 +210,12 @@ impl QualityChoice {
 /// headers and all.
 pub fn quality_words(quality: Quality) -> &'static str {
     match quality {
-        Quality::VeryLow => "Very low: about 9 kbit/s, robotic, for the worst connections",
-        Quality::Low => "Low: about 19 kbit/s, a little less clear",
-        Quality::Standard => "Standard: about 46 kbit/s",
-        Quality::High => "High: about 70 kbit/s, full band, clearest",
+        Quality::UltraLow => "Ultra low: about 10 kbit/s, robotic, for the worst connections",
+        Quality::VeryLow => "Very low: about 22 kbit/s, telephone sound",
+        Quality::Low => "Low: about 26 kbit/s, a little less clear",
+        Quality::Medium => "Medium: about 37 kbit/s",
+        Quality::Standard => "Standard: about 67 kbit/s",
+        Quality::High => "High: about 91 kbit/s, full band, clearest",
     }
 }
 

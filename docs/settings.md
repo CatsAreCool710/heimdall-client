@@ -73,7 +73,7 @@ Enter on one puts `settings set NAME ` on the command line.
 | `while-talking` | this computer | `play`, `quieter` or `silent` |
 | `hear-yourself` | this computer | `on` or `off` |
 | `sync-volumes` | this computer | `on` or `off` |
-| `quality` | this computer | `auto`, `very-low`, `low`, `standard` or `high` |
+| `quality` | this computer | `auto`, `ultra-low`, `very-low`, `low`, `medium`, `standard` or `high` |
 | `sounds` | this computer | a pack's name, or `built-in` |
 | `history-messages` | this computer | a number |
 | `history-turns` | this computer | a number |
@@ -221,21 +221,31 @@ Your voice goes as constant-size packets, so their sizes say nothing of
 what you say. How clearly it goes (Settings, Audio, "Quality my voice is
 sent at", or `settings set quality`) is auto (below) or one of:
 
-- **Very low**: Codec2 at 3,200 bit/s, a packet every 60 ms, about
-  9 kbit/s with the packets' own headers. Robotic, but clear enough, for
-  the worst connections.
-- **Low**: Opus at 12 kbit/s, a packet every 60 ms, about 19 kbit/s in
-  all. Others hear you 40 ms later, a little less clear.
+- **Ultra low**: Codec2 at 1,600 bit/s, a packet every 120 ms, about
+  10 kbit/s with what each packet carries besides. Robotic, but clear
+  enough, for the worst connections. Others hear you 100 ms later.
+- **Very low**: Opus at 8 kbit/s, to the telephone's band, a packet every
+  60 ms, about 22 kbit/s in all. Others hear you 40 ms later.
+- **Low**: Opus at 12 kbit/s, a packet every 60 ms, about 26 kbit/s in
+  all, a little less clear than standard.
+- **Medium**: Opus at 16 kbit/s, a packet every 40 ms, about 37 kbit/s in
+  all.
 - **Standard**: Opus at 24 kbit/s, a packet every 20 ms, about
-  46 kbit/s in all.
+  67 kbit/s in all.
 - **High**: Opus at 48 kbit/s, full band, a packet every 20 ms, about
-  70 kbit/s in all. It needs a microphone that records at 44.1 or 48 kHz;
+  91 kbit/s in all. It needs a microphone that records at 44.1 or 48 kHz;
   from a slower one your voice goes at standard.
+
+Each packet carries some 107 bytes besides the voice: its sealing (up to
+44 bytes), its number, and the network's own headers (over QUIC and
+IPv4). That is why the lower qualities send fewer, longer packets, and
+why the figures are not much smaller than the voice's own bitrates
+suggest.
 
 It is how this computer sends: what you hear is as each talker sends it.
 **Auto**, at first, sends at standard, and a turn goes one step lower
 when your connection could not keep up with the last (packets lost, a
-long round trip, or sending falling behind), down to very low; it comes
+long round trip, or sending falling behind), down to ultra low; it comes
 back up a step after three smooth turns, to standard at most. High is
 only ever chosen, as it takes the most data. A channel's admins may set the lowest
 and highest quality members send at there (`channel quality`, or the
