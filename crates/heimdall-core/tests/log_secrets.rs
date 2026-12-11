@@ -277,13 +277,6 @@ async fn nothing_secret_is_logged_even_at_trace() {
             "a file key statement is in {log}"
         );
     }
-    // At info the server names no account.
-    for line in server_log.lines().filter(|l| l.contains(" INFO ")) {
-        for name in ["Kim", "kim", "Sam@", "sam@"] {
-            assert!(
-                !line.contains(name),
-                "an info line of the server names an account: {line}"
-            );
-        }
-    }
+    // Which server lines name an account depends on its level, not on
+    // what is secret: the server's own tests check that info names none.
 }

@@ -231,14 +231,14 @@ you built has them in `target\release`.
 
 ## Files from an earlier version
 
-When an update changes the layout of the history file, Heimdall first
-keeps a copy of it beside it, in the `keys` folder of the data folder,
-named like the history file (your address, then `.db.history`) with
-`.before-` and a number at the end. Only
-the newest copy is kept. It is encrypted like the history itself. If the
-update goes wrong, close Heimdall, put the copy in the place of the
-history file (remove the ending), and start the version you had before.
-Logging out deletes the copies with the history.
+When an update changes the layout of the key store or the history file,
+Heimdall first keeps a copy of it beside it, in the `keys` folder of the
+data folder. The copy is named like the file (your address, then `.db`
+for the keys or `.db.history` for the history) with `.before-` and a
+number at the end. Only the newest copy of each is kept, encrypted like
+the file itself. If the update goes wrong, close Heimdall, put each copy
+in the place of its file (remove the ending), and start the version you
+had before. Logging out deletes the copies with the files.
 
 The key and history files are encrypted with SQLCipher. Files made by an
 earlier version from before that cannot be opened: delete the
