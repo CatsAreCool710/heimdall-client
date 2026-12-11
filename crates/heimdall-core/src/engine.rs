@@ -487,8 +487,9 @@ pub enum Command {
     /// stopped (false).
     VoiceHeard(bool),
     /// From the microphone: this device could not keep up with the
-    /// microphone's own processing, which is off for the rest of the turn.
-    MicTooSlow,
+    /// microphone's own processing; true when that is off for the rest of
+    /// the turn.
+    MicTooSlow(bool),
     /// The microphone and speakers to use, by name from
     /// [`crate::audio::input_devices`] and
     /// [`crate::audio::output_devices`]; `None` for the default. They
@@ -2214,7 +2215,7 @@ fn offline_command<S: Speaker>(
         // Nothing is on, and nothing is asked of the server.
         Command::TalkStop
         | Command::VoiceHeard(_)
-        | Command::MicTooSlow
+        | Command::MicTooSlow(_)
         | Command::StopPlaying
         | Command::History(_)
         | Command::MarkHeard { .. }
@@ -6689,12 +6690,14 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 Vec::new()
             }
             Command::VoiceHeard(speaking) => self.voice_heard(speaking),
-            Command::MicTooSlow => {
+            Command::MicTooSlow(turned_off) => {
                 if !self.told_too_slow {
                     self.told_too_slow = true;
-                    self.emit(Event::Warning(
-                        "This device could not keep up with echo cancellation, automatic gain and noise suppression, so they were off for the rest of that turn. Turn some off in the audio settings if it happens again.".into(),
-                    ));
+                    self.emit(Event::Warning(if turned_off {
+                        "This device could not keep up with echo cancellation, automatic gain and noise suppression, so they were off for the rest of that turn. Turn some off in the audio settings if it happens again.".into()
+                    } else {
+                        "This device cannot keep up with echo cancellation, automatic gain and noise suppression: your voice may reach others late. Turn some off in the audio settings.".into()
+                    }));
                 }
                 Vec::new()
             }
@@ -7862,7 +7865,7 @@ impl OptionalMic {
         mic.on_news(move |news| {
             let _ = voice.send(match news {
                 crate::audio::MicNews::Speaking(on) => Command::VoiceHeard(on),
-                crate::audio::MicNews::TooSlow => Command::MicTooSlow,
+                crate::audio::MicNews::TooSlow { turned_off } => Command::MicTooSlow(turned_off),
             });
         });
     }

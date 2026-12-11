@@ -95,6 +95,12 @@ pub const SETTINGS: &[Setting] = &[
         account: false,
     },
     Setting {
+        name: "when-too-slow",
+        about: "When this device cannot keep up with echo cancellation, automatic gain and noise suppression, which would make your voice ever later: turn them off for that turn and say so, keep them and warn, or keep them and say nothing.",
+        values: "turn-off, warn or nothing",
+        account: false,
+    },
+    Setting {
         name: "vox",
         about: "Hands-free: your turn starts when you speak and ends once you stop. While on, the microphone listens on this computer; nothing is sent until you speak.",
         values: "on or off",
@@ -326,6 +332,7 @@ impl Values {
             "duplex" => crate::audio_settings::get().duplex.name().into(),
             "replay-speed" => crate::audio_settings::get().replay_speed.to_string(),
             "vox" => shown(crate::audio_settings::get().vox).into(),
+            "when-too-slow" => crate::audio_settings::get().when_too_slow.name().into(),
             "vox-sensitivity" => crate::audio_settings::get().vox_sensitivity.name().into(),
             "vox-hang" => crate::audio_settings::get().vox_hang_ms.to_string(),
             "echo-cancellation" => shown(crate::audio_settings::get().echo_cancellation).into(),
@@ -465,6 +472,12 @@ impl Values {
             "vox" => {
                 let on = on_off(value).ok_or_else(bad)?;
                 Change::Engine(Command::SetVox(on))
+            }
+            "when-too-slow" => {
+                let when = crate::audio_settings::WhenTooSlow::named(value).ok_or_else(bad)?;
+                crate::audio_settings::update(|s| s.when_too_slow = when)
+                    .map_err(|e| e.to_string())?;
+                Change::Local(None)
             }
             "vox-sensitivity" => {
                 let level = crate::audio_settings::VoxSensitivity::named(value).ok_or_else(bad)?;

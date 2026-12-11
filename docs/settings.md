@@ -65,6 +65,7 @@ Enter on one puts `settings set NAME ` on the command line.
 | `echo-cancellation` | this computer | `on` or `off` |
 | `auto-gain` | this computer | `on` or `off` |
 | `duplex` | this computer | `full` or `half` |
+| `when-too-slow` | this computer | `turn-off`, `warn` or `nothing` |
 | `vox` | this computer | `on` or `off` |
 | `vox-sensitivity` | this computer | `low`, `medium` or `high` |
 | `vox-hang` | this computer | `500`, `1000`, `1500`, `2000` or `3000` |
@@ -160,6 +161,15 @@ for talking without headphones while others' voices play. Automatic gain
 evens out how loud your voice is sent, for a quiet microphone or a voice
 that comes and goes. Both are WebRTC's, and both are off at first: with
 headphones, or a microphone at a steady distance, you need neither.
+
+Echo cancellation, automatic gain and noise suppression take work. On a
+device too slow or too busy for them, what it falls behind by would make
+your voice reach others ever later through a turn. When that happens
+(Settings, Audio, "When this device cannot keep up", or `settings set
+when-too-slow`), they are turned off for the rest of that turn and you
+are told, at first (`turn-off`); or kept on, and you are told your voice
+may come late (`warn`); or kept on unsaid (`nothing`), only in the log.
+Either way you are told once a session at most.
 
 While you talk, other conversations' voices play quieter at first, so
 speakers do not carry them into your microphone. They can play as usual

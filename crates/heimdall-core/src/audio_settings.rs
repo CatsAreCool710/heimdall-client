@@ -211,6 +211,52 @@ pub fn quality_words(quality: Quality) -> &'static str {
     }
 }
 
+/// What happens when this device cannot keep up with the microphone's own
+/// processing (echo cancellation, automatic gain, noise suppression):
+/// what it falls behind by would make your voice ever later in the turn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WhenTooSlow {
+    /// Off for the rest of that turn, and said once; on again the next.
+    #[default]
+    TurnOff,
+    /// Left on, and said once: your voice may come late.
+    Warn,
+    /// Left on, unsaid; only kept in the log.
+    Nothing,
+}
+
+impl WhenTooSlow {
+    pub const ALL: [WhenTooSlow; 3] = [
+        WhenTooSlow::TurnOff,
+        WhenTooSlow::Warn,
+        WhenTooSlow::Nothing,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            WhenTooSlow::TurnOff => "turn-off",
+            WhenTooSlow::Warn => "warn",
+            WhenTooSlow::Nothing => "nothing",
+        }
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            WhenTooSlow::TurnOff => "Turn them off for that turn, and say so",
+            WhenTooSlow::Warn => "Keep them on, and say your voice may come late",
+            WhenTooSlow::Nothing => "Keep them on, and say nothing",
+        }
+    }
+
+    pub fn named(word: &str) -> Option<Self> {
+        let word = word.trim().replace(' ', "-");
+        Self::ALL
+            .into_iter()
+            .find(|w| w.name().eq_ignore_ascii_case(&word))
+    }
+}
+
 /// How sure VOX must be that it hears speech before it talks for you.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -420,6 +466,10 @@ pub struct AudioSettings {
         skip_serializing_if = "is_default_replay_speed"
     )]
     pub replay_speed: u16,
+    /// What happens when this device cannot keep up with the
+    /// microphone's own processing.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub when_too_slow: WhenTooSlow,
     /// Hands-free: a turn starts when you speak and ends once you stop.
     /// While on, the microphone listens on this computer all the time;
     /// nothing is sent until you speak.
@@ -487,6 +537,7 @@ impl Default for AudioSettings {
             while_talking: WhileTalking::default(),
             duplex: Duplex::default(),
             replay_speed: 100,
+            when_too_slow: WhenTooSlow::default(),
             vox: false,
             vox_sensitivity: VoxSensitivity::default(),
             vox_hang_ms: 1000,

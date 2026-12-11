@@ -9,7 +9,7 @@
 
 use heimdall_core::audio::Tone;
 use heimdall_core::audio_settings::{
-    Duplex, NoiseSuppression, QualityChoice, VoxSensitivity, WhileTalking,
+    Duplex, NoiseSuppression, QualityChoice, VoxSensitivity, WhenTooSlow, WhileTalking,
 };
 use heimdall_core::engine::{self, Command, Hearer};
 use heimdall_core::history::Limits;
@@ -679,6 +679,15 @@ fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> AudioChoices {
         "&Deafen: nobody's voice plays until this is off (Ctrl+Shift+D)",
         now.deafened,
     );
+    let when_too_slow = paged.choice(
+        i,
+        "When this device cannot &keep up with that processing",
+        &WhenTooSlow::ALL.map(WhenTooSlow::describe),
+        WhenTooSlow::ALL
+            .iter()
+            .position(|w| *w == now.when_too_slow)
+            .unwrap_or(0),
+    );
     let vox = paged.check(
         i,
         "&Hands-free (VOX): talk when I speak, with no key (Ctrl+Shift+H)",
@@ -785,6 +794,7 @@ fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> AudioChoices {
         microphone,
         speakers,
         deafen,
+        when_too_slow,
         vox,
         vox_sensitivity,
         vox_hang,
@@ -805,6 +815,7 @@ struct AudioChoices {
     microphone: AudioPage,
     speakers: AudioPage,
     deafen: CheckBox,
+    when_too_slow: Choice,
     vox: CheckBox,
     vox_sensitivity: Choice,
     vox_hang: Choice,
@@ -922,6 +933,11 @@ fn apply_audio(app: &Shared, audio: &AudioChoices) {
                 .copied()
         })
         .unwrap_or(now.replay_speed);
+    next.when_too_slow = audio
+        .when_too_slow
+        .get_selection()
+        .and_then(|n| WhenTooSlow::ALL.get(n as usize).copied())
+        .unwrap_or(now.when_too_slow);
     next.vox_sensitivity = audio
         .vox_sensitivity
         .get_selection()
@@ -948,6 +964,7 @@ fn apply_audio(app: &Shared, audio: &AudioChoices) {
             s.quality = next.quality;
             s.replay_speed = next.replay_speed;
             s.vox_sensitivity = next.vox_sensitivity;
+            s.when_too_slow = next.when_too_slow;
             s.vox_hang_ms = next.vox_hang_ms;
         });
     }

@@ -345,9 +345,10 @@ pub enum MicNews {
     /// VOX heard you start speaking (true), or stop (false).
     Speaking(bool),
     /// This device could not keep up with the microphone's own
-    /// processing (echo cancellation, automatic gain, noise suppression),
-    /// so it is off for the rest of the turn.
-    TooSlow,
+    /// processing (echo cancellation, automatic gain, noise suppression):
+    /// true when it was turned off for the rest of the turn, as
+    /// [`crate::audio_settings::WhenTooSlow`] says.
+    TooSlow { turned_off: bool },
 }
 
 /// Where [`MicNews`] goes.
@@ -743,6 +744,11 @@ impl MicEncoder {
     /// suppression the settings say now.
     pub fn reset(&mut self, quality: Quality) {
         *self = MicEncoder::with_quality(self.input_rate, quality);
+    }
+
+    /// Whether any of the microphone's own processing is on.
+    fn processing(&self) -> bool {
+        self.processor.is_some() || self.denoiser.is_some()
     }
 
     /// Drops the microphone's own processing for the rest of the turn,
@@ -1214,13 +1220,28 @@ fn encoder_thread(
                 let audio = std::time::Duration::from_secs_f64(
                     samples.len() as f64 / f64::from(device_rate),
                 );
-                if pace.took(audio, started.elapsed()) && !lightened {
+                if pace.took(audio, started.elapsed()) && !lightened && encoder.processing() {
+                    use crate::audio_settings::WhenTooSlow;
                     lightened = true;
-                    if encoder.lighten() {
-                        tracing::warn!(
-                            "the device could not keep up: microphone processing off for this turn"
-                        );
-                        tell(MicNews::TooSlow);
+                    match crate::audio_settings::get().when_too_slow {
+                        WhenTooSlow::TurnOff => {
+                            encoder.lighten();
+                            tracing::warn!(
+                                "the device could not keep up: microphone processing off for this turn"
+                            );
+                            tell(MicNews::TooSlow { turned_off: true });
+                        }
+                        WhenTooSlow::Warn => {
+                            tracing::warn!(
+                                "the device could not keep up with the microphone's processing"
+                            );
+                            tell(MicNews::TooSlow { turned_off: false });
+                        }
+                        WhenTooSlow::Nothing => {
+                            tracing::warn!(
+                                "the device could not keep up with the microphone's processing"
+                            );
+                        }
                     }
                 }
                 for frame in frames {
