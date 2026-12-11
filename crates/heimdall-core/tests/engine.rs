@@ -2586,6 +2586,10 @@ async fn joins_and_leaves_are_told_from_the_group() {
     kim.send(Command::TalkStart(Target::Channel("Testers".into())));
     kim.wait_say("To Testers, 1 can hear").await;
     kim.send(Command::TalkStop);
+    // The turn is done once it is kept in the history: until then,
+    // pressing again is refused.
+    kim.wait(|e| matches!(e, Event::Item { item, .. } if item.own))
+        .await;
     // And not, when the setting says not to.
     kim.send(Command::SayListeners(false));
     kim.send(Command::TalkStart(Target::Channel("Testers".into())));
