@@ -2610,6 +2610,7 @@ dependencies = [
  "keyring",
  "libsqlite3-sys",
  "listenfd",
+ "ndk",
  "nnnoiseless",
  "oauth2",
  "openssl",

@@ -7,11 +7,9 @@
 //! calls are typed: [`setup`], [`start_session`], [`Session`]'s methods,
 //! and the callbacks.
 //!
-//! Audio crosses as Opus frames, through the engine's [`Mic`] and
-//! [`Speaker`] traits, which the app implements ([`MicControl`],
-//! [`VoiceOut`]): it records and plays with the system's own audio, and so
-//! sets audio usage, focus, routing and Bluetooth itself. The Opus coding
-//! stays the engine's own ([`VoiceEncoder`], [`VoiceDecoder`]).
+//! Sound is the engine's own, played and recorded through AAudio straight
+//! from Rust, for the least delay the phone gives. The app does what only
+//! it can ([`AudioRouting`]): audio focus, and where voice plays.
 //!
 //! What Rust cannot reach on a phone comes from the app: a credential
 //! store ([`KeySafe`]) and the app's data folder, given to [`setup`]; and on
@@ -19,10 +17,9 @@
 
 use std::sync::Arc;
 
-use heimdall_core::audio::{MicEncoder, StreamDecoder, Tone};
-use heimdall_core::engine::{self, Command, Event, Hidden, Mic, Speaker};
+use heimdall_core::audio::{Capture, Speakers};
+use heimdall_core::engine::{self, Command, Event, Hidden, Mic};
 use heimdall_core::links;
-use parking_lot::Mutex;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 #[cfg(target_os = "android")]
@@ -302,58 +299,173 @@ pub trait EventSink: Send + Sync {
     fn event(&self, json: String);
 }
 
-/// The microphone, as the app runs it. Between `begin_turn` and
-/// `end_turn` it sends encoded frames with [`Session::mic_frame`]; after
-/// `end_turn` it sends what is left and then [`Session::mic_turn_ended`].
-#[uniffi::export(with_foreign)]
-pub trait MicControl: Send + Sync {
-    fn begin_turn(&self);
-    fn end_turn(&self);
+/// Where incoming voice plays.
+#[derive(uniffi::Record, Debug, Clone, Copy, Default)]
+pub struct OutputRoute {
+    /// Play it as a call (voice communication), as the earpiece needs;
+    /// else as media speech, the fastest way, which the screen reader does
+    /// not lower.
+    pub call: bool,
+    /// An output's id from AudioManager, or 0 for the one Android picks.
+    pub device_id: i32,
 }
 
-/// Where incoming voice and the engine's sounds go. Frames are Opus, to be
-/// decoded with a [`VoiceDecoder`] per stream.
+/// What the app does for sound. Called from the engine's sound threads.
 #[uniffi::export(with_foreign)]
-pub trait VoiceOut: Send + Sync {
-    fn voice_started(&self, stream: u32);
-    fn voice_frame(&self, stream: u32, seq: u32, payload: Vec<u8>);
-    fn voice_ended(&self, stream: u32);
-    /// How loud to play a stream from its start, 1.0 as it comes: the
-    /// volume set for that person or channel. Scale the decoded samples.
-    fn voice_gain(&self, stream: u32, gain: f32);
-    /// A sound for something that happened, by its sound pack name, such
-    /// as `incoming_start` or `connection_lost`.
-    fn tone(&self, name: String);
+pub trait AudioRouting: Send + Sync {
+    /// The speakers are about to play (`true`): take audio focus and route
+    /// the sound; or they have stopped (`false`): let them go.
+    fn output_active(&self, active: bool);
+    /// The microphone is about to open, or has closed.
+    fn input_active(&self, active: bool);
+    /// Where to play, asked as the speakers open.
+    fn output_route(&self) -> OutputRoute;
 }
 
-struct MicBridge(Arc<dyn MicControl>);
+/// Gives the engine the app's side of sound. Once, before the first
+/// session; later calls are ignored.
+#[uniffi::export]
+pub fn use_audio_routing(routing: Arc<dyn AudioRouting>) {
+    #[cfg(target_os = "android")]
+    heimdall_core::audio::use_android_audio(Arc::new(RoutingBridge(routing)));
+    #[cfg(not(target_os = "android"))]
+    let _ = routing;
+}
 
-impl Mic for MicBridge {
+#[cfg(target_os = "android")]
+struct RoutingBridge(Arc<dyn AudioRouting>);
+
+#[cfg(target_os = "android")]
+impl heimdall_core::audio::AndroidAudio for RoutingBridge {
+    fn output_active(&self, active: bool) {
+        self.0.output_active(active);
+    }
+    fn input_active(&self, active: bool) {
+        self.0.input_active(active);
+    }
+    fn output_route(&self) -> heimdall_core::audio::OutputRoute {
+        let r = self.0.output_route();
+        heimdall_core::audio::OutputRoute {
+            call: r.call,
+            device_id: r.device_id,
+        }
+    }
+}
+
+/// The phone's microphone, or none: then a turn sends nothing.
+struct PhoneMic {
+    mic: Option<Capture>,
+    packets: UnboundedSender<Vec<u8>>,
+}
+
+impl Mic for PhoneMic {
     fn begin_turn(&self) {
-        self.0.begin_turn();
+        if let Some(m) = &self.mic {
+            m.begin_turn();
+        }
     }
     fn end_turn(&self) {
-        self.0.end_turn();
+        match &self.mic {
+            Some(m) => m.end_turn(),
+            // Nothing to send: the turn ends at once.
+            None => {
+                let _ = self.packets.send(Vec::new());
+            }
+        }
     }
 }
 
-struct VoiceBridge(Arc<dyn VoiceOut>);
+// ---------------------------------------------------------------------------
+// The talk button
+// ---------------------------------------------------------------------------
 
-impl Speaker for VoiceBridge {
-    fn voice_started(&mut self, stream: u32) {
-        self.0.voice_started(stream);
+/// What to do about a press or release of the talk button.
+#[derive(uniffi::Enum, Debug, PartialEq, Eq)]
+pub enum TalkAction {
+    Start,
+    Stop,
+    /// A double tap: the turn stays on after the button is let go.
+    Lock,
+    /// A quick tap let go: keep talking a moment, then call
+    /// [`TalkKey::wait_over`] (after [`DOUBLE_TAP_MS`]), in case a second
+    /// tap locks the turn.
+    Wait,
+    Nothing,
+}
+
+/// How quick a double tap on the talk button is, in milliseconds.
+#[uniffi::export]
+pub fn double_tap_ms() -> u64 {
+    heimdall_core::talk_latch::DOUBLE_TAP.as_millis() as u64
+}
+
+/// The talk button's presses and releases, turned into starting, stopping
+/// and locking a turn, as the desktop's talk key does: hold to talk, a
+/// double tap keeps talking, or with `toggle` each press starts or stops.
+#[derive(uniffi::Object, Default)]
+pub struct TalkKey(std::sync::Mutex<heimdall_core::talk_latch::Latch>);
+
+fn talk_mode(toggle: bool) -> heimdall_core::talk_latch::Mode {
+    if toggle {
+        heimdall_core::talk_latch::Mode::Toggle
+    } else {
+        heimdall_core::talk_latch::Mode::Hold
     }
-    fn voice_frame(&mut self, stream: u32, seq: u32, payload: &[u8]) {
-        self.0.voice_frame(stream, seq, payload.to_vec());
+}
+
+impl From<heimdall_core::talk_latch::Do> for TalkAction {
+    fn from(d: heimdall_core::talk_latch::Do) -> Self {
+        use heimdall_core::talk_latch::Do;
+        match d {
+            Do::Start => TalkAction::Start,
+            Do::Stop => TalkAction::Stop,
+            Do::Lock => TalkAction::Lock,
+            Do::Wait => TalkAction::Wait,
+            Do::Nothing => TalkAction::Nothing,
+        }
     }
-    fn voice_ended(&mut self, stream: u32) {
-        self.0.voice_ended(stream);
+}
+
+#[uniffi::export]
+impl TalkKey {
+    #[uniffi::constructor]
+    pub fn new() -> Arc<Self> {
+        Arc::new(TalkKey::default())
     }
-    fn tone(&mut self, tone: Tone) {
-        self.0.tone(tone.name().to_string());
+
+    /// The button went down; `talking` says whether a turn is on.
+    pub fn down(&self, toggle: bool, talking: bool) -> TalkAction {
+        self.latch()
+            .down(talk_mode(toggle), talking, std::time::Instant::now())
+            .into()
     }
-    fn voice_gain(&mut self, stream: u32, gain: f32) {
-        self.0.voice_gain(stream, gain);
+
+    /// The button came up.
+    pub fn up(&self, toggle: bool) -> TalkAction {
+        self.latch()
+            .up(talk_mode(toggle), std::time::Instant::now())
+            .into()
+    }
+
+    /// The wait after a quick tap is over.
+    pub fn wait_over(&self) -> TalkAction {
+        self.latch().wait_over().into()
+    }
+
+    /// The turn ended some other way: forget any tap or lock.
+    pub fn reset(&self) {
+        self.latch().reset();
+    }
+
+    /// Whether a double tap keeps the turn on.
+    pub fn locked(&self) -> bool {
+        self.latch().locked()
+    }
+}
+
+impl TalkKey {
+    fn latch(&self) -> std::sync::MutexGuard<'_, heimdall_core::talk_latch::Latch> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -366,18 +478,12 @@ impl Speaker for VoiceBridge {
 #[derive(uniffi::Object)]
 pub struct Session {
     commands: UnboundedSender<Command>,
-    packets: UnboundedSender<Vec<u8>>,
 }
 
 /// Starts the engine on a thread of its own. Events, including the end of
 /// the session (`Closed`), arrive through `events`.
 #[uniffi::export]
-pub fn start_session(
-    login: LoginInfo,
-    mic: Arc<dyn MicControl>,
-    voice: Arc<dyn VoiceOut>,
-    events: Arc<dyn EventSink>,
-) -> Arc<Session> {
+pub fn start_session(login: LoginInfo, events: Arc<dyn EventSink>) -> Arc<Session> {
     let (commands_tx, commands_rx) = unbounded_channel();
     let (packets_tx, packets_rx) = unbounded_channel();
     let saved_login = matches!(login.secret, LoginSecret::Saved).then(|| login.username.clone());
@@ -408,8 +514,18 @@ pub fn start_session(
                 Ok(r) => r,
                 Err(e) => return notify(Event::Closed(format!("Could not start: {e}"))),
             };
-            let mic = MicBridge(mic);
-            let mut speaker = VoiceBridge(voice);
+            // Opened here, on the engine's thread. On a phone they only
+            // take the sound hardware while in use, so this does not fail
+            // for want of it.
+            let mic = PhoneMic {
+                mic: Capture::start(packets_tx.clone())
+                    .inspect_err(|e| tracing::warn!("no microphone: {e:#}"))
+                    .ok(),
+                packets: packets_tx,
+            };
+            let mut speaker = Speakers::start()
+                .inspect_err(|e| tracing::warn!("no speakers: {e:#}"))
+                .ok();
             runtime.block_on(engine::run(
                 login,
                 &mic,
@@ -424,7 +540,6 @@ pub fn start_session(
     }
     Arc::new(Session {
         commands: commands_tx,
-        packets: packets_tx,
     })
 }
 
@@ -446,18 +561,6 @@ impl Session {
         Ok(())
     }
 
-    /// One encoded frame of the turn being talked.
-    pub fn mic_frame(&self, frame: Vec<u8>) {
-        if !frame.is_empty() {
-            let _ = self.packets.send(frame);
-        }
-    }
-
-    /// The turn's last frame is sent.
-    pub fn mic_turn_ended(&self) {
-        let _ = self.packets.send(Vec::new());
-    }
-
     /// Logs out of this session; `Closed` follows.
     pub fn stop(&self) {
         let _ = self.commands.send(Command::Quit);
@@ -470,60 +573,10 @@ impl Drop for Session {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Opus, as the engine codes it
-// ---------------------------------------------------------------------------
-
-/// Codes microphone samples into the frames a turn sends.
-#[derive(uniffi::Object)]
-pub struct VoiceEncoder(Mutex<MicEncoder>);
-
-#[uniffi::export]
-impl VoiceEncoder {
-    /// For mono samples at `input_rate` Hz.
-    #[uniffi::constructor]
-    pub fn new(input_rate: u32) -> Arc<Self> {
-        Arc::new(VoiceEncoder(Mutex::new(MicEncoder::new(input_rate))))
-    }
-
-    /// Takes samples; returns the frames now complete.
-    pub fn push(&self, samples: Vec<f32>) -> Vec<Vec<u8>> {
-        self.0.lock().push(&samples)
-    }
-
-    /// Ends the turn: the last frames, padded with silence; one or none,
-    /// or two when noise suppression held some back.
-    pub fn flush(&self) -> Vec<Vec<u8>> {
-        self.0.lock().flush()
-    }
-
-    /// Starts afresh for the next turn.
-    pub fn reset(&self) {
-        self.0.lock().reset();
-    }
-}
-
-/// Decodes one incoming stream, concealing lost frames, at the rate the
-/// app plays at.
-#[derive(uniffi::Object)]
-pub struct VoiceDecoder(Mutex<StreamDecoder>);
-
-#[uniffi::export]
-impl VoiceDecoder {
-    #[uniffi::constructor]
-    pub fn new(output_rate: u32) -> Arc<Self> {
-        Arc::new(VoiceDecoder(Mutex::new(StreamDecoder::new(output_rate))))
-    }
-
-    /// Mono samples for frame `seq` of the stream.
-    pub fn decode(&self, seq: u32, frame: Vec<u8>) -> Vec<f32> {
-        self.0.lock().decode(seq, &frame)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use parking_lot::Mutex;
 
     #[derive(Default)]
     struct MemorySafe(Mutex<std::collections::HashMap<String, String>>);
@@ -566,11 +619,7 @@ mod tests {
     #[test]
     fn commands_are_the_control_sockets_json() {
         let (tx, mut rx) = unbounded_channel();
-        let (packets, _) = unbounded_channel();
-        let session = Session {
-            commands: tx,
-            packets,
-        };
+        let session = Session { commands: tx };
         session
             .send(r#"{"TalkStart":{"kind":"channel","name":"Lobby"}}"#.into())
             .unwrap();
@@ -600,21 +649,17 @@ mod tests {
     }
 
     #[test]
-    fn voice_codes_and_decodes_as_the_engine_does() {
-        let encoder = VoiceEncoder::new(SAMPLE_RATE);
-        let tone: Vec<f32> = (0..FRAME_SAMPLES * 2)
-            .map(|i| (i as f32 * 0.05).sin() * 0.3)
-            .collect();
-        let frames = encoder.push(tone);
-        assert_eq!(frames.len(), 2);
-        assert!(encoder.flush().is_empty());
-        let decoder = VoiceDecoder::new(SAMPLE_RATE);
-        for (seq, frame) in frames.into_iter().enumerate() {
-            assert_eq!(
-                decoder.decode(seq as u32, frame).len(),
-                FRAME_SAMPLES as usize
-            );
-        }
+    fn the_talk_button_holds_and_locks() {
+        let key = TalkKey::new();
+        assert_eq!(key.down(false, false), TalkAction::Start);
+        assert_eq!(key.up(false), TalkAction::Wait);
+        assert_eq!(key.down(false, true), TalkAction::Lock);
+        assert!(key.locked());
+        assert_eq!(key.up(false), TalkAction::Nothing);
+        assert_eq!(key.down(false, true), TalkAction::Stop);
+        assert_eq!(key.down(true, false), TalkAction::Start);
+        assert_eq!(key.down(true, true), TalkAction::Stop);
+        assert_eq!(double_tap_ms(), 200);
     }
 
     #[test]

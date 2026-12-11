@@ -28,11 +28,11 @@ heimdall-e2ee = { path = "../../protocol/crates/heimdall-e2ee" }
 uniffi = "0.33.0"
 serde_json = "1.0.157"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "net"] }
-parking_lot = "0.12.5"
 thiserror = "2.0.21"
 tracing = "0.1.44"
 
 [dev-dependencies]
+parking_lot = "0.12.5"
 tempfile = "3.27.0"
 
 [target.'cfg(target_os = "android")'.dependencies]

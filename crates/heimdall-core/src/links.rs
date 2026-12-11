@@ -153,6 +153,7 @@ fn store_delete(name: &str) {
         if let Err(e) = safe.delete(name) {
             tracing::warn!("could not delete a saved secret: {e}");
         }
+        #[cfg(not(target_os = "android"))]
         return;
     }
     #[cfg(not(target_os = "android"))]

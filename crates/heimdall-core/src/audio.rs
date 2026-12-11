@@ -8,8 +8,12 @@ use std::sync::{Arc, mpsc as std_mpsc};
 // No lock poisoning: a panic on the audio thread must not stop the engine.
 use parking_lot::Mutex;
 
-use anyhow::{Context, anyhow};
+use anyhow::Context;
+#[cfg(not(target_os = "android"))]
+use anyhow::anyhow;
+#[cfg(not(target_os = "android"))]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+#[cfg(not(target_os = "android"))]
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
 use heimdall_proto::{FRAME_SAMPLES, SAMPLE_RATE};
 use opusic_c::{Application, Bitrate, Channels, Decoder, Encoder, InbandFec, SampleRate, Signal};
@@ -216,11 +220,21 @@ impl TurnGate {
 #[path = "audio_openal.rs"]
 mod openal;
 
-/// What keeps sound going: a cpal stream, or on Linux an OpenAL thread.
+#[cfg(target_os = "android")]
+#[path = "audio_aaudio.rs"]
+mod aaudio;
+#[cfg(target_os = "android")]
+pub use aaudio::{AndroidAudio, OutputRoute, use_android_audio};
+
+/// What keeps sound going: a cpal stream, on Linux an OpenAL thread, or on
+/// Android an AAudio one.
 enum Running {
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     Cpal(#[allow(dead_code)] cpal::Stream),
     #[cfg(target_os = "linux")]
     OpenAl(#[allow(dead_code)] openal::Worker),
+    #[cfg(target_os = "android")]
+    AAudio(#[allow(dead_code)] aaudio::Worker),
 }
 
 /// Whether to use OpenAL Soft: on Linux unless `HEIMDALL_AUDIO=alsa` (or
@@ -262,6 +276,24 @@ pub struct Capture {
 impl Capture {
     /// Starts the default microphone. Each encoded 20 ms Opus packet is sent
     /// on `packets`; an empty packet marks the end of a talk turn.
+    #[cfg(target_os = "android")]
+    pub fn start(packets: tokio::sync::mpsc::UnboundedSender<Vec<u8>>) -> anyhow::Result<Self> {
+        let gate = Arc::new(TurnGate::default());
+        let (chunks_tx, chunks_rx) = std_mpsc::channel();
+        std::thread::Builder::new()
+            .name("opus-encoder".into())
+            .spawn(move || encoder_thread(SAMPLE_RATE, chunks_rx, packets))
+            .context("starting encoder thread")?;
+        let (worker, device_name) = aaudio::capture(gate.clone(), chunks_tx.clone())?;
+        Ok(Capture {
+            _running: Running::AAudio(worker),
+            gate,
+            chunks: chunks_tx,
+            device_name,
+        })
+    }
+
+    #[cfg(not(target_os = "android"))]
     pub fn start(packets: tokio::sync::mpsc::UnboundedSender<Vec<u8>>) -> anyhow::Result<Self> {
         #[cfg(target_os = "linux")]
         if use_openal() {
@@ -356,6 +388,7 @@ impl Capture {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn build_input<T>(
     device: &cpal::Device,
     config: StreamConfig,
@@ -981,6 +1014,19 @@ impl Playout {
             self.prebuffer = self.prebuffer.saturating_sub(step).max(least);
         }
     }
+
+    /// Whether there is anything to play, or about to be.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn busy(&self) -> bool {
+        !self.tones.is_empty() || !self.voices.is_empty()
+    }
+
+    /// Drops everything waiting, as when the speakers cannot play it.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn clear(&mut self) {
+        self.tones.clear();
+        self.voices.clear();
+    }
 }
 
 /// Speaker output: a voice queue per incoming turn, plus tones mixed on top.
@@ -992,6 +1038,23 @@ pub struct Playback {
 }
 
 impl Playback {
+    #[cfg(target_os = "android")]
+    pub fn start() -> anyhow::Result<Self> {
+        let rate = SAMPLE_RATE;
+        let shared = Arc::new(Mutex::new(Playout {
+            prebuffer: (rate * PREBUFFER_MS / 1000) as usize,
+            ..Default::default()
+        }));
+        let (worker, device_name) = aaudio::playback(shared.clone())?;
+        Ok(Playback {
+            _running: Running::AAudio(worker),
+            shared,
+            rate,
+            device_name,
+        })
+    }
+
+    #[cfg(not(target_os = "android"))]
     pub fn start() -> anyhow::Result<Self> {
         #[cfg(target_os = "linux")]
         if use_openal() {
@@ -1188,6 +1251,7 @@ impl crate::engine::Speaker for Speakers {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn build_output<T>(
     device: &cpal::Device,
     config: StreamConfig,
@@ -1309,6 +1373,12 @@ pub(crate) fn make_tone(tone: Tone, rate: u32) -> Vec<f32> {
 
 /// The microphones there are, by the names [`crate::audio_settings`]
 /// keeps.
+#[cfg(target_os = "android")]
+pub fn input_devices() -> Vec<String> {
+    Vec::new()
+}
+
+#[cfg(not(target_os = "android"))]
 pub fn input_devices() -> Vec<String> {
     #[cfg(target_os = "linux")]
     if use_openal() {
@@ -1321,6 +1391,12 @@ pub fn input_devices() -> Vec<String> {
 }
 
 /// The speakers there are, by name.
+#[cfg(target_os = "android")]
+pub fn output_devices() -> Vec<String> {
+    Vec::new()
+}
+
+#[cfg(not(target_os = "android"))]
 pub fn output_devices() -> Vec<String> {
     #[cfg(target_os = "linux")]
     if use_openal() {
@@ -1332,6 +1408,7 @@ pub fn output_devices() -> Vec<String> {
         .unwrap_or_default()
 }
 
+#[cfg(not(target_os = "android"))]
 fn device_label(device: &cpal::Device) -> String {
     device
         .description()
