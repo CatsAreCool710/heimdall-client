@@ -504,22 +504,33 @@ impl History {
                 .connect()
                 .await
                 .context("Could not open this device's history")?;
-            // A file that does not open with this key was made by an
-            // older Heimdall, or its key was lost.
-            block(sqlx::query("SELECT count(*) FROM sqlite_master").execute(&mut conn)).context(
-                "This device's history does not open with its key: it was made by an older Heimdall, or its key was lost. Delete the history file to start a new one",
-            )?;
-            // Blocking in place: its future trips the compiler's check that
-            // ours is `Send`.
-            if let Some(file) = &file {
-                copy_before_migrating(&mut conn, file)?;
+            // Every step below blocks in place: their futures trip the
+            // compiler's check that ours is `Send`.
+            let ready = (|conn: &mut SqliteConnection| -> anyhow::Result<()> {
+                // A file that does not open with this key was made by an
+                // older Heimdall, or its key was lost.
+                block(sqlx::query("SELECT count(*) FROM sqlite_master").execute(&mut *conn))
+                    .context(
+                        "This device's history does not open with its key: it was made by an older Heimdall, or its key was lost. Delete the history file to start a new one",
+                    )?;
+                if let Some(file) = &file {
+                    copy_before_migrating(conn, file)?;
+                }
+                block(MIGRATOR.run(&mut *conn))?;
+                block(
+                    sqlx::query("DELETE FROM removed WHERE at < ?")
+                        .bind(unix_now() - REMEMBER_REMOVED)
+                        .execute(&mut *conn),
+                )?;
+                Ok(())
+            })(&mut conn);
+            if let Err(e) = ready {
+                // Closed before saying so, so the file can be deleted or
+                // replaced straight away, as the error may suggest.
+                use sqlx::Connection;
+                conn.close().await.ok();
+                return Err(e);
             }
-            block(MIGRATOR.run(&mut conn))?;
-            block(
-                sqlx::query("DELETE FROM removed WHERE at < ?")
-                    .bind(unix_now() - REMEMBER_REMOVED)
-                    .execute(&mut conn),
-            )?;
             Ok(History {
                 conn,
                 cipher: XChaCha20Poly1305::new((&*key).into()),
@@ -1237,7 +1248,9 @@ mod tests {
 
         // Running that migration again fails or not, depending on what it
         // does; the copy is made before either way.
-        let _ = open().await;
+        if let Ok(h) = open().await {
+            h.close().await.unwrap();
+        }
         let copy = copy_path(&path, last);
         assert!(copy.ends_with(format!("kim.db.history.before-{last:04}")));
         assert_eq!(copies(&path), vec![copy.clone()]);
