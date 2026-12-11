@@ -4577,7 +4577,7 @@ fn main() {
     let _ = wxdragon::main(|_| {
         // One copy per user. A second copy (say, opened by a link)
         // hands its link to the first and quits.
-        let checker = SingleInstanceChecker::new(&links::instance_name(), None);
+        let mut checker = SingleInstanceChecker::new(&links::instance_name(), None);
         let quit = wants_quit(std::env::args().skip(1));
         if let Some(checker) = &checker
             && checker.is_another_running()
@@ -4598,6 +4598,31 @@ fn main() {
         // and certainly not to start one.
         if quit {
             std::process::exit(0);
+        }
+        // A login link or an invitation works like a password: this copy
+        // would run on with it on its command line, for any program
+        // listing processes to read. It starts another without it, and
+        // hands it over as a second copy does.
+        if let Some(link) = link_argument().filter(|l| links::holds_secret_link(l))
+            && let Ok(exe) = std::env::current_exe()
+        {
+            // Let go of, so the new copy is the first.
+            drop(checker.take());
+            if std::process::Command::new(exe).spawn().is_ok() {
+                for _ in 0..300 {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    if let Some(conn) = IPCClient::new().make_connection(
+                        "localhost",
+                        &links::ipc_service(),
+                        IPC_TOPIC,
+                    ) {
+                        conn.execute_string(&link);
+                        break;
+                    }
+                }
+                std::process::exit(0);
+            }
+            checker = SingleInstanceChecker::new(&links::instance_name(), None);
         }
         if let Some(checker) = checker {
             Box::leak(Box::new(checker));

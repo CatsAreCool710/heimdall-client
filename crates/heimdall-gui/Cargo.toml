@@ -35,6 +35,7 @@ winreg = "0.56.0"
 # The notification area icon on Linux goes through Ayatana AppIndicator,
 # which current desktops show; the older tray most do not.
 [target.'cfg(target_os = "linux")'.dependencies]
+quick-xml = "0.42.0"
 wxdragon = { version = "0.9.25", default-features = false, features = ["wx-asserts", "wx-regex", "appindicator"] }
 ashpd = { version = "0.12", default-features = false, features = ["tokio"] }
 tokio = { version = "1.54.1", features = ["rt", "macros", "sync"] }

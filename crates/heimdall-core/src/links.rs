@@ -798,12 +798,15 @@ pub fn invite_code(text: &str) -> Option<(String, Option<heimdall_proto::InviteL
 /// an invitation), which must not be shown, kept in a history or taken on
 /// a command line, even one too broken to use.
 pub fn holds_secret_link(text: &str) -> bool {
-    text.split_whitespace().any(|w| {
-        let w = w
-            .trim_start_matches(['<', '"', '\'', '(', '['])
-            .to_ascii_lowercase();
-        w.starts_with("heimdall://login") || w.starts_with("heimdall://invite")
-    })
+    // Anywhere in the text, in any case, with any slashes or none.
+    let lower = text.to_ascii_lowercase();
+    lower.match_indices("heimdall:").any(|(at, scheme)| {
+        let rest = lower[at + scheme.len()..].trim_start_matches(['/', '\\']);
+        rest.starts_with("login") || rest.starts_with("invite")
+    }) || matches!(
+        parse_link(text),
+        Some(HeimdallLink::Login(_) | HeimdallLink::Invite(_))
+    )
 }
 
 /// This computer: localhost, or a loopback address.
@@ -909,6 +912,11 @@ mod tests {
         // A broken login or invitation link is still kept out of sight.
         assert!(holds_secret_link("heimdall://login?address=x"));
         assert!(holds_secret_link("<heimdall://invite?code=x>"));
+        // However it is written, wherever it is in the text.
+        assert!(holds_secret_link("HEIMDALL:LOGIN?address=x"));
+        assert!(holds_secret_link("see:heimdall:///invite?code=x"));
+        assert!(holds_secret_link("link=heimdall:\\login"));
+        assert!(!holds_secret_link("heimdall://channel/general@example.org"));
     }
 
     #[test]

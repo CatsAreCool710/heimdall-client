@@ -2721,6 +2721,7 @@ dependencies = [
  "notify-rust",
  "pkg-config",
  "qrcode",
+ "quick-xml",
  "system-idle-time",
  "tokio",
  "tracing",

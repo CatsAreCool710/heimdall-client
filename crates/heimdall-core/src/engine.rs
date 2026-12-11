@@ -2818,7 +2818,7 @@ async fn session<M: Mic, S: Speaker>(
     events: &mut (dyn FnMut(Event) + Send),
 ) -> anyhow::Result<End> {
     let Route { url, web, mut link } = route;
-    tracing::info!(key_store = ?login.key_store, username = %login.username, "opening keys");
+    tracing::debug!(key_store = ?login.key_store, username = %login.username, "opening keys");
     let key_store = login.key_store.clone();
     // The key store and the history are encrypted files (SQLCipher), with a
     // key kept apart from them. A build that links plain SQLite would keep

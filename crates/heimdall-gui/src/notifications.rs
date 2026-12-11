@@ -30,6 +30,10 @@ pub fn register() {
 /// to answer, or missing.
 pub fn show(title: &str, body: &str) {
     let (title, body) = (title.to_string(), body.to_string());
+    // The desktop's service reads the body as markup: what others wrote
+    // must not become a link, or a picture fetched from anywhere.
+    #[cfg(target_os = "linux")]
+    let body = quick_xml::escape::escape(body.as_str()).into_owned();
     std::thread::spawn(move || {
         let mut n = notify_rust::Notification::new();
         n.summary(&title).body(&body).appname("Heimdall");
