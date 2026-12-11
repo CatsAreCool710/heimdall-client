@@ -302,12 +302,23 @@ pub trait EventSink: Send + Sync {
 /// Where incoming voice plays.
 #[derive(uniffi::Record, Debug, Clone, Copy, Default)]
 pub struct OutputRoute {
-    /// Play it as a call (voice communication), as the earpiece needs;
-    /// else as media speech, the fastest way, which the screen reader does
-    /// not lower.
-    pub call: bool,
+    /// What it plays as.
+    pub usage: VoiceUsage,
     /// An output's id from AudioManager, or 0 for the one Android picks.
     pub device_id: i32,
+}
+
+/// What incoming voice plays as: media (the fastest, and not lowered under
+/// the screen reader), a call (as the earpiece needs, never silenced by Do
+/// Not Disturb), an alarm, or accessibility (at the screen reader's volume,
+/// never silenced).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, uniffi::Enum)]
+pub enum VoiceUsage {
+    #[default]
+    Media,
+    Call,
+    Alarm,
+    Accessibility,
 }
 
 /// What the app does for sound. Called from the engine's sound threads.
@@ -345,8 +356,14 @@ impl heimdall_core::audio::AndroidAudio for RoutingBridge {
     }
     fn output_route(&self) -> heimdall_core::audio::OutputRoute {
         let r = self.0.output_route();
+        use heimdall_core::audio::VoiceUsage as Core;
         heimdall_core::audio::OutputRoute {
-            call: r.call,
+            usage: match r.usage {
+                VoiceUsage::Media => Core::Media,
+                VoiceUsage::Call => Core::Call,
+                VoiceUsage::Alarm => Core::Alarm,
+                VoiceUsage::Accessibility => Core::Accessibility,
+            },
             device_id: r.device_id,
         }
     }

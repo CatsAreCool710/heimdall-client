@@ -224,7 +224,7 @@ mod openal;
 #[path = "audio_aaudio.rs"]
 mod aaudio;
 #[cfg(target_os = "android")]
-pub use aaudio::{AndroidAudio, OutputRoute, use_android_audio};
+pub use aaudio::{AndroidAudio, OutputRoute, VoiceUsage, use_android_audio};
 
 /// What keeps sound going: a cpal stream, on Linux an OpenAL thread, or on
 /// Android an AAudio one.

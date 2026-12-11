@@ -37,13 +37,27 @@ const TICK: Duration = Duration::from_millis(2);
 /// when it runs dry, up to this many.
 const MAX_BURSTS: i32 = 4;
 
+/// What incoming voice plays as, which decides its volume and whether
+/// Do Not Disturb silences it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VoiceUsage {
+    /// Media speech: the fast path, not lowered under the screen reader.
+    #[default]
+    Media,
+    /// A call (voice communication), as the earpiece needs on some
+    /// phones; never silenced by Do Not Disturb.
+    Call,
+    /// An alarm: through Do Not Disturb unless it silences alarms too.
+    Alarm,
+    /// Accessibility, at the screen reader's volume; never silenced.
+    Accessibility,
+}
+
 /// Where incoming voice plays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct OutputRoute {
-    /// Play it as a call (voice communication), as the earpiece needs on
-    /// some phones; else as media speech, which keeps the fast path and is
-    /// not lowered under the screen reader.
-    pub call: bool,
+    /// What it plays as.
+    pub usage: VoiceUsage,
     /// An output device's id from Android's AudioManager, or 0 for the
     /// one Android picks.
     pub device_id: i32,
@@ -202,10 +216,11 @@ fn open_output(
     let lost = lost.clone();
     let stream = builder(AudioDirection::Output)
         .map_err(|e| anyhow!("{e:?}"))?
-        .usage(if route.call {
-            AudioUsage::VoiceCommunication
-        } else {
-            AudioUsage::Media
+        .usage(match route.usage {
+            VoiceUsage::Media => AudioUsage::Media,
+            VoiceUsage::Call => AudioUsage::VoiceCommunication,
+            VoiceUsage::Alarm => AudioUsage::Alarm,
+            VoiceUsage::Accessibility => AudioUsage::AssistanceAccessibility,
         })
         .content_type(AudioContentType::Speech)
         .device_id(route.device_id)
