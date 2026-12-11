@@ -237,7 +237,7 @@ from any other message.
 - **Ctrl+G** (Talk, Nudge) gets the selected contact's attention with a
   sound and "Kim nudged you". In a channel, only its admins can nudge.
 - File, Settings, Speech, "Read messages out as they come" turns reading
-  off for all conversations; Conversations, Mute, volume and read aloud sets it
+  off for all conversations; Conversations, Mute, voice, volume and read aloud sets it
   for one.
 
 ### Missed voice
@@ -302,10 +302,11 @@ lists them.
 | Who can hear | Ctrl+Shift+W | Lists everyone who can hear the selected conversation, from its encryption: display name, address, devices and whether you verified them. |
 | Mute | Ctrl+Shift+U | A tick box: the selected conversation's messages and nudges make no sound and are not spoken. They are still kept. |
 | Mute voice | | A tick box: the selected conversation's voices do not play, and their turns are not said. A contact's voice is muted everywhere, channels included; a channel's for everyone in it. |
-| Mute, voice, volume and read aloud... | | Mute; mute voice; the volume, 0% to 200%; and whether its messages are read aloud: on, off, or as the app's setting says. A contact's volume is their voice everywhere, channels included; in a channel, its volume and the talker's multiply. |
+| Mute, voice, volume and read aloud... | | Mute; mute voice; the volume on every device of your account, 0% to 200%; the volume on this computer only, which counts here instead of the account's unless it is "The same as the account's"; and whether its messages are read aloud: on, off, or as the app's setting says. A contact's volume is their voice everywhere, channels included; in a channel, its volume and the talker's multiply. |
 | Clear activity log | | Empties the activity box. |
 
-Mute, voice, volume and read aloud go to every device of your account.
+Mute, voice, volume and read aloud go to every device of your account;
+the volume on this computer only stays on this computer.
 
 ### Channel
 
@@ -439,6 +440,8 @@ the Account dialog.
 
 - **Sound pack**: "Built-in sounds" or a pack by name. Choosing one uses
   it at once.
+- **Sounds volume, not voices**: 0% to 100%, 50% at first. Choosing one
+  plays a sound at that volume.
 - **Sounds, checked when they play**: a list with a tick box for each
   sound, as in "Someone starts talking (built in)" or "(the pack's own)".
   Space turns the selected one on or off; Enter or a double click plays

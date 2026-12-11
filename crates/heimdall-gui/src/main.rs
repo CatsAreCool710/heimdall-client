@@ -148,7 +148,7 @@ const QUIT_ARGUMENT: &str = "--quit";
 const KEYS_HELP: &str = "Ctrl+T starts talking, and Ctrl+T again stops, from anywhere in the window.\n\
 Ctrl+E selects Echo, the test contact that plays back what you say.\n\
 Ctrl+N makes a new channel, public or invite-only. Ctrl+Shift+A adds an existing channel. Ctrl+K adds a contact. Ctrl+Shift+I invites a contact to the selected channel. Ctrl+Shift+J shows contact requests and invitations waiting.\n\
-Ctrl+D removes the selected conversation. Ctrl+W says who is online in the selected channel. Ctrl+Shift+W lists who can hear the selected conversation, from its encryption, and whether each is verified. Ctrl+Shift+U mutes or unmutes its messages and nudges, and Conversations, Mute voice its voices; Conversations, Mute, volume and read aloud also sets how loud it plays and whether its messages are read out. Ctrl+Shift+D deafens you: nobody's voice plays until you press it again. The Applications key or Shift+F10 on the conversation list opens its menu. Channels and contacts are on two tabs; Ctrl+Tab and Ctrl+Shift+Tab move between them, and the selected row of the tab shown is the one you talk to.\n\
+Ctrl+D removes the selected conversation. Ctrl+W says who is online in the selected channel. Ctrl+Shift+W lists who can hear the selected conversation, from its encryption, and whether each is verified. Ctrl+Shift+U mutes or unmutes its messages and nudges, and Conversations, Mute voice its voices; Conversations, Mute, voice, volume and read aloud also sets how loud it plays and whether its messages are read out. Ctrl+Shift+D deafens you: nobody's voice plays until you press it again. The Applications key or Shift+F10 on the conversation list opens its menu. Channels and contacts are on two tabs; Ctrl+Tab and Ctrl+Shift+Tab move between them, and the selected row of the tab shown is the one you talk to.\n\
 Ctrl+Shift+V shows the safety words to compare with the selected contact, to verify them.\n\
 Ctrl+M writes a message to the selected conversation. Ctrl+G nudges the selected contact, or the selected channel for its admins.\n\
 Ctrl+P plays the missed turns of the selected conversation; Ctrl+Shift+P plays the last one again; Ctrl+Shift+X stops playing. Ctrl+Shift+R reads the newest unread message.\n\
@@ -311,7 +311,7 @@ impl Item {
                     c.name,
                     engine::describe_audience(c.can_hear, c.online),
                     if c.voice_muted { ", voices muted" } else { "" },
-                    volume_words(c.volume)
+                    volume_words(c.volume, c.local_volume)
                 )
             }
             Item::Contact(c) if is_echo(&c.name) => {
@@ -346,7 +346,7 @@ impl Item {
                 format!(
                     "{name}: contact, {state}{verified}{muted}{}{}{strangers}",
                     if c.voice_muted { ", voice muted" } else { "" },
-                    volume_words(c.volume)
+                    volume_words(c.volume, c.local_volume)
                 )
             }
         }
@@ -2913,7 +2913,7 @@ fn conversation_menu(app: &Shared) {
         )
         .append_item(
             ID_CONVERSATION_SWITCHES,
-            "M&ute, volume and read aloud...",
+            "M&ute, voice, volume and read aloud...",
             "Whether it is muted, how loud it plays, and whether its messages are read out",
         );
     if let Item::Contact(c) = &item
@@ -3781,7 +3781,7 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
         )
         .append_item(
             ID_CONVERSATION_SWITCHES,
-            "M&ute, volume and read aloud...",
+            "M&ute, voice, volume and read aloud...",
             "Whether the selected conversation is muted, how loud it plays, and whether its messages are read out",
         )
         .append_item(ID_CLEAR, "C&lear activity log", "Empty the activity log")

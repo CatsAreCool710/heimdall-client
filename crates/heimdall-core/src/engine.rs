@@ -409,6 +409,9 @@ pub enum Command {
     /// [`heimdall_proto::MAX_VOLUME`], 100 as they come). A contact's is
     /// their voice everywhere, channels included.
     SetVolume(Target, u16),
+    /// This computer's own volume for a conversation, in percent, which
+    /// counts instead of the account's; `None` follows the account's again.
+    SetLocalVolume(Target, Option<u16>),
     /// Mute or unmute a conversation's voices: turns there are dropped
     /// unheard. A contact's is their voice everywhere, channels included.
     SetVoiceMuted(Target, bool),
@@ -878,11 +881,13 @@ pub trait Speaker {
     }
 }
 
-/// How a list row gives a volume set: ", volume 150%", or nothing as
+/// How a list row gives a volume set: ", volume 150%", or with this
+/// computer's own, ", volume 80% here"; nothing as
 /// it comes.
-pub fn volume_words(volume: Option<u16>) -> String {
-    match volume {
-        Some(v) if v != 100 => format!(", volume {v}%"),
+pub fn volume_words(volume: Option<u16>, local: Option<u16>) -> String {
+    match (local, volume) {
+        (Some(v), _) => format!(", volume {v}% here"),
+        (None, Some(v)) if v != 100 => format!(", volume {v}%"),
         _ => String::new(),
     }
 }
@@ -3035,6 +3040,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 muted: prefs.muted,
                 read_aloud: prefs.read_aloud,
                 volume: prefs.volume,
+                local_volume: self.local_volume(&Target::Channel(name.clone())),
                 voice_muted: prefs.voice_muted,
                 name,
             });
@@ -3052,6 +3058,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             muted: false,
             read_aloud: None,
             volume: None,
+            local_volume: None,
             voice_muted: false,
         }];
         for c in self.vault.contacts.clone().into_iter().filter(|c| c.added) {
@@ -3083,6 +3090,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 muted: prefs.muted,
                 read_aloud: prefs.read_aloud,
                 volume: prefs.volume,
+                local_volume: self.local_volume(&Target::Contact(c.name.clone())),
                 voice_muted: prefs.voice_muted,
             });
         }
@@ -4829,8 +4837,6 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
     }
 
-    /// Asks for the floor in `to`; `scripted` when a program connected
-    /// through the control socket asked.
     /// Deafens or undeafens this computer, and keeps it for next time.
     fn set_deafened(&mut self, on: bool) {
         self.deafened = on;
@@ -4915,6 +4921,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
     }
 
+    /// Asks for the floor in `to`; `scripted` when a program connected
+    /// through the control socket asked.
     fn talk_start(&mut self, to: Target, scripted: bool) -> Vec<Out> {
         // Not talking after all: says so, for the press that asked.
         let refuse = |s: &mut Self, why: String| {
@@ -5893,6 +5901,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             Command::SetMuted(to, muted) => self.set_prefs(to, move |p| p.muted = muted),
             Command::SetReadAloud(to, read) => self.set_prefs(to, move |p| p.read_aloud = read),
             Command::SetVoiceMuted(to, muted) => self.set_prefs(to, move |p| p.voice_muted = muted),
+            Command::SetLocalVolume(to, percent) => {
+                self.set_local_volume(to, percent.map(|p| p.min(heimdall_proto::MAX_VOLUME)));
+                Vec::new()
+            }
             Command::SetDeafened(on) => {
                 self.set_deafened(on);
                 Vec::new()

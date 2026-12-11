@@ -406,7 +406,7 @@ pub(crate) fn settings_dialog(app: &Shared) {
     let read = paged.check(3, "&Read messages out as they come", read);
     paged.text(
         3,
-        "A conversation can have its own: select it, then Conversations, Mute, volume and read aloud.",
+        "A conversation can have its own: select it, then Conversations, Mute, voice, volume and read aloud.",
     );
 
     let (microphone, speakers, deafen) = audio_page(&paged, 1, app);
@@ -612,7 +612,7 @@ fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> (AudioPage, AudioPage, 
     );
     paged.text(
         i,
-        "These hold for every Heimdall app on this computer. A device that is not connected is kept, and used again when it is back; the default plays meanwhile. Each conversation's own volume and voice mute are in Conversations, Mute, volume and read aloud.",
+        "These hold for every Heimdall app on this computer. A device that is not connected is kept, and used again when it is back; the default plays meanwhile. Each conversation's own volume and voice mute are in Conversations, Mute, voice, volume and read aloud.",
     );
     (microphone, speakers, deafen)
 }
@@ -675,6 +675,32 @@ fn sounds_page(paged: &Paged, i: usize, app: &Shared) {
     let names = pack_names(&packs_now);
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let pack = paged.choice(i, "Sound &pack", &names, pack_at(&packs_now) as usize);
+    // Steps of 10%, and the volume set now if it is between them.
+    let volume_now = heimdall_core::audio_settings::get().sounds_volume;
+    let mut volumes: Vec<u16> = (0..=heimdall_core::audio_settings::MAX_SOUNDS_VOLUME)
+        .step_by(10)
+        .collect();
+    if !volumes.contains(&volume_now) {
+        volumes.push(volume_now);
+        volumes.sort_unstable();
+    }
+    let volume_names: Vec<String> = volumes
+        .iter()
+        .map(|v| {
+            if *v == heimdall_core::audio_settings::DEFAULT_SOUNDS_VOLUME {
+                format!("{v}% (the default)")
+            } else {
+                format!("{v}%")
+            }
+        })
+        .collect();
+    let volume_names: Vec<&str> = volume_names.iter().map(String::as_str).collect();
+    let volume = paged.choice(
+        i,
+        "Sounds vol&ume, not voices",
+        &volume_names,
+        volumes.iter().position(|v| *v == volume_now).unwrap_or(0),
+    );
     let list = crate::labelled(
         &panel,
         sizer,
@@ -732,6 +758,18 @@ fn sounds_page(paged: &Paged, i: usize, app: &Shared) {
             };
             refresh();
             say(said);
+        });
+    }
+    {
+        let say = say.clone();
+        volume.on_selection_changed(move |_| {
+            if let Some(v) = volume
+                .get_selection()
+                .and_then(|n| volumes.get(n as usize).copied())
+                && let Err(e) = sounds::set_volume(v)
+            {
+                say(format!("Could not change the sounds volume: {e:#}."));
+            }
         });
     }
     list.on_toggled(move |e| {
@@ -890,18 +928,20 @@ pub(crate) fn conversation_dialog(app: &Shared) {
         app.borrow_mut().say("Select a conversation first.");
         return;
     };
-    let (muted, voice_muted, read_aloud, volume) = match &item {
+    let (muted, voice_muted, read_aloud, volume, local_volume) = match &item {
         Item::Channel(c) => (
             c.muted,
             c.voice_muted,
             c.read_aloud,
             c.volume.unwrap_or(100),
+            c.local_volume,
         ),
         Item::Contact(c) => (
             c.muted,
             c.voice_muted,
             c.read_aloud,
             c.volume.unwrap_or(100),
+            c.local_volume,
         ),
     };
     // A contact is a person: "their", not "its".
@@ -930,14 +970,16 @@ pub(crate) fn conversation_dialog(app: &Shared) {
     sizer.add(&mute, 0, SizerFlag::All, gap);
     let voice = CheckBox::builder(&dialog)
         .with_label(match &item {
-            Item::Contact(_) => "Mute their &voice: it plays nowhere, channels included",
-            Item::Channel(_) => "Mute its &voices: nobody in it plays here",
+            Item::Contact(_) => "Mute their v&oice: it plays nowhere, channels included",
+            Item::Channel(_) => "Mute its v&oices: nobody in it plays here",
         })
         .build();
     voice.set_value(voice_muted);
     sizer.add(&voice, 0, SizerFlag::All, gap);
     let volume_label = StaticText::builder(&dialog)
-        .with_label(&format!("&Volume of {voices}"))
+        .with_label(&format!(
+            "&Volume of {voices}, on every device of your account"
+        ))
         .build();
     sizer.add(
         &volume_label,
@@ -945,12 +987,14 @@ pub(crate) fn conversation_dialog(app: &Shared) {
         SizerFlag::Left | SizerFlag::Right | SizerFlag::Top,
         gap,
     );
-    // Steps of 10%, and the volume set now if it is between them.
+    // Steps of 10%, and the volumes set now if they are between them.
     let mut levels: Vec<u16> = (0..=heimdall_proto::MAX_VOLUME).step_by(10).collect();
-    if !levels.contains(&volume) {
-        levels.push(volume);
-        levels.sort_unstable();
+    for v in std::iter::once(volume).chain(local_volume) {
+        if !levels.contains(&v) {
+            levels.push(v);
+        }
     }
+    levels.sort_unstable();
     let level_names: Vec<String> = levels
         .iter()
         .map(|v| {
@@ -962,10 +1006,32 @@ pub(crate) fn conversation_dialog(app: &Shared) {
         })
         .collect();
     let volume_choice = Choice::builder(&dialog)
-        .with_choices(level_names)
+        .with_choices(level_names.clone())
         .with_selection(levels.iter().position(|v| *v == volume).map(|n| n as u32))
         .build();
     sizer.add(&volume_choice, 0, SizerFlag::Expand | SizerFlag::All, gap);
+    let local_label = StaticText::builder(&dialog)
+        .with_label("Volume on this &computer only")
+        .build();
+    sizer.add(
+        &local_label,
+        0,
+        SizerFlag::Left | SizerFlag::Right | SizerFlag::Top,
+        gap,
+    );
+    // First "as the account", then the same steps; the account's volume
+    // as chosen above is the one it follows.
+    let mut local_names = vec!["The same as the account's".to_string()];
+    local_names.extend(level_names.iter().cloned());
+    let local_choice = Choice::builder(&dialog)
+        .with_choices(local_names)
+        .with_selection(Some(
+            local_volume
+                .and_then(|l| levels.iter().position(|v| *v == l))
+                .map_or(0, |n| n as u32 + 1),
+        ))
+        .build();
+    sizer.add(&local_choice, 0, SizerFlag::Expand | SizerFlag::All, gap);
     let label = StaticText::builder(&dialog)
         .with_label(&format!("&Read {its} messages aloud"))
         .build();
@@ -1033,7 +1099,14 @@ pub(crate) fn conversation_dialog(app: &Shared) {
             .and_then(|n| levels.get(n as usize))
             && *chosen != volume
         {
-            a.send(Command::SetVolume(target, *chosen));
+            a.send(Command::SetVolume(target.clone(), *chosen));
+        }
+        let local = local_choice
+            .get_selection()
+            .and_then(|n| (n as usize).checked_sub(1))
+            .and_then(|n| levels.get(n).copied());
+        if local != local_volume {
+            a.send(Command::SetLocalVolume(target, local));
         }
     }
     dialog.destroy();

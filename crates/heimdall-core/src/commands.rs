@@ -47,7 +47,7 @@ impl Item {
                     c.name,
                     crate::engine::describe_audience(c.can_hear, c.online),
                     if c.voice_muted { ", voices muted" } else { "" },
-                    volume_words(c.volume)
+                    volume_words(c.volume, c.local_volume)
                 )
             }
             Item::Contact(c) if is_echo(&c.name) => {
@@ -82,7 +82,7 @@ impl Item {
                 format!(
                     "{name}: contact, {state}{verified}{muted}{}{}{strangers}",
                     if c.voice_muted { ", voice muted" } else { "" },
-                    volume_words(c.volume)
+                    volume_words(c.volume, c.local_volume)
                 )
             }
         }
@@ -416,9 +416,9 @@ Everyday: list (or l) numbers the conversations; go NAME or go NUMBER chooses on
 Commands come in groups: channel, contact, history, account, server, audio, sounds, settings. Each acts on the chosen conversation unless you name one.
 Channels: channel create NAME, or channel create private NAME for an invite-only one. channel join NAME or LINK. channel leave [CHANNEL].
   channel who, channel hear (who can hear, from the encryption, verified or not), channel info, channel share (a link to give out), channel invite NAME. End with in CHANNEL for another than the chosen one, as in channel who in Lobby. ch is short for channel.
-  channel mute and channel unmute; channel read on, off or default reads its messages aloud or not, whatever the app's setting. channel volume PERCENT sets how loud it plays, 0 to 200, or default; a contact's own volume counts too. channel voice off mutes its voices; channel voice on hears them again.
+  channel mute and channel unmute; channel read on, off or default reads its messages aloud or not, whatever the app's setting. channel volume PERCENT sets how loud it plays on every device of your account, 0 to 200, or default; a contact's own volume counts too. channel volume here PERCENT sets it for this computer only; channel volume here account follows the account's again. channel voice off mutes its voices; channel voice on hears them again.
   channel invitations lists invitations waiting; channel invitations join N or decline N answers one; channel invitations auto on joins those from verified contacts at once, auto off has them wait.
-Contacts: contact add ADDRESS, contact remove [NAME], contact words [NAME] shows the safety words, contact verify [NAME], contact unverify [NAME], contact accept [NAME] takes their new keys. contact requests lists who added you; contact requests accept N or decline N answers one. contact hear [NAME] says who can hear your conversation. contact mute [NAME], contact unmute [NAME], contact read on, off or default [NAME]. contact volume PERCENT [NAME] sets how loud they play, everywhere, channels too: 0 to 200, or default. contact voice off [NAME] mutes their voice everywhere; contact voice on hears it again.
+Contacts: contact add ADDRESS, contact remove [NAME], contact words [NAME] shows the safety words, contact verify [NAME], contact unverify [NAME], contact accept [NAME] takes their new keys. contact requests lists who added you; contact requests accept N or decline N answers one. contact hear [NAME] says who can hear your conversation. contact mute [NAME], contact unmute [NAME], contact read on, off or default [NAME]. contact volume PERCENT [NAME] sets how loud they play, everywhere, channels too, on every device of your account: 0 to 200, or default. contact volume here PERCENT [NAME] sets it for this computer only; contact volume here account [NAME] follows the account's again. contact voice off [NAME] mutes their voice everywhere; contact voice on hears it again.
 History: history [NAME] shows what this device kept, each item with a number. history reply N TEXT answers item N of the history last shown, and history reply last TEXT the newest message from someone else in it; the answer says which message it answers, sealed with it. history original N shows the message that item N answers. history clear [NAME], or history clear all, deletes it from this device. history keep [NAME] DAYS HOURS sets how long the server keeps a conversation's messages and voice; history keep [NAME] off keeps none.
 Account: account devices lists the devices that stay logged in as you; account forget-device N logs out number N. account password changes your password and logs out your other devices. account paste asks for a Heimdall link (not shown) and opens it. account link CODE links a new device. account recovery makes a new recovery key. account recover WORDS restores keys on an unlinked device. account startover makes new keys on an unlinked device. account changekeys shuts out every other device. account login after a disconnect. account logout forgets this computer's login and keys, after asking.
   account security shows your second factors. account totp on sets up an authenticator app; account totp confirm CODE finishes; account totp off CODE turns it off. account backup-codes CODE makes new backup codes. account passkeys lists passkeys; account passkey remove N removes one. account code CODE answers a login that asks for a code. account approve CODE logs in a browser that shows that code.
@@ -428,7 +428,7 @@ Server: server motd says the server's message of the day again; it is said by it
 Server admins: server shows sign-ups and accounts. server signups closed, approval or open. server approve NAME, reject NAME, disable NAME, enable NAME. server announce TEXT tells everyone. server motd TEXT sets the message of the day; server motd off clears it. server restart 5m REASON restarts the server in five minutes, telling everyone now and as it comes closer; the reason is optional. server restart off calls it off.
 Audio: audio says the microphone and speakers in use, and whether you are deafened. audio devices lists them, numbered; audio microphone N and audio speakers N choose one, or default. audio deafen stops every voice playing, and again starts them; audio deafen on or off for one way. It holds for every Heimdall app on this computer.
 Settings: settings list shows every setting, its value and what it does. settings get NAME; settings set NAME VALUE, as in settings set display-name Sam Jones or settings set say-listeners off.
-Sounds: sounds show lists each sound, numbered, on or off; sounds play N plays one, sounds off N and sounds on N turn it off and on, sounds set N FILE gives it your own file, sounds reset N the built-in one. sounds lists the sound packs. sounds NAME uses one; sounds built-in goes back to the built-in sounds. sounds new NAME makes a pack from the built-in sounds, to change. sounds play plays them all.
+Sounds: sounds show lists each sound, numbered, on or off; sounds play N plays one, sounds off N and sounds on N turn it off and on, sounds set N FILE gives it your own file, sounds reset N the built-in one. sounds volume PERCENT sets how loud sounds play, 0 to 100, 50 at first. sounds lists the sound packs. sounds NAME uses one; sounds built-in goes back to the built-in sounds. sounds new NAME makes a pack from the built-in sounds, to change. sounds play plays them all.
   settings report FILE saves a diagnostic report to that file, to attach to a bug report: the version, this computer's settings and the last two log files. Nothing is sent anywhere.
 Other: log off, normal, detailed or everything; everything is for hunting one bug, and goes back to normal when Heimdall next starts. quit, or F10.";
 
@@ -623,6 +623,16 @@ fn command(group: &str, word: &str, rest: &str, ctx: &Context) -> Input {
         }
         "volume" => {
             let (level, name) = split_word(rest);
+            if level.eq_ignore_ascii_case("here") {
+                let (level, name) = split_word(name);
+                return match (local_volume(&level), chosen(name, ctx)) {
+                    (Some(level), Ok(target)) => {
+                        Input::Engine(Command::SetLocalVolume(target, level))
+                    }
+                    (None, _) => need(LOCAL_VOLUME_NEEDED),
+                    (_, Err(e)) => Input::Say(e),
+                };
+            }
             match (volume(&level), chosen(name, ctx)) {
                 (Some(level), Ok(target)) => Input::Engine(Command::SetVolume(target, level)),
                 (None, _) => need(VOLUME_NEEDED),
@@ -1064,9 +1074,22 @@ fn channel_command(rest: &str, ctx: &Context) -> Input {
                     }
                     None => need("on or off"),
                 },
-                "volume" => match volume(args) {
-                    Some(level) => Input::Engine(Command::SetVolume(Target::Channel(channel), level)),
-                    None => need(VOLUME_NEEDED),
+                "volume" => match split_word(args) {
+                    (here, level) if here.eq_ignore_ascii_case("here") => {
+                        match local_volume(level) {
+                            Some(level) => Input::Engine(Command::SetLocalVolume(
+                                Target::Channel(channel),
+                                level,
+                            )),
+                            None => need(LOCAL_VOLUME_NEEDED),
+                        }
+                    }
+                    _ => match volume(args) {
+                        Some(level) => {
+                            Input::Engine(Command::SetVolume(Target::Channel(channel), level))
+                        }
+                        None => need(VOLUME_NEEDED),
+                    },
                 },
                 "read" => match read_aloud(&args.to_lowercase()) {
                     Some(read) => {
@@ -1407,7 +1430,19 @@ pub fn audio(arg: &str, deafened: bool) -> Result<Command, String> {
     }
 }
 
-const VOLUME_NEEDED: &str = "a volume in percent, 0 to 200, or default";
+const VOLUME_NEEDED: &str =
+    "a volume in percent, 0 to 200, or default; or here and a volume for this computer only";
+const LOCAL_VOLUME_NEEDED: &str =
+    "a volume for this computer in percent, 0 to 200, or account to follow your account's";
+
+/// This computer's own volume as typed: a volume, or account (or same)
+/// to follow the account's again.
+fn local_volume(word: &str) -> Option<Option<u16>> {
+    match word.trim().to_lowercase().as_str() {
+        "account" | "same" | "off" => Some(None),
+        _ => volume(word).map(Some),
+    }
+}
 
 /// A volume as typed: 150, 150%, or default (100).
 fn volume(word: &str) -> Option<u16> {
@@ -1494,6 +1529,27 @@ mod tests {
         assert_eq!(
             set("contact volume 120 Sam"),
             Some((Target::Contact("Sam@example.org".into()), 120))
+        );
+        let here = |line| match run(line, Some(&current)) {
+            Input::Engine(Command::SetLocalVolume(t, v)) => Some((t, v)),
+            _ => None,
+        };
+        assert_eq!(
+            here("channel volume here 60"),
+            Some((current.clone(), Some(60)))
+        );
+        assert_eq!(
+            here("channel volume here account"),
+            Some((current.clone(), None))
+        );
+        assert_eq!(here("channel volume here loud"), None);
+        assert_eq!(
+            here("contact volume here 150% Sam"),
+            Some((Target::Contact("Sam@example.org".into()), Some(150)))
+        );
+        assert_eq!(
+            here("contact volume here same Sam"),
+            Some((Target::Contact("Sam@example.org".into()), None))
         );
     }
 

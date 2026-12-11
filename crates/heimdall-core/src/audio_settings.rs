@@ -3,7 +3,7 @@
 //! sounds are turned off. Kept in `audio.json` in the app's data folder;
 //! without a data folder they last until the app closes.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -14,7 +14,20 @@ use crate::audio::Tone;
 
 const FILE: &str = "audio.json";
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// How loud sounds play at first, in percent.
+pub const DEFAULT_SOUNDS_VOLUME: u16 = 50;
+/// The loudest sounds play: as the sound file is.
+pub const MAX_SOUNDS_VOLUME: u16 = 100;
+
+fn default_sounds_volume() -> u16 {
+    DEFAULT_SOUNDS_VOLUME
+}
+
+fn is_default_sounds_volume(v: &u16) -> bool {
+    *v == DEFAULT_SOUNDS_VOLUME
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioSettings {
     /// The microphone by name, as [`crate::audio::input_devices`] lists
     /// it; `None` for the system's default.
@@ -30,12 +43,68 @@ pub struct AudioSettings {
     /// Sounds that do not play, by [`Tone::name`].
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub sounds_off: BTreeSet<String>,
+    /// How loud sounds play, in percent of the sound file, 0 to
+    /// [`MAX_SOUNDS_VOLUME`]; voices are not changed by it.
+    #[serde(
+        default = "default_sounds_volume",
+        skip_serializing_if = "is_default_sounds_volume"
+    )]
+    pub sounds_volume: u16,
+    /// This computer's own volume for conversations, in percent, by
+    /// account address and then conversation; where none is set, the
+    /// account's counts.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub volumes: BTreeMap<String, BTreeMap<String, u16>>,
+}
+
+impl Default for AudioSettings {
+    fn default() -> Self {
+        AudioSettings {
+            microphone: None,
+            speakers: None,
+            deafened: false,
+            sounds_off: BTreeSet::new(),
+            sounds_volume: DEFAULT_SOUNDS_VOLUME,
+            volumes: BTreeMap::new(),
+        }
+    }
 }
 
 impl AudioSettings {
+    /// What sound samples are multiplied by.
+    pub fn sounds_gain(&self) -> f32 {
+        f32::from(self.sounds_volume.min(MAX_SOUNDS_VOLUME)) / 100.0
+    }
+
     /// Whether a sound plays.
     pub fn sound_on(&self, tone: Tone) -> bool {
         !self.sounds_off.contains(tone.name())
+    }
+
+    /// This computer's own volume for a conversation of an account.
+    pub fn volume(&self, account: &str, conversation: &str) -> Option<u16> {
+        self.volumes
+            .get(&account.to_lowercase())?
+            .get(conversation)
+            .copied()
+    }
+
+    /// Sets or, with `None`, clears this computer's own volume for a
+    /// conversation of an account.
+    pub fn set_volume(&mut self, account: &str, conversation: &str, percent: Option<u16>) {
+        let account = account.to_lowercase();
+        let of_account = self.volumes.entry(account.clone()).or_default();
+        match percent {
+            Some(p) => {
+                of_account.insert(conversation.to_string(), p);
+            }
+            None => {
+                of_account.remove(conversation);
+            }
+        }
+        if of_account.is_empty() {
+            self.volumes.remove(&account);
+        }
     }
 }
 
@@ -116,5 +185,17 @@ mod tests {
         // Something unknown in the file does not lose the rest.
         let old: AudioSettings = serde_json::from_str(r#"{"deafened":true,"later":1}"#).unwrap();
         assert!(old.deafened);
+        assert_eq!(old.sounds_volume, DEFAULT_SOUNDS_VOLUME);
+        assert_eq!(old.sounds_gain(), 0.5);
+        // A computer's own volumes, per account; clearing the last one
+        // leaves nothing behind.
+        s.set_volume("Kim@Example.org", "contact:sam@example.org", Some(80));
+        assert_eq!(
+            s.volume("kim@example.org", "contact:sam@example.org"),
+            Some(80)
+        );
+        assert_eq!(s.volume("sam@example.org", "contact:sam@example.org"), None);
+        s.set_volume("kim@example.org", "contact:sam@example.org", None);
+        assert!(s.volumes.is_empty());
     }
 }

@@ -593,11 +593,50 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             .unwrap_or_default()
     }
 
+    /// This computer's own volume for a conversation, if it has one.
+    pub(super) fn local_volume(&self, target: &Target) -> Option<u16> {
+        let key = prefs_key(target, |n| self.contact_address(n));
+        crate::audio_settings::get().volume(&self.address, &key)
+    }
+
+    /// Sets or clears this computer's own volume for a conversation, and
+    /// says what plays now.
+    pub(super) fn set_local_volume(&mut self, target: Target, percent: Option<u16>) {
+        if self.room_of(&target).is_none() {
+            self.say(format!("{} is not in your lists.", target_name(&target)));
+            return;
+        }
+        let key = prefs_key(&target, |n| self.contact_address(n));
+        let account = self.address.clone();
+        if let Err(e) = crate::audio_settings::update(|s| s.set_volume(&account, &key, percent)) {
+            self.say(format!("Could not keep the volume: {e:#}."));
+            return;
+        }
+        let name = target_name(&target).to_string();
+        let account_volume = self.prefs(&target).volume.unwrap_or(100);
+        self.say(match percent {
+            Some(p) => format!(
+                "{name}: volume {p}% on this computer, whatever your account says ({account_volume}%)."
+            ),
+            None => format!("{name}: volume as your account says, {account_volume}%."),
+        });
+        self.lists_changed();
+    }
+
+    /// How loud a conversation plays here, in percent: this computer's
+    /// own volume, or else the account's.
+    fn volume_here(&self, target: &Target) -> u16 {
+        self.local_volume(target)
+            .or(self.prefs(target).volume)
+            .unwrap_or(100)
+    }
+
     /// How loud a turn plays, as a gain: the conversation's volume, and in
-    /// a channel also the talker's own, if they are a contact.
+    /// a channel also the talker's own, if they are a contact. Each is
+    /// this computer's own where it has one, else the account's.
     pub(super) fn gain_for(&self, heard: Option<&Target>, talker: Option<&str>) -> f32 {
-        let percent = |prefs: ConversationPrefs| f32::from(prefs.volume.unwrap_or(100)) / 100.0;
-        let mut gain = heard.map_or(1.0, |t| percent(self.prefs(t)));
+        let percent = |target: &Target| f32::from(self.volume_here(target)) / 100.0;
+        let mut gain = heard.map_or(1.0, percent);
         if let (Some(Target::Channel(_)), Some(address)) = (heard, talker)
             && let Some(c) = self
                 .vault
@@ -605,7 +644,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 .iter()
                 .find(|c| c.added && self.contact_address(&c.name) == address)
         {
-            gain *= percent(self.prefs(&Target::Contact(c.name.clone())));
+            gain *= percent(&Target::Contact(c.name.clone()));
         }
         gain
     }

@@ -84,6 +84,7 @@ pub fn allowed(command: &Command) -> bool {
             | Command::DeclineInvitation(_)
             | Command::DeclineContact(_)
             | Command::SetVoiceMuted(..)
+            | Command::SetLocalVolume(..)
             | Command::SetDeafened(_)
             | Command::UseDevices { .. }
             | Command::SetAutoJoin(_)

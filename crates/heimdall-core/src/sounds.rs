@@ -216,7 +216,8 @@ pub fn chosen_text(name: Option<&str>, problems: &[String]) -> String {
 /// `sounds NAME` or `sounds built-in` chooses one, `sounds new NAME` makes
 /// a pack from the built-in sounds, `sounds play` plays them all.
 /// `sounds show` lists each sound; `sounds play N`, `on N`, `off N`,
-/// `set N FILE` and `reset N` act on one.
+/// `set N FILE` and `reset N` act on one; `sounds volume [PERCENT]` says
+/// or sets how loud they play.
 pub fn command(arg: &str) -> String {
     let arg = arg.trim();
     let (word, rest) = match arg.split_once(char::is_whitespace) {
@@ -230,12 +231,16 @@ pub fn command(arg: &str) -> String {
             let folder = sounds_dir()
                 .map(|d| format!(" Packs are folders in {}.", d.display()))
                 .unwrap_or_default();
+            let volume = crate::audio_settings::get().sounds_volume;
             if packs.is_empty() {
                 format!(
-                    "Sounds: {current}. There are no sound packs yet: sounds new NAME makes one from the built-in sounds.{folder}"
+                    "Sounds: {current}, volume {volume}%. There are no sound packs yet: sounds new NAME makes one from the built-in sounds.{folder}"
                 )
             } else {
-                format!("Sounds: {current}. Packs: {}.{folder}", packs.join(", "))
+                format!(
+                    "Sounds: {current}, volume {volume}%. Packs: {}.{folder}",
+                    packs.join(", ")
+                )
             }
         }
         "show" | "each" => rows()
@@ -272,6 +277,32 @@ pub fn command(arg: &str) -> String {
                 (Some(tone), file) => match set_file(tone, Path::new(file)) {
                     Ok(()) => format!("{} plays your file now.", tone.describe()),
                     Err(e) => format!("Could not use it: {e:#}."),
+                },
+            }
+        }
+        "volume" if rest.is_empty() => format!(
+            "Sounds play at {}%. sounds volume PERCENT changes it, 0 to {}.",
+            crate::audio_settings::get().sounds_volume,
+            crate::audio_settings::MAX_SOUNDS_VOLUME
+        ),
+        "volume" => {
+            let word = rest.trim().trim_end_matches('%').to_lowercase();
+            let percent = if matches!(word.as_str(), "default" | "reset") {
+                Some(crate::audio_settings::DEFAULT_SOUNDS_VOLUME)
+            } else {
+                word.parse::<u16>()
+                    .ok()
+                    .filter(|v| *v <= crate::audio_settings::MAX_SOUNDS_VOLUME)
+            };
+            match percent {
+                None => format!(
+                    "Type sounds volume followed by a volume in percent, 0 to {}, or default ({}).",
+                    crate::audio_settings::MAX_SOUNDS_VOLUME,
+                    crate::audio_settings::DEFAULT_SOUNDS_VOLUME
+                ),
+                Some(p) => match set_volume(p) {
+                    Ok(()) => format!("Sounds play at {p}% now."),
+                    Err(e) => format!("Could not change it: {e:#}."),
                 },
             }
         }
@@ -312,6 +343,16 @@ pub fn command(arg: &str) -> String {
             }
         }
     }
+}
+
+/// Sets how loud sounds play, for every Heimdall app on this computer,
+/// and plays one at that volume.
+pub fn set_volume(percent: u16) -> anyhow::Result<()> {
+    crate::audio_settings::update(|s| {
+        s.sounds_volume = percent.min(crate::audio_settings::MAX_SOUNDS_VOLUME)
+    })?;
+    preview(Tone::Message);
+    Ok(())
 }
 
 fn no_such_sound(word: &str) -> String {

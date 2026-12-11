@@ -829,8 +829,13 @@ impl Playback {
 
     /// The incoming talk turn ended: play what is left, then the end tone.
     pub fn voice_ended(&self, stream: u32) {
-        let tone = if crate::audio_settings::get().sound_on(Tone::IncomingEnd) {
+        let settings = crate::audio_settings::get();
+        let tone = if settings.sound_on(Tone::IncomingEnd) {
+            let gain = settings.sounds_gain();
             crate::sounds::samples(Tone::IncomingEnd, self.rate)
+                .into_iter()
+                .map(|s| s * gain)
+                .collect()
         } else {
             Vec::new()
         };
@@ -849,14 +854,15 @@ impl Playback {
         }
     }
 
-    /// Plays samples at the speakers' rate right away, mixed over any
-    /// voice.
+    /// Plays sound samples at the speakers' rate right away, mixed over
+    /// any voice, as loud as the sounds volume says.
     fn play(&self, samples: Vec<f32>) {
+        let gain = crate::audio_settings::get().sounds_gain();
         let mut p = self.shared.lock();
         // A flood of turns starting cannot queue tones without end: past
         // a couple of seconds of them, more are skipped.
         if p.tones.len() < self.rate as usize * MAX_TONES_SECONDS {
-            p.tones.extend(samples);
+            p.tones.extend(samples.into_iter().map(|s| s * gain));
         }
     }
 }

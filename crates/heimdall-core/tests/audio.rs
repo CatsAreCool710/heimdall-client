@@ -1,6 +1,7 @@
-//! Voice mute and deafening. Deafening is this computer's, shared by
-//! every session in the process, so these run in their own process: a
-//! deafened session would leave the others in `engine.rs` hearing nothing.
+//! Voice mute, deafening and this computer's own volumes. Deafening and
+//! the volumes are this computer's, shared by every session in the
+//! process, so these run in their own process, one test at a time: a
+//! deafened session would leave the others hearing nothing.
 
 mod common;
 
@@ -10,8 +11,12 @@ use common::*;
 use heimdall_core::engine::{Command, Event};
 use heimdall_proto::Target;
 
+/// Held by each test, so one test's deafening or volumes are not another's.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test(flavor = "multi_thread")]
 async fn muted_voices_and_deafening_are_not_heard() {
+    let _turn = ONE_AT_A_TIME.lock().await;
     let server = start_server().await;
     let mut kim = Client::logged_in(&server, "Kim").await;
     let mut sam = Client::logged_in(&server, "Sam").await;
@@ -52,4 +57,58 @@ async fn muted_voices_and_deafening_are_not_heard() {
     kim.send(Command::TalkStop);
     sam.wait_say("Kim done").await;
     assert!(frames(&sam) > 0, "{:?}", sam.played());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn this_computer_s_own_volume_counts_over_the_account_s() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    befriend(&mut kim, &mut sam).await;
+    let kim_here = Target::Contact("Kim".into());
+    let kim_local_is = |want: Option<u16>| {
+        move |_: &[heimdall_proto::ChannelInfo], contacts: &[heimdall_proto::ContactInfo]| {
+            contacts
+                .iter()
+                .any(|c| c.name == "Kim" && c.local_volume == want)
+        }
+    };
+
+    // The account says 150%, this computer 50%: 50% plays.
+    sam.send(Command::SetVolume(kim_here.clone(), 150));
+    sam.wait_say("volume 150%").await;
+    sam.send(Command::SetLocalVolume(kim_here.clone(), Some(50)));
+    sam.wait_say("Kim: volume 50% on this computer, whatever your account says (150%).")
+        .await;
+    sam.wait_lists(kim_local_is(Some(50))).await;
+    let turn = |kim: &mut Client| {
+        kim.send(Command::TalkStart(Target::Contact("Sam".into())));
+    };
+    turn(&mut kim);
+    kim.wait(is_talking).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    kim.send(Command::TalkStop);
+    sam.wait_say("Kim done").await;
+    assert!(
+        sam.played().iter().any(|p| p == "gain 0.5"),
+        "{:?}",
+        sam.played()
+    );
+
+    // Following the account again: 150%.
+    sam.send(Command::SetLocalVolume(kim_here, None));
+    sam.wait_say("Kim: volume as your account says, 150%.")
+        .await;
+    sam.wait_lists(kim_local_is(None)).await;
+    turn(&mut kim);
+    kim.wait(is_talking).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    kim.send(Command::TalkStop);
+    sam.wait_say("Kim done").await;
+    assert!(
+        sam.played().iter().any(|p| p == "gain 1.5"),
+        "{:?}",
+        sam.played()
+    );
 }

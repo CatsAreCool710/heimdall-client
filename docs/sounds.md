@@ -51,6 +51,7 @@ In the terminal clients:
 | `sounds off N`, `sounds on N` | Turns one off or on. |
 | `sounds set N FILE` | Copies your file into the pack in use as that sound. |
 | `sounds reset N` | Takes the pack's own file out, so the built-in sound plays. |
+| `sounds volume PERCENT` | How loud sounds play, 0 to 100, or `default` for 50. Voices are not changed. |
 
 In the desktop app, all of this is on the Sounds page of its settings.
 
