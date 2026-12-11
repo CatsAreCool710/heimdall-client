@@ -234,6 +234,7 @@ For a channel's admins:
 | `channel ban NAME`, `channel unban NAME` | Bans or lets back in. Banning asks first, and in an invite-only channel moves it to a new key. |
 | `channel admin NAME`, `channel unadmin NAME` | Makes or unmakes an admin. |
 | `channel keep DAYS HOURS`, `channel keep off` | How long the server keeps the channel's history. |
+| `channel quality LOWEST HIGHEST`, `channel quality ONE`, `channel quality any` | The voice quality members send at: `very-low`, `low`, `standard` or `high`. |
 | `channel private` | Makes it invite-only, after asking: members move to a new key and the server forgets its name. |
 | `channel public` | Makes it public, after asking. |
 | `channel welcome TEXT`, `channel welcome off` | Sets or clears the chosen channel's welcome message. |

@@ -9,6 +9,7 @@ use std::time::Duration;
 use common::*;
 use heimdall_core::engine::{self, Command, Event, Hidden, Login, Moderate, Refusal, Secret};
 use heimdall_e2ee::RoomKey;
+use heimdall_proto::moderation::{QualityRange, VoiceQuality};
 use heimdall_proto::{AdminRequest, Availability, ClientMessage, Status, Target};
 
 #[tokio::test(flavor = "multi_thread")]
@@ -562,6 +563,29 @@ async fn channel_admins_take_over_set_limits_and_ban() {
     sam.wait_say("Kim talking in General").await;
     kim.send(Command::TalkStop);
     sam.wait_say("Kim done").await;
+
+    // A quality rule: everyone sends at very low there, so the turn's
+    // signed note says Codec2 and Sam's speakers decode it so.
+    kim.send(moderate(Moderate::Quality(Some(QualityRange {
+        lowest: VoiceQuality::VeryLow,
+        highest: VoiceQuality::VeryLow,
+    }))));
+    sam.wait_say("Voice in General is now sent at very low quality only")
+        .await;
+    sam.send(moderate(Moderate::Show));
+    sam.wait_say("Voice is sent at very low quality only").await;
+    kim.send(Command::TalkStart(general.clone()));
+    sam.wait_say("Kim talking in General").await;
+    kim.send(Command::TalkStop);
+    sam.wait_say("Kim done").await;
+    assert!(
+        sam.played().iter().any(|p| p == "start Codec2"),
+        "{:?}",
+        sam.played()
+    );
+    kim.send(moderate(Moderate::Quality(None)));
+    sam.wait_say("Voice in General is now sent at any quality")
+        .await;
 
     // Solo on another conversation: General is not heard.
     sam.send(Command::Solo(Some(echo())));

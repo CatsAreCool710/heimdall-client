@@ -16,17 +16,63 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 #[cfg(not(target_os = "android"))]
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
 use heimdall_proto::{FRAME_SAMPLES, SAMPLE_RATE};
+
+pub use crate::audio_settings::Quality;
 use opusic_c::{Application, Bitrate, Channels, Decoder, Encoder, InbandFec, SampleRate, Signal};
 
-/// Opus bitrate. Constant bitrate on purpose: with variable bitrate the size
-/// of each packet follows the speech, which leaks words even when encrypted.
-const BITRATE: u32 = 24_000;
+/// What a turn's voice is encoded with. Named in the turn's sealed and
+/// signed talk note, so listeners know and the server does not.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Codec {
+    /// Opus, for every quality but the lowest.
+    #[default]
+    Opus,
+    /// Codec2 at 3,200 bit/s, 8 kHz, for [`Quality::VeryLow`].
+    Codec2,
+}
 
-/// With low data on ([`crate::audio_settings::AudioSettings::low_data`]):
-/// half the bitrate, still constant, in 60 ms packets, a third as many,
-/// as the packets' own headers cost about as much as the voice in them.
-const LOW_DATA_BITRATE: u32 = 12_000;
-const LOW_DATA_FRAME_SAMPLES: usize = FRAME_SAMPLES * 3;
+/// What a quality is encoded with.
+pub fn codec_of(quality: Quality) -> Codec {
+    match quality {
+        Quality::VeryLow => Codec::Codec2,
+        _ => Codec::Opus,
+    }
+}
+
+/// Opus's bitrate for a quality. Constant bitrate on purpose: with
+/// variable bitrate the size of each packet follows the speech, which
+/// leaks words even when encrypted.
+fn bitrate(quality: Quality) -> u32 {
+    match quality {
+        Quality::VeryLow | Quality::Low => 12_000,
+        Quality::Standard => 24_000,
+        Quality::High => 48_000,
+    }
+}
+
+/// Samples at 48 kHz in each packet: 60 ms at low quality and below, a
+/// third as many packets, as their headers cost about as much as the
+/// voice in them; 20 ms otherwise.
+fn packet_samples(quality: Quality) -> usize {
+    match quality {
+        Quality::VeryLow | Quality::Low => FRAME_SAMPLES * 3,
+        Quality::Standard | Quality::High => FRAME_SAMPLES,
+    }
+}
+
+/// Codec2's rate, mode and frames: 3,200 bit/s, 20 ms frames of 8 bytes,
+/// three to a packet. Each packet also carries the one before's frames,
+/// so one packet lost is played from the next: Codec2 has no loss
+/// concealment of its own, and this costs 24 bytes a packet.
+const CODEC2_RATE: u32 = 8_000;
+const CODEC2_MODE: codec2::Codec2Mode = codec2::Codec2Mode::MODE_3200;
+const CODEC2_FRAME_SAMPLES: usize = 160;
+const CODEC2_FRAME_BYTES: usize = 8;
+const CODEC2_FRAMES: usize = 3;
+const CODEC2_PACKET_BYTES: usize = CODEC2_FRAME_BYTES * CODEC2_FRAMES;
+/// Scales Codec2's 16-bit samples to and from ours.
+const I16_SCALE: f32 = 32_767.0;
 
 /// The loss Opus prepares for: each packet carries a rough copy of the
 /// one before (in-band FEC), so one lost is rebuilt from the next.
@@ -45,11 +91,15 @@ const MOST_PREBUFFER_MS: u32 = 800;
 /// How much the wait shrinks after a smooth turn.
 const PREBUFFER_STEP_MS: u32 = 20;
 
-/// How long an Opus packet plays: 20 ms, or 60 with low data.
-pub fn packet_duration(packet: &[u8]) -> std::time::Duration {
-    let samples = opusic_c::utils::get_nb_samples(packet, SampleRate::Hz48000)
-        .unwrap_or(FRAME_SAMPLES)
-        .min(MAX_PACKET_SAMPLES);
+/// How long a packet plays: an Opus packet says, 20 or 60 ms; Codec2's
+/// are always 60.
+pub fn packet_duration(codec: Codec, packet: &[u8]) -> std::time::Duration {
+    let samples = match codec {
+        Codec::Opus => opusic_c::utils::get_nb_samples(packet, SampleRate::Hz48000)
+            .unwrap_or(FRAME_SAMPLES)
+            .min(MAX_PACKET_SAMPLES),
+        Codec::Codec2 => FRAME_SAMPLES * CODEC2_FRAMES,
+    };
     std::time::Duration::from_micros(samples as u64 * 1_000_000 / u64::from(SAMPLE_RATE))
 }
 
@@ -170,8 +220,8 @@ pub fn resample_all(from: u32, to: u32, input: &[f32]) -> Vec<f32> {
 enum Chunk {
     /// Mono samples at the device rate.
     Samples(Vec<f32>),
-    /// Talk turn n begins: drop anything left over.
-    Reset(u64),
+    /// Talk turn n begins, at this quality: drop anything left over.
+    Reset(u64, Quality),
     /// Talk turn n ended: encode what is left, then send the end marker.
     /// Ignored when another turn has begun since.
     Flush(u64),
@@ -371,10 +421,11 @@ impl Capture {
         })
     }
 
-    pub fn begin_turn(&self) {
+    /// Starts a turn, sent at `quality`.
+    pub fn begin_turn(&self, quality: Quality) {
         let turn = self.gate.next();
         // The encoder hears of the turn before any of its samples.
-        let _ = self.chunks.send(Chunk::Reset(turn));
+        let _ = self.chunks.send(Chunk::Reset(turn, quality));
         self.gate.open(turn);
     }
 
@@ -431,11 +482,15 @@ where
     Ok(stream)
 }
 
-fn new_encoder(low_data: bool) -> Encoder {
+fn new_opus_encoder(quality: Quality) -> Encoder {
     let mut enc =
         Encoder::new(Channels::Mono, SampleRate::Hz48000, Application::Voip).expect("opus encoder");
-    let bitrate = if low_data { LOW_DATA_BITRATE } else { BITRATE };
-    enc.set_bitrate(Bitrate::Value(bitrate))
+    if quality == Quality::High {
+        // All of what was heard, to 20 kHz.
+        enc.set_bandwidth(opusic_c::Bandwidth::Full)
+            .expect("set bandwidth");
+    }
+    enc.set_bitrate(Bitrate::Value(bitrate(quality)))
         .expect("set bitrate");
     enc.set_vbr(false).expect("set cbr");
     enc.set_signal(Signal::Voice).expect("set signal");
@@ -445,15 +500,101 @@ fn new_encoder(low_data: bool) -> Encoder {
     enc
 }
 
-/// Turns microphone samples into the Opus frames a turn sends: resampled
-/// to 48 kHz, cut into 20 ms frames, constant bitrate. For the desktop's
-/// own capture, and for apps that capture the microphone themselves
-/// (Android, through heimdall-mobile).
+/// The codec a turn is encoded with.
+enum VoiceEncoder {
+    Opus(Encoder),
+    Codec2(Box<Codec2Encoder>),
+}
+
+/// Codec2's encoder, with what it keeps between packets.
+struct Codec2Encoder {
+    codec: codec2::Codec2,
+    /// From 48 kHz to Codec2's 8.
+    down: Resampler,
+    /// Samples at 8 kHz not yet a whole packet.
+    low: Vec<f32>,
+    /// The packet before's frames, sent again with the next.
+    last: Vec<u8>,
+}
+
+impl VoiceEncoder {
+    fn new(quality: Quality) -> Self {
+        match codec_of(quality) {
+            Codec::Opus => VoiceEncoder::Opus(new_opus_encoder(quality)),
+            Codec::Codec2 => VoiceEncoder::Codec2(Box::new(Codec2Encoder {
+                codec: codec2::Codec2::new(CODEC2_MODE),
+                down: Resampler::new(SAMPLE_RATE, CODEC2_RATE),
+                low: Vec::with_capacity(CODEC2_FRAME_SAMPLES * CODEC2_FRAMES * 2),
+                last: Vec::new(),
+            })),
+        }
+    }
+
+    /// Encodes a packet's worth of samples at 48 kHz into `out`: one
+    /// packet, or for Codec2 as many as its resampler has made whole.
+    fn encode(&mut self, samples: &[f32], out: &mut Vec<Vec<u8>>) {
+        match self {
+            VoiceEncoder::Opus(encoder) => {
+                let mut packet = Vec::with_capacity(1275);
+                match encoder.encode_float_to_vec(samples, &mut packet) {
+                    Ok(_) => out.push(packet),
+                    Err(e) => tracing::warn!("opus encode error: {e:?}"),
+                }
+            }
+            VoiceEncoder::Codec2(c) => {
+                c.down.process(samples, &mut c.low);
+                c.packets(false, out);
+            }
+        }
+    }
+
+    /// The end of a turn: Codec2's last part packet, padded with silence.
+    fn finish(&mut self, out: &mut Vec<Vec<u8>>) {
+        if let VoiceEncoder::Codec2(c) = self {
+            c.packets(true, out);
+        }
+    }
+}
+
+impl Codec2Encoder {
+    /// The whole packets waiting; at the end of a turn (`end`), the rest
+    /// too, padded with silence.
+    fn packets(&mut self, end: bool, out: &mut Vec<Vec<u8>>) {
+        const PACKET: usize = CODEC2_FRAME_SAMPLES * CODEC2_FRAMES;
+        if end && !self.low.is_empty() {
+            let whole = self.low.len().div_ceil(PACKET) * PACKET;
+            self.low.resize(whole, 0.0);
+        }
+        let mut speech = [0i16; CODEC2_FRAME_SAMPLES];
+        while self.low.len() >= PACKET {
+            let mut packet = vec![0u8; CODEC2_PACKET_BYTES];
+            let (frames, _) = self.low[..PACKET].as_chunks::<CODEC2_FRAME_SAMPLES>();
+            let (bits, _) = packet.as_chunks_mut::<CODEC2_FRAME_BYTES>();
+            for (frame, bits) in frames.iter().zip(bits) {
+                for (s, f) in speech.iter_mut().zip(frame) {
+                    *s = (f.clamp(-1.0, 1.0) * I16_SCALE) as i16;
+                }
+                self.codec.encode(bits, &speech);
+            }
+            self.low.drain(..PACKET);
+            let this = packet.clone();
+            packet.extend_from_slice(&self.last);
+            self.last = this;
+            out.push(packet);
+        }
+    }
+}
+
+/// Turns microphone samples into the packets a turn sends: resampled to
+/// 48 kHz, cleaned up as the settings say, and encoded at the quality
+/// asked for, at a constant bitrate. For the desktop's own capture, and
+/// for apps that capture the microphone themselves (Android, through
+/// heimdall-mobile).
 pub struct MicEncoder {
-    encoder: Encoder,
-    /// Samples a packet holds: 20 ms, or 60 with low data.
+    encoder: VoiceEncoder,
+    /// Samples at 48 kHz a packet holds.
     frame: usize,
-    low_data: bool,
+    quality: Quality,
     input_rate: u32,
     resampler: Resampler,
     /// Takes out noise, when it is on; read again at each turn's start.
@@ -462,22 +603,25 @@ pub struct MicEncoder {
 }
 
 impl MicEncoder {
-    /// For samples at `input_rate` Hz, mono.
+    /// For samples at `input_rate` Hz, mono, at the quality the settings
+    /// say.
     pub fn new(input_rate: u32) -> Self {
-        Self::with_low_data(input_rate, crate::audio_settings::get().low_data)
+        Self::with_quality(input_rate, crate::audio_settings::get().quality)
     }
 
-    /// As [`MicEncoder::new`], with low data on or off whatever the
-    /// settings say.
-    pub fn with_low_data(input_rate: u32, low_data: bool) -> Self {
+    /// As [`MicEncoder::new`], at the quality given. High needs a
+    /// microphone that records at 44.1 or 48 kHz: from a slower one it
+    /// would only send more of the same, so it is sent at standard.
+    pub fn with_quality(input_rate: u32, quality: Quality) -> Self {
+        let quality = if quality == Quality::High && input_rate < 44_100 {
+            Quality::Standard
+        } else {
+            quality
+        };
         MicEncoder {
-            encoder: new_encoder(low_data),
-            frame: if low_data {
-                LOW_DATA_FRAME_SAMPLES
-            } else {
-                FRAME_SAMPLES
-            },
-            low_data,
+            encoder: VoiceEncoder::new(quality),
+            frame: packet_samples(quality),
+            quality,
             input_rate,
             resampler: Resampler::new(input_rate, SAMPLE_RATE),
             denoiser: Denoiser::new(crate::audio_settings::get().noise_suppression),
@@ -485,7 +629,12 @@ impl MicEncoder {
         }
     }
 
-    /// Takes samples; returns the frames now complete, in order.
+    /// The quality it encodes at.
+    pub fn quality(&self) -> Quality {
+        self.quality
+    }
+
+    /// Takes samples; returns the packets now complete, in order.
     pub fn push(&mut self, samples: &[f32]) -> Vec<Vec<u8>> {
         match &mut self.denoiser {
             Some(d) => {
@@ -494,57 +643,38 @@ impl MicEncoder {
             }
             None => self.resampler.process(samples, &mut self.pending),
         }
-        let mut frames = Vec::new();
+        let mut packets = Vec::new();
         while self.pending.len() >= self.frame {
-            frames.extend(self.encode());
+            self.encoder
+                .encode(&self.pending[..self.frame], &mut packets);
             self.pending.drain(..self.frame);
         }
-        frames
+        packets
     }
 
-    /// Ends a turn: what is left, padded with silence to whole frames.
-    /// Usually one frame or none; two when the denoiser held some back.
+    /// Ends a turn: what is left, padded with silence to whole packets.
+    /// Usually one packet or none; two when the denoiser held some back.
     pub fn flush(&mut self) -> Vec<Vec<u8>> {
         if let Some(d) = &mut self.denoiser {
             d.drain(&mut self.pending);
         }
-        let mut frames = Vec::new();
+        let mut packets = Vec::new();
         while !self.pending.is_empty() {
             if self.pending.len() < self.frame {
                 self.pending.resize(self.frame, 0.0);
             }
-            frames.extend(self.encode());
+            self.encoder
+                .encode(&self.pending[..self.frame], &mut packets);
             self.pending.drain(..self.frame);
         }
-        frames
+        self.encoder.finish(&mut packets);
+        packets
     }
 
-    /// Starts afresh for a new turn, with the noise suppression and low
-    /// data the settings say now.
-    pub fn reset(&mut self) {
-        let settings = crate::audio_settings::get();
-        self.pending.clear();
-        self.resampler = Resampler::new(self.input_rate, SAMPLE_RATE);
-        self.denoiser = Denoiser::new(settings.noise_suppression);
-        if settings.low_data != self.low_data {
-            *self = MicEncoder::with_low_data(self.input_rate, settings.low_data);
-        } else {
-            let _ = self.encoder.reset();
-        }
-    }
-
-    fn encode(&mut self) -> Option<Vec<u8>> {
-        let mut out = Vec::with_capacity(1275);
-        match self
-            .encoder
-            .encode_float_to_vec(&self.pending[..self.frame], &mut out)
-        {
-            Ok(_) => Some(out),
-            Err(e) => {
-                tracing::warn!("opus encode error: {e:?}");
-                None
-            }
-        }
+    /// Starts afresh for a new turn at `quality`, with the noise
+    /// suppression the settings say now.
+    pub fn reset(&mut self, quality: Quality) {
+        *self = MicEncoder::with_quality(self.input_rate, quality);
     }
 }
 
@@ -673,9 +803,9 @@ fn encoder_thread(
 
     while let Ok(chunk) = chunks.recv() {
         match chunk {
-            Chunk::Reset(new) => {
+            Chunk::Reset(new, quality) => {
                 turn = new;
-                encoder.reset();
+                encoder.reset(quality);
             }
             Chunk::Samples(samples) => {
                 for frame in encoder.push(&samples) {
@@ -703,9 +833,16 @@ fn encoder_thread(
 // Decoding
 // ---------------------------------------------------------------------------
 
+/// The codec an incoming turn is decoded with, and its resampler to the
+/// speakers' rate.
+enum VoiceDecoder {
+    Opus(Decoder),
+    Codec2(Box<codec2::Codec2>),
+}
+
 /// Decodes one incoming talk turn and converts it to the speaker's rate.
 pub struct StreamDecoder {
-    decoder: Decoder,
+    decoder: VoiceDecoder,
     resampler: Resampler,
     next_seq: u32,
     /// How long the last packet was, in samples: what a lost one is
@@ -714,18 +851,31 @@ pub struct StreamDecoder {
 }
 
 impl StreamDecoder {
-    pub fn new(output_rate: u32) -> Self {
+    pub fn new(output_rate: u32, codec: Codec) -> Self {
+        let (decoder, rate) = match codec {
+            Codec::Opus => (
+                VoiceDecoder::Opus(
+                    Decoder::new(Channels::Mono, SampleRate::Hz48000).expect("opus decoder"),
+                ),
+                SAMPLE_RATE,
+            ),
+            Codec::Codec2 => (
+                VoiceDecoder::Codec2(Box::new(codec2::Codec2::new(CODEC2_MODE))),
+                CODEC2_RATE,
+            ),
+        };
         StreamDecoder {
-            decoder: Decoder::new(Channels::Mono, SampleRate::Hz48000).expect("opus decoder"),
-            resampler: Resampler::new(SAMPLE_RATE, output_rate),
+            decoder,
+            resampler: Resampler::new(rate, output_rate),
             next_seq: 0,
             last: FRAME_SAMPLES,
         }
     }
 
-    /// Decodes a packet, concealing up to a few lost packets before it:
-    /// the one just before from the copy this one carries (in-band FEC),
-    /// any others by Opus's loss concealment.
+    /// Decodes a packet, filling in up to a few lost packets before it:
+    /// the one just before from the copy this one carries (Opus's in-band
+    /// FEC, or Codec2's packet before), any others by Opus's loss
+    /// concealment, or silence for Codec2.
     pub fn decode(&mut self, seq: u32, packet: &[u8]) -> Vec<f32> {
         if seq < self.next_seq {
             return Vec::new(); // duplicate or out of order; drop it
@@ -735,35 +885,63 @@ impl StreamDecoder {
         if seq - self.next_seq > 500 {
             return Vec::new();
         }
-        let this = opusic_c::utils::get_nb_samples(packet, SampleRate::Hz48000)
-            .unwrap_or(self.last)
-            .clamp(1, MAX_PACKET_SAMPLES);
-        let mut pcm = Vec::with_capacity(this * 2);
         let missing = (seq - self.next_seq).min(5);
-        for n in 0..missing {
-            let rebuilt = n + 1 == missing
-                && self
-                    .decoder
-                    .decode_float_to_vec(packet, &mut pcm, self.last, true)
-                    .is_ok();
-            if !rebuilt {
-                let _ = self
-                    .decoder
-                    .decode_float_to_vec(&[], &mut pcm, self.last, false);
+        let pcm = match &mut self.decoder {
+            VoiceDecoder::Opus(decoder) => {
+                let this = opusic_c::utils::get_nb_samples(packet, SampleRate::Hz48000)
+                    .unwrap_or(self.last)
+                    .clamp(1, MAX_PACKET_SAMPLES);
+                let mut pcm = Vec::with_capacity(this * 2);
+                for n in 0..missing {
+                    let rebuilt = n + 1 == missing
+                        && decoder
+                            .decode_float_to_vec(packet, &mut pcm, self.last, true)
+                            .is_ok();
+                    if !rebuilt {
+                        let _ = decoder.decode_float_to_vec(&[], &mut pcm, self.last, false);
+                    }
+                }
+                if let Err(e) =
+                    decoder.decode_float_to_vec(packet, &mut pcm, MAX_PACKET_SAMPLES, false)
+                {
+                    tracing::debug!("opus decode error: {e:?}");
+                }
+                self.last = this;
+                pcm
             }
-        }
-        if let Err(e) =
-            self.decoder
-                .decode_float_to_vec(packet, &mut pcm, MAX_PACKET_SAMPLES, false)
-        {
-            tracing::debug!("opus decode error: {e:?}");
-        }
-        self.last = this;
+            VoiceDecoder::Codec2(codec) => {
+                if packet.len() != CODEC2_PACKET_BYTES && packet.len() != CODEC2_PACKET_BYTES * 2 {
+                    tracing::debug!(len = packet.len(), "not a Codec2 packet");
+                    return Vec::new();
+                }
+                const PACKET: usize = CODEC2_FRAME_SAMPLES * CODEC2_FRAMES;
+                let mut pcm = Vec::with_capacity(PACKET * (missing as usize + 1));
+                let (this, before) = packet.split_at(CODEC2_PACKET_BYTES);
+                for n in 0..missing {
+                    if n + 1 == missing && !before.is_empty() {
+                        codec2_decode(codec, before, &mut pcm);
+                    } else {
+                        pcm.resize(pcm.len() + PACKET, 0.0);
+                    }
+                }
+                codec2_decode(codec, this, &mut pcm);
+                pcm
+            }
+        };
         self.next_seq = seq.saturating_add(1);
 
-        let mut out = Vec::with_capacity(pcm.len() * 2);
+        let mut out = Vec::with_capacity(pcm.len() * 6);
         self.resampler.process(&pcm, &mut out);
         out
+    }
+}
+
+/// Decodes one packet's Codec2 frames into `pcm`.
+fn codec2_decode(codec: &mut codec2::Codec2, bits: &[u8], pcm: &mut Vec<f32>) {
+    let mut speech = [0i16; CODEC2_FRAME_SAMPLES];
+    for frame in bits.as_chunks::<CODEC2_FRAME_BYTES>().0 {
+        codec.decode(&mut speech, frame);
+        pcm.extend(speech.iter().map(|s| f32::from(*s) / I16_SCALE));
     }
 }
 
@@ -828,6 +1006,15 @@ pub enum Tone {
 }
 
 impl Tone {
+    /// A sound of your own turn, which plays even in half duplex: you got
+    /// the floor or not, a few seconds left, cut off, and let go.
+    pub fn own_turn(self) -> bool {
+        matches!(
+            self,
+            Tone::Granted | Tone::OwnEnd | Tone::Busy | Tone::TimeWarning | Tone::CutOff
+        )
+    }
+
     /// Every sound, in the order they are listed to the user.
     pub const ALL: [Tone; 24] = [
         Tone::Granted,
@@ -973,6 +1160,8 @@ struct Playout {
     /// While you talk, what every voice is multiplied by, so speakers do
     /// not carry them into your microphone; `None` when you are not.
     ducked: Option<f32>,
+    /// Half duplex, while you talk: no sound but your own turn's.
+    hushed: bool,
 }
 
 impl Playout {
@@ -1194,10 +1383,23 @@ impl Playback {
         }
     }
 
+    /// Half duplex: while you talk (`on`), only your own turn's sounds
+    /// play; any other sound waiting is dropped.
+    pub fn hush(&self, on: bool) {
+        let mut p = self.shared.lock();
+        p.hushed = on;
+        if on {
+            p.tones.clear();
+        }
+    }
+
     /// Plays a tone right away, mixed over any voice; nothing if it is
-    /// turned off.
+    /// turned off, or if it is not your own turn's while hushed.
     pub fn tone(&self, tone: Tone) {
         told(tone);
+        if self.shared.lock().hushed && !tone.own_turn() {
+            return;
+        }
         if crate::audio_settings::get().sound_on(tone) {
             self.play(crate::sounds::samples(tone, self.rate));
         }
@@ -1237,9 +1439,9 @@ impl Speakers {
 }
 
 impl crate::engine::Speaker for Speakers {
-    fn voice_started(&mut self, stream: u32) {
+    fn voice_started(&mut self, stream: u32, codec: Codec) {
         self.decoders
-            .insert(stream, StreamDecoder::new(self.playback.rate));
+            .insert(stream, StreamDecoder::new(self.playback.rate, codec));
         self.playback.voice_started(stream);
     }
 
@@ -1265,6 +1467,10 @@ impl crate::engine::Speaker for Speakers {
 
     fn duck(&mut self, gain: Option<f32>) {
         self.playback.duck(gain);
+    }
+
+    fn hush(&mut self, on: bool) {
+        self.playback.hush(on);
     }
 }
 
@@ -1456,11 +1662,11 @@ mod tests {
         // Constant bitrate: every frame the same size, so packet sizes say
         // nothing about the words.
         assert!(frames.windows(2).all(|w| w[0].len() == w[1].len()));
-        let mut decoder = StreamDecoder::new(SAMPLE_RATE);
+        let mut decoder = StreamDecoder::new(SAMPLE_RATE, Codec::Opus);
         for (seq, frame) in frames.iter().enumerate() {
             assert_eq!(decoder.decode(seq as u32, frame).len(), FRAME_SAMPLES);
         }
-        encoder.reset();
+        encoder.reset(Quality::Standard);
         assert!(encoder.flush().is_empty(), "a reset turn has nothing left");
     }
 
@@ -1563,8 +1769,8 @@ mod tests {
         let (chunks, rx) = std_mpsc::channel();
         let (packets, mut out) = tokio::sync::mpsc::unbounded_channel();
         let encoder = std::thread::spawn(move || encoder_thread(SAMPLE_RATE, rx, packets));
-        chunks.send(Chunk::Reset(1)).unwrap();
-        chunks.send(Chunk::Reset(2)).unwrap();
+        chunks.send(Chunk::Reset(1, Quality::Standard)).unwrap();
+        chunks.send(Chunk::Reset(2, Quality::Standard)).unwrap();
         chunks
             .send(Chunk::Samples(vec![0.1; FRAME_SAMPLES]))
             .unwrap();
@@ -1636,8 +1842,8 @@ mod tests {
 
     #[test]
     fn opus_roundtrip_keeps_a_tone() {
-        let mut enc = new_encoder(false);
-        let mut dec = StreamDecoder::new(48_000);
+        let mut enc = new_opus_encoder(Quality::Standard);
+        let mut dec = StreamDecoder::new(48_000, Codec::Opus);
         let tone: Vec<f32> = (0..FRAME_SAMPLES * 10)
             .map(|i| (i as f32 / 48_000.0 * 440.0 * std::f32::consts::TAU).sin() * 0.5)
             .collect();
@@ -1659,8 +1865,8 @@ mod tests {
 
     #[test]
     fn lost_frames_are_concealed() {
-        let mut enc = new_encoder(false);
-        let mut dec = StreamDecoder::new(48_000);
+        let mut enc = new_opus_encoder(Quality::Standard);
+        let mut dec = StreamDecoder::new(48_000, Codec::Opus);
         let silence = vec![0.0f32; FRAME_SAMPLES];
         let mut packet = Vec::with_capacity(1275);
         enc.encode_float_to_vec(&silence, &mut packet).unwrap();
@@ -1718,12 +1924,12 @@ mod tests {
     }
 
     #[test]
-    fn low_data_sends_a_third_as_many_packets_each_the_same_size() {
+    fn low_quality_sends_a_third_as_many_packets_each_the_same_size() {
         let tone: Vec<f32> = (0..SAMPLE_RATE as usize)
             .map(|i| (i as f32 * 0.05).sin() * 0.3)
             .collect();
-        let normal = MicEncoder::with_low_data(SAMPLE_RATE, false).push(&tone);
-        let low = MicEncoder::with_low_data(SAMPLE_RATE, true).push(&tone);
+        let normal = MicEncoder::with_quality(SAMPLE_RATE, Quality::Standard).push(&tone);
+        let low = MicEncoder::with_quality(SAMPLE_RATE, Quality::Low).push(&tone);
         assert_eq!(normal.len(), 50);
         assert_eq!(low.len(), 16, "60 ms packets: 16 whole ones in a second");
         let size = low[0].len();
@@ -1732,18 +1938,87 @@ mod tests {
         assert_eq!(size, 90);
         assert_eq!(normal[0].len(), 60);
         assert_eq!(
-            packet_duration(&low[0]),
+            packet_duration(Codec::Opus, &low[0]),
             std::time::Duration::from_millis(60)
         );
         assert_eq!(
-            packet_duration(&normal[0]),
+            packet_duration(Codec::Opus, &normal[0]),
             std::time::Duration::from_millis(20)
         );
 
         // They play at their length, and a lost one is filled in.
-        let mut dec = StreamDecoder::new(SAMPLE_RATE);
-        assert_eq!(dec.decode(0, &low[0]).len(), LOW_DATA_FRAME_SAMPLES);
-        assert_eq!(dec.decode(2, &low[2]).len(), LOW_DATA_FRAME_SAMPLES * 2);
+        let mut dec = StreamDecoder::new(SAMPLE_RATE, Codec::Opus);
+        assert_eq!(dec.decode(0, &low[0]).len(), FRAME_SAMPLES * 3);
+        assert_eq!(dec.decode(2, &low[2]).len(), FRAME_SAMPLES * 3 * 2);
+    }
+
+    #[test]
+    fn very_low_quality_is_codec2_and_a_lost_packet_plays_from_the_next() {
+        let tone: Vec<f32> = (0..SAMPLE_RATE as usize)
+            .map(|i| (i as f32 / 48_000.0 * 300.0 * std::f32::consts::TAU).sin() * 0.4)
+            .collect();
+        let mut encoder = MicEncoder::with_quality(SAMPLE_RATE, Quality::VeryLow);
+        let mut packets = encoder.push(&tone);
+        packets.extend(encoder.flush());
+        // 60 ms each: about 17 in a second, the first with no packet
+        // before it, the rest carrying the one before too.
+        assert!(
+            (16..=18).contains(&packets.len()),
+            "{} packets",
+            packets.len()
+        );
+        assert_eq!(packets[0].len(), CODEC2_PACKET_BYTES);
+        assert!(
+            packets[1..]
+                .iter()
+                .all(|p| p.len() == CODEC2_PACKET_BYTES * 2)
+        );
+        assert_eq!(
+            packets[2][CODEC2_PACKET_BYTES..],
+            packets[1][..CODEC2_PACKET_BYTES]
+        );
+        assert_eq!(
+            packet_duration(Codec::Codec2, &packets[3]),
+            std::time::Duration::from_millis(60)
+        );
+
+        // Decoded at Codec2's own rate, so no resampling: 480 samples a
+        // packet, and packet 5 lost is played from packet 6's copy.
+        const PACKET: usize = CODEC2_FRAME_SAMPLES * CODEC2_FRAMES;
+        let loudness = |s: &[f32]| s.iter().map(|x| x * x).sum::<f32>() / s.len() as f32;
+        let mut whole = StreamDecoder::new(CODEC2_RATE, Codec::Codec2);
+        let mut lossy = StreamDecoder::new(CODEC2_RATE, Codec::Codec2);
+        let mut heard = Vec::new();
+        for (seq, p) in packets.iter().enumerate().take(7) {
+            heard.push(whole.decode(seq as u32, p));
+            if seq != 5 {
+                let got = lossy.decode(seq as u32, p);
+                let want = if seq == 6 { PACKET * 2 } else { PACKET };
+                assert_eq!(got.len(), want);
+                if seq == 6 {
+                    // Codec2 models speech: a pure tone comes out quiet, but
+                    // not silent.
+                    assert!(loudness(&got[..PACKET]) > 0.0003, "the lost packet plays");
+                }
+            }
+        }
+        assert!(loudness(&heard[4]) > 0.0003, "the tone comes through");
+        // Something not a Codec2 packet is dropped.
+        assert!(lossy.decode(7, &[1, 2, 3]).is_empty());
+    }
+
+    #[test]
+    fn high_quality_needs_a_microphone_that_records_it() {
+        assert_eq!(
+            MicEncoder::with_quality(16_000, Quality::High).quality(),
+            Quality::Standard
+        );
+        let mut high = MicEncoder::with_quality(SAMPLE_RATE, Quality::High);
+        assert_eq!(high.quality(), Quality::High);
+        let tone = vec![0.1f32; FRAME_SAMPLES * 5];
+        let packets = high.push(&tone);
+        // 48 kbit/s in 20 ms is 120 bytes.
+        assert_eq!(packets[0].len(), 120);
     }
 
     #[test]
@@ -1751,11 +2026,11 @@ mod tests {
         let tone: Vec<f32> = (0..SAMPLE_RATE as usize)
             .map(|i| (i as f32 * 0.05).sin() * 0.3)
             .collect();
-        let packets = MicEncoder::with_low_data(SAMPLE_RATE, false).push(&tone);
+        let packets = MicEncoder::with_quality(SAMPLE_RATE, Quality::Standard).push(&tone);
         let loudness = |s: &[f32]| s.iter().map(|x| x * x).sum::<f32>() / s.len() as f32;
         // Packet 30 lost: what stands in for it, from packet 31's copy,
         // is the tone, near its full loudness.
-        let mut dec = StreamDecoder::new(SAMPLE_RATE);
+        let mut dec = StreamDecoder::new(SAMPLE_RATE, Codec::Opus);
         for (seq, p) in packets.iter().enumerate().take(30) {
             dec.decode(seq as u32, p);
         }
@@ -1840,7 +2115,7 @@ mod tests {
         let mut frames = encoder.push(&tone);
         frames.extend(encoder.flush());
         assert_eq!(frames.len(), 3);
-        encoder.reset();
+        encoder.reset(Quality::Standard);
         assert!(encoder.flush().is_empty(), "a reset turn has nothing left");
     }
 }

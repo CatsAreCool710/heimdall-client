@@ -115,6 +115,59 @@ impl NoiseSuppression {
     }
 }
 
+/// How your voice is sent: the more data, the clearer. See
+/// [`crate::audio`] for each one's codec and packets.
+pub use heimdall_proto::moderation::VoiceQuality as Quality;
+
+/// How a quality reads in a list of choices: about what it sends,
+/// headers and all.
+pub fn quality_words(quality: Quality) -> &'static str {
+    match quality {
+        Quality::VeryLow => "Very low: about 9 kbit/s, robotic, for the worst connections",
+        Quality::Low => "Low: about 19 kbit/s, a little less clear",
+        Quality::Standard => "Standard: about 46 kbit/s",
+        Quality::High => "High: about 70 kbit/s, full band, clearest",
+    }
+}
+
+/// Whether anything plays while you talk.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Duplex {
+    /// Others' voices play as [`WhileTalking`] says, and sounds play.
+    #[default]
+    Full,
+    /// Nothing plays while you talk but your own turn's sounds: every
+    /// other voice and sound is cut off until you are done.
+    Half,
+}
+
+impl Duplex {
+    pub const ALL: [Duplex; 2] = [Duplex::Full, Duplex::Half];
+
+    /// The word the terminal clients take.
+    pub fn name(self) -> &'static str {
+        match self {
+            Duplex::Full => "full",
+            Duplex::Half => "half",
+        }
+    }
+
+    /// For a list of choices.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Duplex::Full => "Full: others and sounds play while you talk",
+            Duplex::Half => "Half: nothing plays while you talk",
+        }
+    }
+
+    pub fn named(word: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|d| d.name().eq_ignore_ascii_case(word.trim()))
+    }
+}
+
 /// What other conversations' voices do while you talk, so speakers do not
 /// carry them into your microphone.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,9 +245,21 @@ pub struct AudioSettings {
     /// How much noise is taken out of the microphone.
     #[serde(default, skip_serializing_if = "is_default")]
     pub noise_suppression: NoiseSuppression,
+    /// Takes what the speakers play out of the microphone (WebRTC's
+    /// echo canceller), for talking without headphones while others'
+    /// voices play.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub echo_cancellation: bool,
+    /// Evens out how loud your voice is sent (WebRTC's automatic gain
+    /// control), for a quiet microphone or a voice near and far.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_gain: bool,
     /// What other conversations' voices do while you talk.
     #[serde(default, skip_serializing_if = "is_default")]
     pub while_talking: WhileTalking,
+    /// Half duplex cuts off every voice and sound while you talk.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub duplex: Duplex,
     /// Sounds that do not play, by [`Tone::name`].
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub sounds_off: BTreeSet<String>,
@@ -222,10 +287,14 @@ pub struct AudioSettings {
     /// here, and a volume set here stays here.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub sync_volumes: bool,
-    /// Send voice in fewer, smaller packets: about 19 kbit/s instead of
-    /// 46, for slow or costly connections, a little later and less clear.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub low_data: bool,
+    /// How your voice is sent: the most it is sent at, when
+    /// [`AudioSettings::auto_quality`] is on.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub quality: Quality,
+    /// On a poor connection, voice is sent at lower quality by itself,
+    /// and comes back up once the connection is good again.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub auto_quality: bool,
     /// The built-in sounds' style, by [`SoundStyle::name`]; empty, or one
     /// this version does not know, for the default.
     ///
@@ -242,13 +311,17 @@ impl Default for AudioSettings {
             deafened: false,
             hear_yourself: false,
             noise_suppression: NoiseSuppression::default(),
+            echo_cancellation: false,
+            auto_gain: false,
             while_talking: WhileTalking::default(),
+            duplex: Duplex::default(),
             sounds_off: BTreeSet::new(),
             sounds_volume: DEFAULT_SOUNDS_VOLUME,
             volumes: BTreeMap::new(),
             away_minutes: DEFAULT_AWAY_MINUTES,
             sync_volumes: true,
-            low_data: false,
+            quality: Quality::default(),
+            auto_quality: true,
             sound_style: String::new(),
         }
     }

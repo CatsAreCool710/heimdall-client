@@ -77,6 +77,24 @@ pub const SETTINGS: &[Setting] = &[
         account: false,
     },
     Setting {
+        name: "echo-cancellation",
+        about: "Take what your speakers play out of your microphone, for talking without headphones while others' voices play.",
+        values: "on or off",
+        account: false,
+    },
+    Setting {
+        name: "auto-gain",
+        about: "Even out how loud your voice is sent, for a quiet microphone or a voice near and far.",
+        values: "on or off",
+        account: false,
+    },
+    Setting {
+        name: "duplex",
+        about: "Half cuts off every voice and sound while you talk, but your own turn's sounds; full lets them play, as while-talking says.",
+        values: "full or half",
+        account: false,
+    },
+    Setting {
         name: "while-talking",
         about: "What other conversations' voices do while you talk.",
         values: "play, quieter or silent",
@@ -95,8 +113,14 @@ pub const SETTINGS: &[Setting] = &[
         account: false,
     },
     Setting {
-        name: "low-data",
-        about: "Send your voice in fewer, smaller packets, about 19 kbit/s instead of 46, for slow or costly connections. Others hear it a little later and a little less clear.",
+        name: "quality",
+        about: "How clearly your voice is sent, and so how much data it takes: very low is about 9 kbit/s and robotic, low 19, standard 46, high 70.",
+        values: "very-low, low, standard or high",
+        account: false,
+    },
+    Setting {
+        name: "auto-quality",
+        about: "On a poor connection, send your voice at lower quality by itself, and go back up once it is good again.",
         values: "on or off",
         account: false,
     },
@@ -280,7 +304,11 @@ impl Values {
             "noise-suppression" => crate::audio_settings::get().noise_suppression.name().into(),
             "while-talking" => crate::audio_settings::get().while_talking.name().into(),
             "sync-volumes" => shown(crate::audio_settings::get().sync_volumes).into(),
-            "low-data" => shown(crate::audio_settings::get().low_data).into(),
+            "quality" => crate::audio_settings::get().quality.name().into(),
+            "duplex" => crate::audio_settings::get().duplex.name().into(),
+            "echo-cancellation" => shown(crate::audio_settings::get().echo_cancellation).into(),
+            "auto-gain" => shown(crate::audio_settings::get().auto_gain).into(),
+            "auto-quality" => shown(crate::audio_settings::get().auto_quality).into(),
             "sounds" => self.sounds.clone().unwrap_or_else(|| "built-in".into()),
             "history-messages" => self.history.texts.to_string(),
             "history-turns" => self.history.turns.to_string(),
@@ -396,9 +424,32 @@ impl Values {
                     .map_err(|e| e.to_string())?;
                 Change::Local(None)
             }
-            "low-data" => {
+            "quality" => {
+                let quality = crate::audio_settings::Quality::named(value).ok_or_else(bad)?;
+                crate::audio_settings::update(|s| s.quality = quality)
+                    .map_err(|e| e.to_string())?;
+                Change::Local(None)
+            }
+            "echo-cancellation" => {
                 let on = on_off(value).ok_or_else(bad)?;
-                crate::audio_settings::update(|s| s.low_data = on).map_err(|e| e.to_string())?;
+                crate::audio_settings::update(|s| s.echo_cancellation = on)
+                    .map_err(|e| e.to_string())?;
+                Change::Local(None)
+            }
+            "auto-gain" => {
+                let on = on_off(value).ok_or_else(bad)?;
+                crate::audio_settings::update(|s| s.auto_gain = on).map_err(|e| e.to_string())?;
+                Change::Local(None)
+            }
+            "duplex" => {
+                let duplex = crate::audio_settings::Duplex::named(value).ok_or_else(bad)?;
+                crate::audio_settings::update(|s| s.duplex = duplex).map_err(|e| e.to_string())?;
+                Change::Local(None)
+            }
+            "auto-quality" => {
+                let on = on_off(value).ok_or_else(bad)?;
+                crate::audio_settings::update(|s| s.auto_quality = on)
+                    .map_err(|e| e.to_string())?;
                 Change::Local(None)
             }
             "say-listeners" => {

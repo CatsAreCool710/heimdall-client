@@ -526,7 +526,7 @@ Contacts: contact add ADDRESS, contact remove [NAME], contact words [NAME] shows
 History: history [NAME] shows what this device kept, each item with a number. history reply N TEXT answers item N of the history last shown, and history reply last TEXT the newest message from someone else in it; the answer says which message it answers, sealed with it. history original N shows the message that item N answers. history react N EMOJI reacts to item N, and the same again takes it back. history emoji WORDS finds emoji by name, with their short codes: a short code such as :thumbsup: becomes the emoji in messages and reactions. history clear [NAME], or history clear all, deletes it from this device. history keep [NAME] DAYS HOURS sets how long the server keeps a conversation's messages and voice; history keep [NAME] off keeps none.
 Account: account devices lists the devices that stay logged in as you; account forget-device N logs out number N. account password changes your password and logs out your other devices. account paste asks for a Heimdall link (not shown) and opens it. account link CODE links a new device. account recovery makes a new recovery key. account recover WORDS restores keys on an unlinked device. account startover makes new keys on an unlinked device. account changekeys shuts out every other device. account login after a disconnect. account logout forgets this computer's login and keys, after asking.
   account security shows your second factors. account totp on sets up an authenticator app; account totp confirm CODE finishes; account totp off CODE turns it off. account backup-codes CODE makes new backup codes. account passkeys lists passkeys; account passkey remove N removes one. account code CODE answers a login that asks for a code. account approve CODE logs in a browser that shows that code.
-Channel admins: channel limit SECONDS, kick NAME, ban NAME, unban NAME, admin NAME, unadmin NAME, keep DAYS HOURS or keep off, private makes it invite-only, public makes it public; each can end with in CHANNEL. channel welcome TEXT or welcome off sets the chosen channel's welcome message.
+Channel admins: channel limit SECONDS, kick NAME, ban NAME, unban NAME, admin NAME, unadmin NAME, keep DAYS HOURS or keep off, quality LOWEST HIGHEST or quality any, private makes it invite-only, public makes it public; each can end with in CHANNEL. channel welcome TEXT or welcome off sets the chosen channel's welcome message.
 Invitations: server invite create makes a code that lets one person sign up, even when sign-ups are closed; admins may add how many people and how many days, as in server invite create 5 30. server invite list lists those waiting; server invite revoke ID withdraws one. Members may make them only if the server allows it.
 Server: server motd says the server's message of the day again; it is said by itself when you log in only if it changed.
 Server admins: server shows sign-ups and accounts. server signups closed, approval or open. server approve NAME, reject NAME, disable NAME, enable NAME. server announce TEXT tells everyone. server motd TEXT sets the message of the day; server motd off clears it. server restart 5m REASON restarts the server in five minutes, telling everyone now and as it comes closer; the reason is optional. server restart off calls it off. Restarts, sign-ups and the next three are for the server's owners: server turn 90s sets the longest turn anywhere on the server. server make-admin NAME and server remove-admin NAME choose its admins.
@@ -1347,9 +1347,39 @@ fn moderate(what: &str, arg: &str) -> Result<Moderate, String> {
         "admin" => who(Moderate::MakeAdmin),
         "unadmin" => who(Moderate::RemoveAdmin),
         "keep" => retention(&args).map(Moderate::History),
+        "quality" => channel_quality(arg),
         other => Err(format!(
             "No channel command {other}. Type help for the list."
         )),
+    }
+}
+
+/// `channel quality LOWEST HIGHEST`, `channel quality ONLY`, or `channel
+/// quality any`.
+fn channel_quality(arg: &str) -> Result<Moderate, String> {
+    use heimdall_proto::moderation::{QualityRange, VoiceQuality};
+    let wrong = || {
+        "Type channel quality followed by the lowest and highest quality allowed, from very-low, low, standard and high, or one of them alone, or any.".to_string()
+    };
+    let words: Vec<&str> = arg.split_whitespace().filter(|w| *w != "to").collect();
+    let quality = |w: &str| VoiceQuality::named(w).ok_or_else(wrong);
+    match words.as_slice() {
+        ["any"] => Ok(Moderate::Quality(None)),
+        [only] => {
+            let q = quality(only)?;
+            Ok(Moderate::Quality(Some(QualityRange {
+                lowest: q,
+                highest: q,
+            })))
+        }
+        [a, b] => {
+            let (a, b) = (quality(a)?, quality(b)?);
+            Ok(Moderate::Quality(Some(QualityRange {
+                lowest: a.min(b),
+                highest: a.max(b),
+            })))
+        }
+        _ => Err(wrong()),
     }
 }
 

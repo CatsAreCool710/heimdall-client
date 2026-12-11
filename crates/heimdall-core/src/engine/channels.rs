@@ -85,6 +85,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             match rule {
                 Moderate::TalkLimit(seconds) => policy.talk_limit = *seconds,
                 Moderate::History(retention) => policy.history = Some(*retention),
+                Moderate::Quality(range) => policy.quality = *range,
                 _ => continue,
             }
             any = true;
@@ -107,9 +108,13 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         let invite_only = new.invite_only;
         // Its longest turn and history go with it as its first rules; the
         // rest, as its welcome needs the channel's keys, once it is made.
-        let (first, later): (Vec<Moderate>, Vec<Moderate>) = std::mem::take(&mut new.rules)
-            .into_iter()
-            .partition(|r| matches!(r, Moderate::TalkLimit(_) | Moderate::History(_)));
+        let (first, later): (Vec<Moderate>, Vec<Moderate>) =
+            std::mem::take(&mut new.rules).into_iter().partition(|r| {
+                matches!(
+                    r,
+                    Moderate::TalkLimit(_) | Moderate::History(_) | Moderate::Quality(_)
+                )
+            });
         let out = if invite_only {
             self.create_private_channel(name.clone(), &first)
         } else {
@@ -127,6 +132,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 Moderate::History(retention) => Some(format!(
                     "{name} keeps {}.",
                     super::describe_retention(retention)
+                )),
+                Moderate::Quality(Some(range)) => Some(format!(
+                    "Voice in {name} is sent at {}.",
+                    super::describe_quality_range(Some(*range))
                 )),
                 _ => None,
             })

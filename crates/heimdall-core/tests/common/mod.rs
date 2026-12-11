@@ -273,7 +273,7 @@ pub const LOGIN_WAIT: Duration = Duration::from_secs(30);
 pub struct FakeMic(pub UnboundedSender<Vec<u8>>);
 
 impl Mic for FakeMic {
-    fn begin_turn(&self) {
+    fn begin_turn(&self, _quality: heimdall_core::audio::Quality) {
         for i in 1..=3u8 {
             let _ = self.0.send(vec![i; 10]);
         }
@@ -291,11 +291,11 @@ pub struct FaultyMic {
 }
 
 impl Mic for FaultyMic {
-    fn begin_turn(&self) {
+    fn begin_turn(&self, quality: heimdall_core::audio::Quality) {
         if !self.faulted.swap(true, std::sync::atomic::Ordering::SeqCst) {
             panic!("a deliberate fault in the engine, for the test");
         }
-        self.mic.begin_turn();
+        self.mic.begin_turn(quality);
     }
     fn end_turn(&self) {
         self.mic.end_turn();
@@ -307,8 +307,13 @@ impl Mic for FaultyMic {
 pub struct FakeSpeaker(pub Arc<Mutex<Vec<String>>>);
 
 impl Speaker for FakeSpeaker {
-    fn voice_started(&mut self, _stream: u32) {
-        self.0.lock().unwrap().push("start".into());
+    fn voice_started(&mut self, _stream: u32, codec: heimdall_core::audio::Codec) {
+        // Opus, as nearly every turn is, says only "start".
+        let line = match codec {
+            heimdall_core::audio::Codec::Opus => "start".to_string(),
+            other => format!("start {other:?}"),
+        };
+        self.0.lock().unwrap().push(line);
     }
     fn voice_frame(&mut self, _stream: u32, _seq: u32, payload: &[u8]) {
         self.0.lock().unwrap().push(format!("frame {}", payload[0]));
@@ -318,6 +323,9 @@ impl Speaker for FakeSpeaker {
     }
     fn tone(&mut self, tone: Tone) {
         self.0.lock().unwrap().push(format!("tone {tone:?}"));
+    }
+    fn hush(&mut self, on: bool) {
+        self.0.lock().unwrap().push(format!("hush {on}"));
     }
     fn voice_gain(&mut self, _stream: u32, gain: f32) {
         self.0.lock().unwrap().push(format!("gain {gain}"));

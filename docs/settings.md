@@ -32,7 +32,7 @@ Settings:
 | Category | What is in it |
 |----------|---------------|
 | Talking | The talk key; a global talk key that works from any app (none at first); whether you hold it to talk (tap twice quickly to keep talking) or press it to start and stop; say who can hear when you start talking (on by default). |
-| Audio | Microphone, speakers, deafen (also Ctrl+Shift+D), noise suppression, other voices while you talk, and hearing yourself from your other devices. |
+| Audio | Microphone, speakers, deafen (also Ctrl+Shift+D), noise suppression, echo cancellation, automatic gain, duplex, other voices while you talk, hearing yourself from your other devices, and voice quality. |
 | Sounds | The sound pack, the sounds volume, and each sound to play, turn on or off, or change (see [sounds](sounds.md)). |
 | Speech | Speak announcements (also Ctrl+Shift+S); read messages out as they come. |
 | History | Most messages and voice turns kept per conversation, and most space in all (10,000, 1,000 and 200 MB unless you change them); clear all history. |
@@ -62,10 +62,14 @@ Enter on one puts `settings set NAME ` on the command line.
 | `sort-here` | this computer | `added`, `name`, `online` or `recent`, or `account` |
 | `say-listeners` | this computer | `on` or `off` |
 | `noise-suppression` | this computer | `off`, `low`, `medium` or `high` |
+| `echo-cancellation` | this computer | `on` or `off` |
+| `auto-gain` | this computer | `on` or `off` |
+| `duplex` | this computer | `full` or `half` |
 | `while-talking` | this computer | `play`, `quieter` or `silent` |
 | `hear-yourself` | this computer | `on` or `off` |
 | `sync-volumes` | this computer | `on` or `off` |
-| `low-data` | this computer | `on` or `off` |
+| `quality` | this computer | `very-low`, `low`, `standard` or `high` |
+| `auto-quality` | this computer | `on` or `off` |
 | `sounds` | this computer | a pack's name, or `built-in` |
 | `history-messages` | this computer | a number |
 | `history-turns` | this computer | a number |
@@ -129,7 +133,7 @@ comes back once the check is done, usually within a few seconds.
 ## Audio on this computer
 
 The microphone, the speakers, deafening, noise suppression, other voices
-while you talk, hearing yourself, syncing volumes, low data, the sounds
+while you talk, hearing yourself, syncing volumes, voice quality, the sounds
 volume, which sounds are off, and each conversation's own volume here
 are this computer's, and hold for every Heimdall app on it: the desktop app's
 Settings, Audio and Sounds, or the terminal clients' `audio` and `sounds`
@@ -148,31 +152,57 @@ voices sound natural; Medium takes out as much as it can; High does that
 and also silences the gaps between words. It works best on steady noise
 like fans, hum and traffic. Your voice goes out 10 ms later with it on.
 
+Echo cancellation takes what your speakers play out of your microphone,
+for talking without headphones while others' voices play. Automatic gain
+evens out how loud your voice is sent, for a quiet microphone or a voice
+that comes and goes. Both are WebRTC's, and both are off at first: with
+headphones, or a microphone at a steady distance, you need neither.
+
 While you talk, other conversations' voices play quieter at first, so
 speakers do not carry them into your microphone. They can play as usual
 instead, or be silent: then what they say while you talk is not played.
 Sounds are never lowered.
+
+Duplex is full at first: while you talk, others' voices play as above, and
+sounds play. Half duplex (Settings, Audio, "Duplex", or `settings set
+duplex half`) cuts off every voice and sound while you talk, until your
+turn is over; what was said meanwhile is not played later. Only your own
+turn's sounds still play: the floor yours or busy, a few seconds left,
+cut off, and letting go.
 
 When you talk from another device of your account, this one says so, as
 in "You're talking in Lobby from another device.", and does not play your
 voice. Turn on "Hear yourself" (the desktop app's Settings, Audio, or
 `settings set hear-yourself on`) to hear it here too.
 
-### Low data, and weak connections
+### Voice quality, and weak connections
 
 Your voice goes as constant-size packets, so their sizes say nothing of
-what you say. As they come:
+what you say. How clearly it goes (Settings, Audio, "Quality my voice is
+sent at", or `settings set quality`) is one of:
 
-- **Usually**: a packet every 20 ms at 24 kbit/s, about 46 kbit/s with
-  the packets' own headers.
-- **Low data** (Settings, Audio, "Low data", or `settings set low-data
-  on`): a packet every 60 ms at 12 kbit/s, about 19 kbit/s in all. For a
-  slow or costly connection; others hear you 40 ms later, a little less
-  clear. It is how this computer sends: what you hear is as each talker
-  sends it. Off at first.
+- **Very low**: Codec2 at 3,200 bit/s, a packet every 60 ms, about
+  9 kbit/s with the packets' own headers. Robotic, but clear enough, for
+  the worst connections.
+- **Low**: Opus at 12 kbit/s, a packet every 60 ms, about 19 kbit/s in
+  all. Others hear you 40 ms later, a little less clear.
+- **Standard**, at first: Opus at 24 kbit/s, a packet every 20 ms, about
+  46 kbit/s in all.
+- **High**: Opus at 48 kbit/s, full band, a packet every 20 ms, about
+  70 kbit/s in all. It needs a microphone that records at 44.1 or 48 kHz;
+  from a slower one your voice goes at standard.
 
-Either way each packet carries a rough copy of the one before, so one
-lost on the way is rebuilt from the next, and a voice waits a moment
+It is how this computer sends: what you hear is as each talker sends it.
+With "Lower the quality by itself on a poor connection" (`auto-quality`,
+on at first), a turn goes one step lower when your connection could not
+keep up with the last, down to very low, and comes back up a step at a
+time once turns go smoothly again. A channel's admins may set the lowest
+and highest quality members send at there (`channel quality`, or the
+desktop app's Channel, Voice quality); your app keeps to it.
+
+Each packet carries a copy of the one before (Opus's in-band FEC, or the
+whole Codec2 packet before), so one lost on the way is rebuilt from the
+next, and a voice waits a moment
 before it plays, to ride out packets that come unevenly. That wait is
 0.2 seconds at first; when a voice runs dry, it grows, up to 0.8
 seconds, and it comes back down over turns that play smoothly. Turns you

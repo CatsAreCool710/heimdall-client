@@ -370,6 +370,7 @@ A channel's admins also get:
 | Make someone an admin... | |
 | Remove an admin... | |
 | How long history is kept... | How long the server keeps the channel's messages and voice. |
+| Voice quality... | The lowest and highest quality members send voice at in the channel, or any. Members' apps keep to it. |
 | Welcome message... | What people joining are told. It is sealed for members. |
 | Make invite-only... or Make public... | Changes who can join. Members move to a new key either way. |
 
@@ -479,7 +480,7 @@ the Account dialog.
 | Category | What is in it |
 |----------|---------------|
 | Talking | Talk key; the global talk key (none at first); when the talk key is pressed: hold to talk with a double tap to keep talking, or press to start and stop; "Say who can hear when I talk". |
-| Audio | Microphone and Speakers, each "The system's default" or one by name; "Deafen"; "Noise suppression": off (at first), low, medium or high; "While you talk, other conversations' voices": play as usual, play quieter (at first) or silent; "Hear yourself when you talk from another device of your account", off at first; "Sync conversation volumes with my other devices", on at first; "Low data", off at first. See [audio on this computer](settings.md#audio-on-this-computer). They hold for every Heimdall app on this computer, and change at once. |
+| Audio | Microphone and Speakers, each "The system's default" or one by name; "Deafen"; "Noise suppression": off (at first), low, medium or high; "While you talk, other conversations' voices": play as usual, play quieter (at first) or silent; "Hear yourself when you talk from another device of your account", off at first; "Sync conversation volumes with my other devices", on at first; "Echo cancellation" and "Automatic gain", off at first; "Duplex": full (at first) or half, which cuts off every voice and sound while you talk; "Quality my voice is sent at": very low, low, standard (at first) or high; "Lower the quality by itself on a poor connection", on at first. See [audio on this computer](settings.md#audio-on-this-computer). They hold for every Heimdall app on this computer, and change at once. |
 | Sounds | The sound pack, and each sound to play, turn on or off, or change. See [the Sounds page](#the-sounds-page). |
 | Speech | "Speak announcements through the screen reader"; "Read messages out as they come". |
 | Notifications | "Show desktop notifications when Heimdall is not in front", on at first. See [messages and nudges](#messages-and-nudges). |

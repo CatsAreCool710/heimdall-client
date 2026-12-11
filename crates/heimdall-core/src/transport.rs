@@ -219,7 +219,90 @@ async fn connect_quic(websocket: &str, doc: &QuicDoc) -> anyhow::Result<Link> {
     })
 }
 
+/// How well one of our turns went out, to judge whether the connection
+/// keeps up with the quality it was sent at: over QUIC, by the packets
+/// lost and the round trip, as quinn counts them; over the WebSocket, by
+/// audio that took long to hand over, as TCP backs up.
+#[derive(Debug, Default)]
+pub(crate) struct TurnHealth {
+    /// QUIC's lost and sent packets when the turn began.
+    start: Option<(u64, u64)>,
+    sends: u32,
+    slow: u32,
+}
+
+impl TurnHealth {
+    /// A send of audio taking longer than this is slow: TCP is backed up.
+    const SLOW_SEND: Duration = Duration::from_millis(60);
+    /// More than this share of packets lost, or of sends slow, is poor.
+    const POOR_SHARE: f64 = 0.05;
+    /// A round trip longer than this is poor.
+    const POOR_RTT: Duration = Duration::from_millis(500);
+    /// Fewer packets than this say too little to judge by.
+    const LEAST_SENDS: u32 = 10;
+
+    /// A turn starts going out on `link`.
+    pub(crate) fn begin(link: &Link) -> Self {
+        TurnHealth {
+            start: link.quic_counts(),
+            ..Default::default()
+        }
+    }
+
+    /// A packet of audio was handed over, in `took`.
+    pub(crate) fn sent(&mut self, took: Duration) {
+        self.sends += 1;
+        if took > Self::SLOW_SEND {
+            self.slow += 1;
+        }
+    }
+
+    /// Whether the connection did not keep up; `None` when the turn was
+    /// too short to tell.
+    pub(crate) fn poor(&self, link: &Link) -> Option<bool> {
+        let quic = match (self.start, link.quic_counts(), link.rtt()) {
+            (Some((lost0, sent0)), Some((lost, sent)), Some(rtt)) => {
+                Some((lost.saturating_sub(lost0), sent.saturating_sub(sent0), rtt))
+            }
+            _ => None,
+        };
+        Self::judge(self.sends, self.slow, quic)
+    }
+
+    /// The judgement: from the audio sends and how many were slow, and
+    /// over QUIC the packets lost and sent meanwhile and the round trip.
+    fn judge(sends: u32, slow: u32, quic: Option<(u64, u64, Duration)>) -> Option<bool> {
+        if sends < Self::LEAST_SENDS {
+            return None;
+        }
+        let slow = f64::from(slow) / f64::from(sends) > Self::POOR_SHARE;
+        let quic = quic.is_some_and(|(lost, sent, rtt)| {
+            lost as f64 / sent.max(1) as f64 > Self::POOR_SHARE || rtt > Self::POOR_RTT
+        });
+        Some(slow || quic)
+    }
+}
+
 impl Link {
+    /// QUIC's lost and sent packets so far, as quinn counts them.
+    fn quic_counts(&self) -> Option<(u64, u64)> {
+        match self {
+            Link::Quic { conn, .. } => {
+                let path = conn.stats().path;
+                Some((path.lost_packets, path.sent_packets))
+            }
+            Link::Ws { .. } => None,
+        }
+    }
+
+    /// QUIC's round trip now, as quinn estimates it.
+    fn rtt(&self) -> Option<Duration> {
+        match self {
+            Link::Quic { conn, .. } => Some(conn.rtt()),
+            Link::Ws { .. } => None,
+        }
+    }
+
     pub(crate) fn is_quic(&self) -> bool {
         matches!(self, Link::Quic { .. })
     }
@@ -404,5 +487,33 @@ mod tests {
         assert_eq!(unhex(&"ab".repeat(32)), Some(vec![0xab; 32]));
         assert_eq!(unhex("abc"), None);
         assert_eq!(unhex(&"zz".repeat(32)), None);
+    }
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+
+    #[test]
+    fn a_turn_is_poor_when_audio_is_lost_late_or_slow() {
+        let ms = Duration::from_millis;
+        // Too short to tell.
+        assert_eq!(TurnHealth::judge(5, 5, None), None);
+        // Over the WebSocket: a few slow sends are fine, many are not.
+        assert_eq!(TurnHealth::judge(100, 3, None), Some(false));
+        assert_eq!(TurnHealth::judge(100, 10, None), Some(true));
+        // Over QUIC: packets lost, or a long round trip.
+        assert_eq!(
+            TurnHealth::judge(100, 0, Some((2, 120, ms(80)))),
+            Some(false)
+        );
+        assert_eq!(
+            TurnHealth::judge(100, 0, Some((12, 120, ms(80)))),
+            Some(true)
+        );
+        assert_eq!(
+            TurnHealth::judge(100, 0, Some((0, 120, ms(700)))),
+            Some(true)
+        );
     }
 }

@@ -72,6 +72,13 @@ crate = "speech-dispatcher-sys"
 expression = "LGPL-2.1-only OR MIT OR Apache-2.0"
 license-files = []
 
+# Codec2, for very low quality voice, is LGPL-2.1: allowed for it alone.
+# Heimdall's source is public, so anyone can build it with a changed
+# Codec2, as the LGPL asks.
+[[licenses.exceptions]]
+crate = "codec2"
+allow = ["LGPL-2.1-only"]
+
 [licenses.private]
 ignore = true
 

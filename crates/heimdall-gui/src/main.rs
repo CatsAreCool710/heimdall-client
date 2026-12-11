@@ -38,6 +38,7 @@ mod talk_key;
 #[cfg(any(windows, target_os = "linux"))]
 mod tray;
 
+use heimdall_proto::moderation::{QualityRange, VoiceQuality};
 use heimdall_proto::{
     AccountInfo, AdminRequest, Availability, ChannelInfo, ClientMessage, ContactInfo, PendingBot,
     PendingSignup, Retention, SignupMode, Status, Target, is_echo,
@@ -136,6 +137,7 @@ const ID_AWAY_WHEN_IDLE: i32 = 1094;
 const ID_ADMIN_TURN: i32 = 1095;
 const ID_ADMIN_ADMINS: i32 = 1096;
 const ID_PHONE_LOGIN: i32 = 1097;
+const ID_CH_QUALITY: i32 = 1098;
 
 /// How often the computer is asked how long it has been idle.
 const IDLE_CHECK_MS: i32 = 15_000;
@@ -2626,9 +2628,8 @@ fn action(app: &Shared, id: i32) {
             a.send(Command::Solo(target));
         }
         ID_CH_INFO | ID_CH_LIMIT | ID_CH_KICK | ID_CH_BAN | ID_CH_UNBAN | ID_CH_ADMIN
-        | ID_CH_UNADMIN | ID_CH_KEEP | ID_CH_WELCOME | ID_CH_PRIVATE | ID_CH_PUBLIC => {
-            channel_command(app, &frame, id)
-        }
+        | ID_CH_UNADMIN | ID_CH_KEEP | ID_CH_QUALITY | ID_CH_WELCOME | ID_CH_PRIVATE
+        | ID_CH_PUBLIC => channel_command(app, &frame, id),
         ID_AVAILABLE => app.borrow().set_availability(Availability::Available),
         ID_AWAY => app.borrow().set_availability(Availability::Away),
         ID_BUSY => app.borrow().set_availability(Availability::Busy),
@@ -3029,6 +3030,7 @@ fn channel_command(app: &Shared, frame: &Frame, id: i32) {
         )
         .map(Moderate::RemoveAdmin),
         ID_CH_KEEP => retention_dialog(frame, &channel).map(Moderate::History),
+        ID_CH_QUALITY => quality_dialog(frame, &channel).map(Moderate::Quality),
         ID_CH_WELCOME => ask_with(
             frame,
             &format!("What people joining {channel} are told. Leave it empty for nothing:"),
@@ -3090,6 +3092,41 @@ fn retention_presets() -> [(&'static str, Retention); 5] {
         ),
         ("As long as the server allows", Retention::ANY),
     ]
+}
+
+/// A channel's voice quality rule: any, or the lowest and then the
+/// highest allowed. `None` when cancelled.
+fn quality_dialog(frame: &Frame, name: &str) -> Option<Option<QualityRange>> {
+    let words = |q: &VoiceQuality| heimdall_core::audio_settings::quality_words(*q).to_string();
+    let mut choices = vec!["Any quality: each member's own choice".to_string()];
+    choices.extend(VoiceQuality::ALL.iter().map(words));
+    let lowest = choose(
+        frame,
+        &format!("The lowest quality members send at in {name}. Members' apps keep to it."),
+        "Voice quality",
+        &choices,
+        0,
+    )?;
+    let lowest = match lowest.checked_sub(1) {
+        None => return Some(None),
+        Some(i) => VoiceQuality::ALL[i],
+    };
+    let higher: Vec<VoiceQuality> = VoiceQuality::ALL
+        .into_iter()
+        .filter(|q| *q >= lowest)
+        .collect();
+    let names: Vec<String> = higher.iter().map(words).collect();
+    let highest = choose(
+        frame,
+        &format!("The highest quality members send at in {name}."),
+        "Voice quality",
+        &names,
+        names.len() - 1,
+    )?;
+    Some(Some(QualityRange {
+        lowest,
+        highest: higher[highest],
+    }))
 }
 
 fn retention_dialog(frame: &Frame, name: &str) -> Option<Retention> {
@@ -4057,6 +4094,11 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
                 ID_CH_KEEP,
                 "How long &history is kept...",
                 "Admins: how long the server keeps messages and voice",
+            )
+            .append_item(
+                ID_CH_QUALITY,
+                "Voice &quality...",
+                "Admins: the lowest and highest quality members send voice at",
             )
             .append_item(
                 ID_CH_WELCOME,

@@ -59,6 +59,8 @@ pub(super) struct Replay {
     room: String,
     item: i64,
     frames: VecDeque<Vec<u8>>,
+    /// What its audio is encoded with.
+    codec: crate::audio::Codec,
     pushed: u32,
     /// When the next frame is due to be heard.
     next: Instant,
@@ -237,18 +239,23 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     }
 
     /// Opens a stored turn's talk note: who talked, the turn's id and when.
-    fn open_turn_note(&mut self, id: &str, epoch: u64, note: &[u8]) -> Option<(Member, Turn, u64)> {
+    fn open_turn_note(
+        &mut self,
+        id: &str,
+        epoch: u64,
+        note: &[u8],
+    ) -> Option<(Member, (Turn, crate::audio::Codec), u64)> {
         let opened = self.keys.open_stored_note(id, epoch, note)?;
         let checked = self.check_signed(id, &opened.payload, opened.sender?)?;
         if !self.in_window(checked.at, opened.ended, true) {
             tracing::debug!("a stored turn signed outside its epoch or the server's window");
             return None;
         }
-        let Note::Talk { turn } = checked.note else {
+        let Note::Talk { turn, codec } = checked.note else {
             return None;
         };
         let turn: Turn = from_b64(&turn)?.try_into().ok()?;
-        Some((checked.member, turn, checked.at))
+        Some((checked.member, (turn, codec), checked.at))
     }
 
     /// When an item was sent, for the list: the sender's clock, but never
@@ -773,7 +780,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     /// A turn the server stored: numbered here if this device heard it,
     /// otherwise kept as missed. Returns the item if it is new here.
     fn stored_turn(&mut self, id: &str, t: &TurnInfo) -> Option<HistoryItem> {
-        let (member, turn, at) = self.open_turn_note(id, t.epoch, &t.note)?;
+        let (member, (turn, codec), at) = self.open_turn_note(id, t.epoch, &t.note)?;
         if !self.policy(id).trusted(&member) {
             return None;
         }
@@ -799,6 +806,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     millis: t.millis,
                     frames: None,
                     heard: own,
+                    codec,
                 },
             },
             false,
@@ -824,7 +832,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         &mut self,
         id: &str,
         from: &str,
-        turn: &Turn,
+        (turn, codec): (&Turn, crate::audio::Codec),
         at: u64,
         millis: u32,
         mut frames: Vec<(u64, Vec<u8>)>,
@@ -873,6 +881,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     millis,
                     frames: Some(&frames),
                     heard: true,
+                    codec,
                 },
             },
             false,
@@ -1356,6 +1365,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     room: id.clone(),
                     item: item.id,
                     frames: VecDeque::new(),
+                    codec: crate::audio::Codec::Opus,
                     pushed: 0,
                     next: Instant::now(),
                     started: false,
@@ -1385,6 +1395,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             room: id,
             item: item.id,
             frames: frames.into(),
+            codec: self.history.codec(item.id),
             pushed: 0,
             next: Instant::now() + wait + LEAD,
             started: false,
@@ -1413,9 +1424,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         };
         // It must be the turn asked for: the same id and talker as the one
         // listed, not another the server swapped in.
-        let Some((member, turn, _)) = self
+        let Some((member, (turn, _), _)) = self
             .open_turn_note(&id, epoch, &note)
-            .filter(|(m, t, _)| to_b64(t) == item.uid && m.address == item.from)
+            .filter(|(m, (t, _), _)| to_b64(t) == item.uid && m.address == item.from)
         else {
             self.say("That turn would not open.");
             self.stop_replay();
@@ -1497,7 +1508,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         if !r.started {
             r.started = true;
             r.next = now;
-            self.speaker.voice_started(REPLAY_STREAM);
+            self.speaker.voice_started(REPLAY_STREAM, r.codec);
         }
         let Some(r) = self.replay.as_mut() else {
             return Vec::new();
@@ -1508,7 +1519,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             };
             self.speaker.voice_frame(REPLAY_STREAM, r.pushed, &frame);
             r.pushed += 1;
-            r.next += crate::audio::packet_duration(&frame);
+            r.next += crate::audio::packet_duration(r.codec, &frame);
         }
         if !r.frames.is_empty() || r.next > now {
             return Vec::new();

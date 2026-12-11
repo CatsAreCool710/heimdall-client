@@ -8,7 +8,7 @@
 //! warnings.
 
 use heimdall_core::audio::Tone;
-use heimdall_core::audio_settings::{NoiseSuppression, WhileTalking};
+use heimdall_core::audio_settings::{Duplex, NoiseSuppression, Quality, WhileTalking};
 use heimdall_core::engine::{self, Command, Hearer};
 use heimdall_core::history::Limits;
 use heimdall_core::logs;
@@ -686,6 +686,25 @@ fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> AudioChoices {
             .position(|n| *n == now.noise_suppression)
             .unwrap_or(0),
     );
+    let echo = paged.check(
+        i,
+        "&Echo cancellation: take what the speakers play out of the microphone",
+        now.echo_cancellation,
+    );
+    let auto_gain = paged.check(
+        i,
+        "&Automatic gain: even out how loud your voice is sent",
+        now.auto_gain,
+    );
+    let duplex = paged.choice(
+        i,
+        "D&uplex",
+        &Duplex::ALL.map(Duplex::describe),
+        Duplex::ALL
+            .iter()
+            .position(|d| *d == now.duplex)
+            .unwrap_or(0),
+    );
     let while_talking = paged.choice(
         i,
         "&While you talk, other conversations' voices",
@@ -705,10 +724,19 @@ fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> AudioChoices {
         "S&ync conversation volumes with my other devices",
         now.sync_volumes,
     );
-    let low_data = paged.check(
+    let quality = paged.choice(
         i,
-        "&Low data: send my voice in fewer, smaller packets, for slow or costly connections",
-        now.low_data,
+        "&Quality my voice is sent at",
+        &Quality::ALL.map(heimdall_core::audio_settings::quality_words),
+        Quality::ALL
+            .iter()
+            .position(|q| *q == now.quality)
+            .unwrap_or(0),
+    );
+    let auto_quality = paged.check(
+        i,
+        "&Lower the quality by itself on a poor connection",
+        now.auto_quality,
     );
     paged.text(
         i,
@@ -719,10 +747,14 @@ fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> AudioChoices {
         speakers,
         deafen,
         noise,
+        echo,
+        auto_gain,
+        duplex,
         while_talking,
         hear_yourself,
         sync_volumes,
-        low_data,
+        quality,
+        auto_quality,
     }
 }
 
@@ -732,10 +764,14 @@ struct AudioChoices {
     speakers: AudioPage,
     deafen: CheckBox,
     noise: Choice,
+    echo: CheckBox,
+    auto_gain: CheckBox,
+    duplex: Choice,
     while_talking: Choice,
     hear_yourself: CheckBox,
     sync_volumes: CheckBox,
-    low_data: CheckBox,
+    quality: Choice,
+    auto_quality: CheckBox,
 }
 
 /// A sort order as the choices list it.
@@ -814,23 +850,36 @@ fn apply_audio(app: &Shared, audio: &AudioChoices) {
         .get_selection()
         .and_then(|n| WhileTalking::ALL.get(n as usize).copied())
         .unwrap_or(now.while_talking);
-    let hear = audio.hear_yourself.get_value();
-    let (sync, low) = (audio.sync_volumes.get_value(), audio.low_data.get_value());
-    if (noise, while_talking, hear, sync, low)
-        != (
-            now.noise_suppression,
-            now.while_talking,
-            now.hear_yourself,
-            now.sync_volumes,
-            now.low_data,
-        )
-    {
+    let quality = audio
+        .quality
+        .get_selection()
+        .and_then(|n| Quality::ALL.get(n as usize).copied())
+        .unwrap_or(now.quality);
+    let mut next = now.clone();
+    next.noise_suppression = noise;
+    next.echo_cancellation = audio.echo.get_value();
+    next.auto_gain = audio.auto_gain.get_value();
+    next.while_talking = while_talking;
+    next.duplex = audio
+        .duplex
+        .get_selection()
+        .and_then(|n| Duplex::ALL.get(n as usize).copied())
+        .unwrap_or(now.duplex);
+    next.hear_yourself = audio.hear_yourself.get_value();
+    next.sync_volumes = audio.sync_volumes.get_value();
+    next.quality = quality;
+    next.auto_quality = audio.auto_quality.get_value();
+    if next != now {
         let _ = heimdall_core::audio_settings::update(|s| {
-            s.noise_suppression = noise;
-            s.while_talking = while_talking;
-            s.hear_yourself = hear;
-            s.sync_volumes = sync;
-            s.low_data = low;
+            s.noise_suppression = next.noise_suppression;
+            s.echo_cancellation = next.echo_cancellation;
+            s.auto_gain = next.auto_gain;
+            s.while_talking = next.while_talking;
+            s.duplex = next.duplex;
+            s.hear_yourself = next.hear_yourself;
+            s.sync_volumes = next.sync_volumes;
+            s.quality = next.quality;
+            s.auto_quality = next.auto_quality;
         });
     }
     let (mic, out, deaf) = (microphone.chosen(), speakers.chosen(), deafen.get_value());

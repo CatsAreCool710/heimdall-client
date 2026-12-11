@@ -63,6 +63,7 @@ pub(super) enum RuleChange {
     /// Nothing but a new version: a new channel's first rules.
     Start,
     History(heimdall_proto::Retention),
+    Quality(Option<heimdall_proto::moderation::QualityRange>),
     /// The hash of the sealed welcome message, or none.
     Welcome(Option<Vec<u8>>),
 }
@@ -93,6 +94,7 @@ impl RuleChange {
             }
             RuleChange::Start => {}
             RuleChange::History(r) => p.history = Some(*r),
+            RuleChange::Quality(range) => p.quality = *range,
             RuleChange::Welcome(hash) => p.welcome = hash.clone(),
         }
     }
@@ -137,6 +139,8 @@ pub enum Moderate {
     RemoveAdmin(String),
     /// How long the server keeps the channel's history.
     History(heimdall_proto::Retention),
+    /// The least and most voice quality members send at; `None` for any.
+    Quality(Option<heimdall_proto::moderation::QualityRange>),
     /// What people joining are told; empty for nothing.
     Welcome(String),
     /// Make the channel invite-only: it moves to a new key, and only those
@@ -362,6 +366,15 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 talk_limit,
                 missing,
             });
+        }
+        let quality_now = self.channel_rules(id).and_then(|r| r.quality);
+        if let Some(earlier) = &before.rules
+            && earlier.quality != quality_now
+        {
+            self.say(format!(
+                "Voice in {name} is now sent at {}.",
+                super::describe_quality_range(quality_now)
+            ));
         }
         if before.talk_limit != 0 && before.talk_limit != talk_limit {
             self.say(format!(
@@ -736,6 +749,13 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 ));
                 self.publish(&id, RuleChange::History(retention))
             }
+            Moderate::Quality(range) => {
+                self.say(format!(
+                    "Setting voice in {channel} to {}.",
+                    super::describe_quality_range(range)
+                ));
+                self.publish(&id, RuleChange::Quality(range))
+            }
             Moderate::Welcome(text) => self.set_welcome(channel, &id, text, &admin, &challenge),
             Moderate::MakePrivate if self.is_private(channel) => {
                 self.say(format!("{channel} is invite-only already."));
@@ -836,6 +856,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         {
             let names: Vec<String> = r.banned.iter().map(|a| self.display(a)).collect();
             parts.push(format!("Banned: {}.", names.join(", ")));
+        }
+        if let Some(range) = info.rules.as_ref().and_then(|r| r.quality) {
+            parts.push(format!(
+                "Voice is sent at {}.",
+                super::describe_quality_range(Some(range))
+            ));
         }
         if let Some(text) = self.welcome_text(id) {
             parts.push(format!("Welcome message: {text}"));

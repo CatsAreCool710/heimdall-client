@@ -979,8 +979,8 @@ pub fn refusal(message: &str) -> Refusal {
 
 /// The microphone side.
 pub trait Mic {
-    /// Start sending encoded frames to the packet channel.
-    fn begin_turn(&self);
+    /// Start sending encoded frames to the packet channel, at `quality`.
+    fn begin_turn(&self, quality: crate::audio::Quality);
     /// Stop; the packet channel then gets one empty packet once the last
     /// frame is out.
     fn end_turn(&self);
@@ -993,7 +993,8 @@ pub trait Mic {
 
 /// The speaker side.
 pub trait Speaker {
-    fn voice_started(&mut self, stream: u32);
+    /// An incoming turn starts, encoded with `codec`.
+    fn voice_started(&mut self, stream: u32, codec: crate::audio::Codec);
     /// One encoded frame of an incoming turn.
     fn voice_frame(&mut self, stream: u32, seq: u32, payload: &[u8]);
     fn voice_ended(&mut self, stream: u32);
@@ -1005,12 +1006,20 @@ pub trait Speaker {
     /// and what is said meanwhile is dropped) to 1.0 (as usual); `None`
     /// once you stop. Speakers that cannot change it ignore it.
     fn duck(&mut self, _gain: Option<f32>) {}
+    /// Half duplex: while you talk (`true`), nothing plays but the sounds
+    /// of your own turn; every other voice and sound is dropped, not
+    /// played later. Speakers that cannot ignore it.
+    fn hush(&mut self, _on: bool) {}
     /// Opens the speakers chosen in [`crate::audio_settings`] in place of
     /// these. Says which they are, or why there are none.
     fn reopen(&mut self) -> Result<String, String> {
         Err("the speakers cannot change here".into())
     }
 }
+
+/// Turns that go out smoothly, after the quality was lowered, before it
+/// goes a step back up.
+const SMOOTH_TURNS_TO_RISE: u8 = 3;
 
 /// Said when Echo is asked for after it was removed.
 const ECHO_REMOVED: &str =
@@ -1235,6 +1244,8 @@ struct Incoming {
     talker: Option<(String, String)>,
     /// The turn's id: only audio sealed for this turn opens.
     turn: Turn,
+    /// What its audio is encoded with.
+    codec: crate::audio::Codec,
     /// The first frame's authenticated counter: frames are put in order
     /// by their counters from it, not by the server's numbers.
     base: Option<u64>,
@@ -1295,8 +1306,13 @@ enum Note {
         profile: Option<heimdall_e2ee::ProfileShare>,
     },
     /// Sent with a request to talk, so listeners know who it is. `turn`
-    /// is the turn's random id: its audio opens only with it.
-    Talk { turn: String },
+    /// is the turn's random id: its audio opens only with it. `codec` is
+    /// what its audio is encoded with.
+    Talk {
+        turn: String,
+        #[serde(default, skip_serializing_if = "is_opus")]
+        codec: crate::audio::Codec,
+    },
     /// A text message, sent as an MLS application message. `id` is a UUID
     /// (version 7), so a copy that comes twice shows once. `reply_to` is
     /// the id of the message or turn it answers, if it answers one: sealed
@@ -1317,6 +1333,10 @@ enum Note {
     /// short word, added (`on`) or taken back. Sealed like a message, so
     /// the server does not learn who reacted to what.
     React { id: String, emoji: String, on: bool },
+}
+
+fn is_opus(codec: &crate::audio::Codec) -> bool {
+    *codec == crate::audio::Codec::Opus
 }
 
 /// A note as sealed: its body, stamped with the time, and the sending
@@ -1860,6 +1880,19 @@ struct Session<'a, M: Mic, S: Speaker> {
     last_played: Option<(String, i64)>,
     /// Our turn's audio as sent, and when it started.
     own_frames: Vec<(u64, Vec<u8>)>,
+    /// What our turn is encoded with.
+    own_codec: crate::audio::Codec,
+    /// Steps below the chosen quality turns are sent at, while the
+    /// connection is poor ([`crate::audio_settings::AudioSettings::auto_quality`]).
+    quality_drop: u8,
+    /// Half duplex hushed the speakers for our turn.
+    hushed: bool,
+    /// Our turn began: how it goes out is tallied from now.
+    link_begin: bool,
+    /// Our turn is over: how it went out is judged.
+    link_judge: bool,
+    /// Turns that went out smoothly since the quality last changed.
+    smooth_turns: u8,
     own_at: u64,
     own_started: Instant,
     /// A password change waiting for the server's answer.
@@ -2716,6 +2749,9 @@ async fn session<M: Mic, S: Speaker>(
     .await?;
     // Room requests made before the challenge came.
     let mut room_queue: Vec<Frame> = Vec::new();
+    // How our turn is going out, to lower its quality when the
+    // connection cannot keep up.
+    let mut health: Option<transport::TurnHealth> = None;
 
     // A device token is always asked for: to stay logged in with, or
     // else only to come back with after a lost connection ([`Kept`]). A
@@ -2843,6 +2879,12 @@ async fn session<M: Mic, S: Speaker>(
         downloading: None,
         last_played: None,
         own_frames: Vec::new(),
+        own_codec: crate::audio::Codec::Opus,
+        quality_drop: 0,
+        hushed: false,
+        link_begin: false,
+        link_judge: false,
+        smooth_turns: 0,
         own_at: 0,
         own_started: Instant::now(),
         changing: None,
@@ -2984,12 +3026,27 @@ async fn session<M: Mic, S: Speaker>(
                 send_on(&mut link, m).await?;
             }
         }
+        if std::mem::take(&mut s.link_begin) {
+            health = Some(transport::TurnHealth::begin(&link));
+        }
         for o in out {
             match o {
+                Out::Account(m @ Frame::Binary(_)) => {
+                    let at = Instant::now();
+                    send_on(&mut link, m).await?;
+                    if let Some(h) = &mut health {
+                        h.sent(at.elapsed());
+                    }
+                }
                 Out::Account(m) => send_on(&mut link, m).await?,
                 Out::Room(m) if s.challenge.is_some() => send_on(&mut link, m).await?,
                 Out::Room(m) => room_queue.push(m),
             }
+        }
+        if std::mem::take(&mut s.link_judge)
+            && let Some(poor) = health.take().and_then(|h| h.poor(&link))
+        {
+            s.connection_judged(poor);
         }
         if let Some(reason) = s.end.take() {
             return Ok(End::Final(reason));
@@ -4488,17 +4545,18 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
 
     /// Who sealed a note to talk, by name, if anyone we know.
     fn note_sender(&mut self, id: &str, note: &[u8]) -> Option<String> {
-        self.talker(id, note).map(|(m, _)| self.display(&m.address))
+        self.talker(id, note)
+            .map(|(m, _, _)| self.display(&m.address))
     }
 
     /// The member who sealed and signed a note to talk, and the turn it
     /// starts, if it checks out.
-    fn talker(&mut self, id: &str, note: &[u8]) -> Option<(Member, Turn)> {
-        let (Note::Talk { turn }, member) = self.open_note(id, note)? else {
+    fn talker(&mut self, id: &str, note: &[u8]) -> Option<(Member, Turn, crate::audio::Codec)> {
+        let (Note::Talk { turn, codec }, member) = self.open_note(id, note)? else {
             return None;
         };
         let turn = heimdall_proto::from_b64(&turn)?.try_into().ok()?;
-        Some((member, turn))
+        Some((member, turn, codec))
     }
 
     // --- the directory, contacts and invitations --------------------------
@@ -5152,11 +5210,16 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             let address = self.address.clone();
             let turn = self.turn;
             let millis = u32::try_from(self.own_started.elapsed().as_millis()).unwrap_or(u32::MAX);
-            self.keep_turn(&id, &address, &turn, self.own_at, millis, frames);
+            let codec = self.own_codec;
+            self.keep_turn(&id, &address, (&turn, codec), self.own_at, millis, frames);
         }
         self.warn_at = None;
         self.talk = Talk::Idle;
+        self.link_judge = true;
         self.speaker.duck(None);
+        if std::mem::take(&mut self.hushed) {
+            self.speaker.hush(false);
+        }
         self.held.clear();
         self.talk_to = None;
         self.talk_target = None;
@@ -5400,6 +5463,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
         // A new id for every turn: its audio opens only with it.
         let turn = new_turn();
+        let quality = self.turn_quality(&to);
         let (source, request) = match &to {
             Target::Contact(c) if is_echo(c) && self.vault.echo_removed => {
                 return refuse(self, ECHO_REMOVED.into());
@@ -5471,6 +5535,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 }
                 let note = Note::Talk {
                     turn: heimdall_proto::to_b64(&turn),
+                    codec: crate::audio::codec_of(quality),
                 };
                 let Some(note) = self.seal(&id, &note) else {
                     return refuse(self, format!("Encryption for {name} is not ready."));
@@ -5495,10 +5560,17 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         self.own_started = Instant::now();
         self.talk_to = Some(source);
         self.turn = turn;
-        self.mic.begin_turn();
-        let while_talking = crate::audio_settings::get().while_talking;
-        if while_talking != crate::audio_settings::WhileTalking::Play {
-            self.speaker.duck(Some(while_talking.gain()));
+        self.own_codec = crate::audio::codec_of(quality);
+        self.mic.begin_turn(quality);
+        self.link_begin = true;
+        let settings = crate::audio_settings::get();
+        if settings.duplex == crate::audio_settings::Duplex::Half {
+            // Nothing else plays until the turn is over.
+            self.speaker.duck(Some(0.0));
+            self.speaker.hush(true);
+            self.hushed = true;
+        } else if settings.while_talking != crate::audio_settings::WhileTalking::Play {
+            self.speaker.duck(Some(settings.while_talking.gain()));
         }
         self.talk = Talk::Requesting;
         self.asked_at = Some(tokio::time::Instant::now());
@@ -5507,6 +5579,72 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         self.talk_scripted = scripted;
         self.emit_talking(true);
         vec![request]
+    }
+
+    /// How our last turn went out: on a connection that did not keep up,
+    /// turns go one step lower, down to very low; after
+    /// [`SMOOTH_TURNS_TO_RISE`] smooth ones, a step back up. Said when it
+    /// changes.
+    fn connection_judged(&mut self, poor: bool) {
+        let settings = crate::audio_settings::get();
+        if !settings.auto_quality {
+            self.quality_drop = 0;
+            return;
+        }
+        let chosen = settings.quality;
+        let lowest_drop = crate::audio::Quality::ALL
+            .iter()
+            .position(|q| *q == chosen)
+            .unwrap_or(0) as u8;
+        let now = |drop: u8| {
+            let mut q = chosen;
+            for _ in 0..drop {
+                q = q.lower().unwrap_or(q);
+            }
+            q.name().replace('-', " ")
+        };
+        if poor {
+            self.smooth_turns = 0;
+            if self.quality_drop < lowest_drop {
+                self.quality_drop += 1;
+                tracing::info!(drop = self.quality_drop, "connection poor: quality lowered");
+                self.say(format!(
+                    "Your connection could not keep up: your voice now goes at {} quality.",
+                    now(self.quality_drop)
+                ));
+            }
+        } else if self.quality_drop > 0 {
+            self.smooth_turns += 1;
+            if self.smooth_turns >= SMOOTH_TURNS_TO_RISE {
+                self.smooth_turns = 0;
+                self.quality_drop -= 1;
+                tracing::info!(
+                    drop = self.quality_drop,
+                    "connection better: quality raised"
+                );
+                self.say(format!(
+                    "Your connection is better: your voice goes at {} quality again.",
+                    now(self.quality_drop)
+                ));
+            }
+        }
+    }
+
+    /// The quality a turn to `to` is sent at: the one chosen, lowered
+    /// while the connection is poor if that is on, and kept within a
+    /// channel's rule.
+    fn turn_quality(&self, to: &Target) -> crate::audio::Quality {
+        let settings = crate::audio_settings::get();
+        let mut quality = settings.quality;
+        if settings.auto_quality {
+            for _ in 0..self.quality_drop {
+                quality = quality.lower().unwrap_or(quality);
+            }
+        }
+        match self.room_of(to).and_then(|id| self.channel_rules(&id)) {
+            Some(rules) => rules.voice_quality(quality),
+            None => quality,
+        }
     }
 
     /// Lets go of the floor. The end of the turn goes out once the encoder
@@ -5672,7 +5810,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         from: String,
         source: Source,
         talker: Option<(String, String)>,
-        turn: Turn,
+        (turn, codec): (Turn, crate::audio::Codec),
         held: bool,
     ) {
         let span = self.new_turn_span(Some(&source));
@@ -5692,6 +5830,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 source,
                 talker,
                 turn,
+                codec,
                 base: None,
                 held,
                 ignored: false,
@@ -5705,7 +5844,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             },
         );
         tracing::debug!(stream, held, "incoming turn");
-        self.speaker.voice_started(stream);
+        self.speaker.voice_started(stream, codec);
         let gain = {
             let incoming = &self.streams[&stream];
             let heard = match &incoming.source {
@@ -5750,6 +5889,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 talker,
                 // Its audio is dropped unopened.
                 turn: [0; TURN_LEN],
+                codec: crate::audio::Codec::Opus,
                 base: None,
                 held: false,
                 ignored: true,
@@ -5818,7 +5958,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             self.keep_turn(
                 id,
                 address,
-                &incoming.turn,
+                (&incoming.turn, incoming.codec),
                 incoming.at,
                 millis,
                 incoming.recorded,
@@ -6810,7 +6950,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     tracing::debug!(stream, "an Echo playback nobody asked for");
                     return Ok(out);
                 }
-                let turn = self.echo_turn;
+                let turn = (self.echo_turn, self.own_codec);
                 self.incoming_start(stream, ECHO.into(), Source::Echo, None, turn, false);
             }
             ServerMessage::EchoEnded { stream, reason } => {
@@ -7248,7 +7388,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     tracing::debug!(stream, "a turn in a room not open here");
                     return out;
                 };
-                let Some((talker, turn)) = self.talker(&id, &note) else {
+                let Some((talker, turn, codec)) = self.talker(&id, &note) else {
                     tracing::debug!(stream, "a turn whose note does not check out");
                     return out;
                 };
@@ -7317,7 +7457,14 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     }
                     Target::Channel(_) => false,
                 };
-                self.incoming_start(stream, from.clone(), Source::Room(id), talker, turn, held);
+                self.incoming_start(
+                    stream,
+                    from.clone(),
+                    Source::Room(id),
+                    talker,
+                    (turn, codec),
+                    held,
+                );
                 self.say(match conversation {
                     _ if held => format!("{from} is talking, but their audio is held until you accept their new keys."),
                     Target::Channel(c) => format!("{from} talking in {c}."),
@@ -7358,6 +7505,17 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             }
         }
         out
+    }
+}
+
+/// A channel's voice quality rule, as said: "any quality", "low quality
+/// only", or "low to standard quality".
+pub fn describe_quality_range(range: Option<heimdall_proto::moderation::QualityRange>) -> String {
+    let words = |q: crate::audio::Quality| q.name().replace('-', " ");
+    match range {
+        None => "any quality".into(),
+        Some(r) if r.lowest >= r.highest => format!("{} quality only", words(r.lowest)),
+        Some(r) => format!("{} to {} quality", words(r.lowest), words(r.highest)),
     }
 }
 
@@ -7492,8 +7650,8 @@ pub fn start(login: Login, mut notify: impl FnMut(Event) + Send + 'static) -> Ha
 struct OptionalSpeakers(Option<crate::audio::Speakers>);
 
 impl Speaker for OptionalSpeakers {
-    fn voice_started(&mut self, stream: u32) {
-        self.0.voice_started(stream);
+    fn voice_started(&mut self, stream: u32, codec: crate::audio::Codec) {
+        self.0.voice_started(stream, codec);
     }
     fn voice_frame(&mut self, stream: u32, seq: u32, payload: &[u8]) {
         self.0.voice_frame(stream, seq, payload);
@@ -7509,6 +7667,9 @@ impl Speaker for OptionalSpeakers {
     }
     fn duck(&mut self, gain: Option<f32>) {
         self.0.duck(gain);
+    }
+    fn hush(&mut self, on: bool) {
+        self.0.hush(on);
     }
     fn reopen(&mut self) -> Result<String, String> {
         // The old ones let go of their device first.
@@ -7528,9 +7689,9 @@ struct OptionalMic {
 }
 
 impl Mic for OptionalMic {
-    fn begin_turn(&self) {
+    fn begin_turn(&self, quality: crate::audio::Quality) {
         if let Some(m) = &*self.mic.borrow() {
-            m.begin_turn();
+            m.begin_turn(quality);
         }
     }
     fn reopen(&self) -> Result<String, String> {
@@ -7554,9 +7715,9 @@ impl Mic for OptionalMic {
 }
 
 impl<T: Speaker> Speaker for Option<T> {
-    fn voice_started(&mut self, stream: u32) {
+    fn voice_started(&mut self, stream: u32, codec: crate::audio::Codec) {
         if let Some(s) = self {
-            s.voice_started(stream);
+            s.voice_started(stream, codec);
         }
     }
     fn voice_frame(&mut self, stream: u32, seq: u32, payload: &[u8]) {
@@ -7582,6 +7743,11 @@ impl<T: Speaker> Speaker for Option<T> {
     fn duck(&mut self, gain: Option<f32>) {
         if let Some(s) = self {
             s.duck(gain);
+        }
+    }
+    fn hush(&mut self, on: bool) {
+        if let Some(s) = self {
+            s.hush(on);
         }
     }
     fn reopen(&mut self) -> Result<String, String> {

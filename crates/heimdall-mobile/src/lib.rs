@@ -606,9 +606,9 @@ struct PhoneMic {
 }
 
 impl Mic for PhoneMic {
-    fn begin_turn(&self) {
+    fn begin_turn(&self, quality: heimdall_core::audio::Quality) {
         if let Some(m) = &self.mic {
-            m.begin_turn();
+            m.begin_turn(quality);
         }
     }
     fn end_turn(&self) {

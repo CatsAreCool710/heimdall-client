@@ -362,6 +362,8 @@ pub enum NewContent<'a> {
         millis: u32,
         frames: Option<&'a [Vec<u8>]>,
         heard: bool,
+        /// What its audio is encoded with.
+        codec: crate::audio::Codec,
     },
 }
 
@@ -516,6 +518,14 @@ fn aad(room: &str, uid: &str, column: &str) -> Vec<u8> {
     .concat()
 }
 
+/// How a codec is kept in the `codec` column.
+fn codec_name(codec: crate::audio::Codec) -> &'static str {
+    match codec {
+        crate::audio::Codec::Opus => "opus",
+        crate::audio::Codec::Codec2 => "codec2",
+    }
+}
+
 fn pack(frames: &[Vec<u8>]) -> anyhow::Result<Vec<u8>> {
     let mut codec = codec();
     let mut out = BytesMut::new();
@@ -646,31 +656,33 @@ impl History {
         }
         let who = self.seal(&aad(item.room, item.uid, "who"), item.from.as_bytes())?;
         let body_aad = aad(item.room, item.uid, "body");
-        let (kind, body, millis, heard, size) = match item.content {
+        let (kind, body, millis, heard, size, codec) = match item.content {
             NewContent::Text(text) => (
                 0,
                 Some(self.seal(&body_aad, text.as_bytes())?),
                 0,
                 true,
                 text.len().div_ceil(SIZE_STEP) * SIZE_STEP,
+                crate::audio::Codec::Opus,
             ),
             NewContent::Voice {
                 millis,
                 frames,
                 heard,
+                codec,
             } => {
                 let body = match frames {
                     Some(frames) => Some(self.seal(&body_aad, &pack(frames)?)?),
                     None => None,
                 };
                 let size = body.as_ref().map_or(0, Vec::len);
-                (1, body, millis, heard, size)
+                (1, body, millis, heard, size, codec)
             }
         };
         let done = block(
             sqlx::query(
-                "INSERT OR IGNORE INTO items (room, seq, at, kind, own, uid, who, body, millis, heard, size, reply)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT OR IGNORE INTO items (room, seq, at, kind, own, uid, who, body, millis, heard, size, reply, codec)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(item.room)
             .bind(item.seq as i64)
@@ -684,6 +696,7 @@ impl History {
             .bind(heard)
             .bind(size as i64)
             .bind(item.reply_to)
+            .bind(codec_name(codec))
             .execute(&mut self.conn),
         )?;
         if done.rows_affected() == 0 {
@@ -1015,6 +1028,21 @@ impl History {
         match self.open_sealed(&aad(&room, &uid, "body"), &body) {
             Some(plain) => Ok(Some(unpack(&plain)?)),
             None => Ok(None),
+        }
+    }
+
+    /// What a turn's audio is encoded with.
+    pub fn codec(&mut self, id: i64) -> crate::audio::Codec {
+        let name: Option<String> = block(
+            sqlx::query_scalar("SELECT codec FROM items WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&mut self.conn),
+        )
+        .ok()
+        .flatten();
+        match name.as_deref() {
+            Some("codec2") => crate::audio::Codec::Codec2,
+            _ => crate::audio::Codec::Opus,
         }
     }
 
@@ -1677,6 +1705,7 @@ mod tests {
                     millis: 1200,
                     frames: None,
                     heard: false,
+                    codec: crate::audio::Codec::Opus,
                 },
             })
             .unwrap()

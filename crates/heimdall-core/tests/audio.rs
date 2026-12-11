@@ -160,7 +160,7 @@ async fn your_other_device_says_your_turn_but_does_not_play_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn other_voices_are_lowered_or_silent_while_you_talk() {
-    use heimdall_core::audio_settings::WhileTalking;
+    use heimdall_core::audio_settings::{Duplex, WhileTalking};
     let _turn = ONE_AT_A_TIME.lock().await;
     let server = start_server().await;
     let mut kim = Client::logged_in(&server, "Kim").await;
@@ -194,4 +194,17 @@ async fn other_voices_are_lowered_or_silent_while_you_talk() {
         assert_eq!(now, want, "{setting:?}");
     }
     heimdall_core::audio_settings::update(|s| s.while_talking = WhileTalking::default()).unwrap();
+
+    // Half duplex: nothing plays while you talk, whatever while-talking
+    // says, and all is back once the turn is over.
+    heimdall_core::audio_settings::update(|s| s.duplex = Duplex::Half).unwrap();
+    let before = kim.played().len();
+    talk(&mut kim).await;
+    let now: Vec<String> = kim.played()[before..]
+        .iter()
+        .filter(|p| p.starts_with("duck") || p.starts_with("hush"))
+        .cloned()
+        .collect();
+    assert_eq!(now, ["duck 0", "hush true", "duck off", "hush false"]);
+    heimdall_core::audio_settings::update(|s| s.duplex = Duplex::default()).unwrap();
 }
