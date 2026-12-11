@@ -111,7 +111,7 @@ pub(super) fn feel(style: SoundStyle, tone: Tone) -> &'static [Pulse] {
         (SoundStyle::Dispatch, Tone::ChannelChanged) => &[Pulse { at_ms: 10, feel: Feel::Thud }],
         (SoundStyle::Dispatch, Tone::CutOff) => &[Pulse { at_ms: 0, feel: Feel::Thud }, Pulse { at_ms: 250, feel: Feel::Thud }, Pulse { at_ms: 500, feel: Feel::Fall }],
         (SoundStyle::Dispatch, Tone::Deafened) => &[Pulse { at_ms: 0, feel: Feel::Thud }, Pulse { at_ms: 70, feel: Feel::Fall }, Pulse { at_ms: 140, feel: Feel::Fall }],
-        (SoundStyle::Dispatch, Tone::Granted) => &[Pulse { at_ms: 0, feel: Feel::Thud }, Pulse { at_ms: 65, feel: Feel::Thud }, Pulse { at_ms: 130, feel: Feel::Rise }],
+        (SoundStyle::Dispatch, Tone::Granted) => &[Pulse { at_ms: 0, feel: Feel::Thud }, Pulse { at_ms: 85, feel: Feel::Thud }, Pulse { at_ms: 140, feel: Feel::Rise }],
         (SoundStyle::Dispatch, Tone::IncomingEnd) => &[Pulse { at_ms: 0, feel: Feel::Thud }, Pulse { at_ms: 50, feel: Feel::Spin }],
         (SoundStyle::Dispatch, Tone::IncomingStart) => &[Pulse { at_ms: 0, feel: Feel::Spin }],
         (SoundStyle::Dispatch, Tone::Missed) => &[Pulse { at_ms: 0, feel: Feel::Thud }, Pulse { at_ms: 120, feel: Feel::Thud }, Pulse { at_ms: 240, feel: Feel::Thud }, Pulse { at_ms: 360, feel: Feel::Thud }],

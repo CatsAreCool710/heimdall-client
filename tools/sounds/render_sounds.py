@@ -129,8 +129,9 @@ def noise(dur, low=300.0, high=3500.0, decay=True):
     return out * env
 
 
-def afsk(dur, low=1200.0, high=1800.0, baud=1200):
-    """A data burst: random bits as two tones, the sound of a radio sending its ID at key-up."""
+def afsk(dur, low=1200.0, high=2200.0, baud=1200):
+    """A data burst: random bits as two tones, the sound of a radio sending its ID at key-up.
+    The tones are the open Bell 202 pair that amateur radio data uses, not any maker's own."""
     n = int(dur * RATE)
     bits = RNG.integers(0, 2, int(dur * baud) + 1)
     f = np.where(bits[(np.arange(n) * baud // RATE)] == 1, high, low)
@@ -336,8 +337,9 @@ def dispatch():
     """A business radio: talk permit, bonk, call alert, and a data burst at key-up."""
     R = lambda name: Score(name, post=lambda x: radio(x, 300, 3400, 1.3))
     out = {}
-    # The talk permit: a high "dih-dih-dit".
-    out["granted"] = R("granted").tone(0, 1800, 0.035, 0.8, square).tone(0.065, 1800, 0.035, 0.8, square).glide(0.13, 1800, 2200, 0.05, 0.8, square)  # T T R
+    # The talk permit: "dah-dit", then up. Its own pitch and rhythm: never a maker's chirp (steady
+    # pulses at 911 or 1800 Hz).
+    out["granted"] = R("granted").tone(0, 1400, 0.06, 0.8, square).tone(0.085, 1400, 0.03, 0.8, square).glide(0.14, 1400, 2100, 0.05, 0.8, square)  # T T R
     out["own_end"] = R("own_end").tone(0, 1500, 0.05, 0.7, square).tone(0.06, 1100, 0.06, 0.7, square)  # T F
     # The bonk: low, its pitch dropping, twice.
     out["busy"] = R("busy").glide(0, 330, 250, 0.12, 0.9, square).glide(0.22, 330, 250, 0.12, 0.9, square)  # F _ F

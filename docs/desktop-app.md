@@ -490,8 +490,12 @@ the Account dialog.
 
 ### The Sounds page
 
+- **Built-in sounds' style**: Dispatch radio (at first), Handheld radio,
+  Digital radio, Soft or Classic beeps, each with what it sounds like.
+  The radio styles have their own sounds for talking and use Soft's for
+  the rest. Choosing one uses it at once and plays its "You can talk".
 - **Sound pack**: "Built-in sounds" or a pack by name. Choosing one uses
-  it at once.
+  it at once; a pack's own sounds play instead of the style's.
 - **Sounds volume, not voices**: 0% to 100%, 50% at first. Choosing one
   plays a sound at that volume.
 - **Sounds, checked when they play**: a list with a tick box for each

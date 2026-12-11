@@ -12,6 +12,7 @@ use heimdall_core::audio_settings::{NoiseSuppression, WhileTalking};
 use heimdall_core::engine::{self, Command, Hearer};
 use heimdall_core::history::Limits;
 use heimdall_core::logs;
+use heimdall_core::sound_styles::{self, SoundStyle};
 use heimdall_core::sounds;
 use heimdall_proto::{
     Availability, MAX_DISPLAY_NAME, MAX_STATUS_MESSAGE, SortOrder, Status, Target,
@@ -883,6 +884,22 @@ fn sounds_page(paged: &Paged, i: usize, app: &Shared) {
             .and_then(|c| packs.iter().position(|p| *p == c))
             .map_or(0, |n| n as u32 + 1)
     };
+    // The style of the built-in sounds, each with what it sounds like.
+    let style_names: Vec<String> = SoundStyle::ALL
+        .iter()
+        .map(|s| format!("{}: {}", s.label(), s.describe()))
+        .collect();
+    let style_names: Vec<&str> = style_names.iter().map(String::as_str).collect();
+    let style_now = sound_styles::current();
+    let style = paged.choice(
+        i,
+        "Built-in sounds' st&yle",
+        &style_names,
+        SoundStyle::ALL
+            .iter()
+            .position(|s| *s == style_now)
+            .unwrap_or(0),
+    );
     let names = pack_names(&packs_now);
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let pack = paged.choice(i, "Sound &pack", &names, pack_at(&packs_now) as usize);
@@ -956,6 +973,22 @@ fn sounds_page(paged: &Paged, i: usize, app: &Shared) {
         move |text: String| app.borrow_mut().say(&text)
     };
 
+    {
+        let say = say.clone();
+        style.on_selection_changed(move |_| {
+            let Some(chosen) = style
+                .get_selection()
+                .and_then(|n| SoundStyle::ALL.get(n as usize).copied())
+            else {
+                return;
+            };
+            // Choosing it plays its talk permit, to hear it.
+            match sound_styles::choose(chosen) {
+                Ok(()) => say(format!("The built-in sounds are {} now.", chosen.label())),
+                Err(e) => say(format!("Could not change the sounds: {e:#}.")),
+            }
+        });
+    }
     {
         let (say, refresh, packs) = (say.clone(), refresh, packs.clone());
         pack.on_selection_changed(move |_| {
