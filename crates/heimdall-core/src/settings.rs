@@ -95,6 +95,12 @@ pub const SETTINGS: &[Setting] = &[
         account: false,
     },
     Setting {
+        name: "replay-speed",
+        about: "How fast turns you missed play, in percent, their pitch kept; live voice plays as it comes.",
+        values: "100, 125, 150, 175 or 200",
+        account: false,
+    },
+    Setting {
         name: "while-talking",
         about: "What other conversations' voices do while you talk.",
         values: "play, quieter or silent",
@@ -306,6 +312,7 @@ impl Values {
             "sync-volumes" => shown(crate::audio_settings::get().sync_volumes).into(),
             "quality" => crate::audio_settings::get().quality.name().into(),
             "duplex" => crate::audio_settings::get().duplex.name().into(),
+            "replay-speed" => crate::audio_settings::get().replay_speed.to_string(),
             "echo-cancellation" => shown(crate::audio_settings::get().echo_cancellation).into(),
             "auto-gain" => shown(crate::audio_settings::get().auto_gain).into(),
             "auto-quality" => shown(crate::audio_settings::get().auto_quality).into(),
@@ -439,6 +446,18 @@ impl Values {
             "auto-gain" => {
                 let on = on_off(value).ok_or_else(bad)?;
                 crate::audio_settings::update(|s| s.auto_gain = on).map_err(|e| e.to_string())?;
+                Change::Local(None)
+            }
+            "replay-speed" => {
+                let speed = value
+                    .trim()
+                    .trim_end_matches('%')
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|s| crate::audio_settings::REPLAY_SPEEDS.contains(s))
+                    .ok_or_else(bad)?;
+                crate::audio_settings::update(|s| s.replay_speed = speed)
+                    .map_err(|e| e.to_string())?;
                 Change::Local(None)
             }
             "duplex" => {

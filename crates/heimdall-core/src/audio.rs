@@ -1582,11 +1582,26 @@ impl Playback {
     }
 }
 
+/// What a stretcher has ready from what it was given.
+fn stretched(stretch: &mut wsola::TimeStretch) -> Vec<f32> {
+    let mut out = Vec::new();
+    let mut buf = vec![0.0f32; stretch.min_output_buff_size() * 8];
+    while let Ok(n) = stretch.pull(&mut buf) {
+        out.extend_from_slice(&buf[..n]);
+        if n < buf.len() {
+            break;
+        }
+    }
+    out
+}
+
 /// The speakers as the engine sees them: decodes each incoming stream and
 /// plays them mixed.
 pub struct Speakers {
     playback: Playback,
     decoders: HashMap<u32, StreamDecoder>,
+    /// Streams played faster, pitch kept (WSOLA).
+    stretched: HashMap<u32, wsola::TimeStretch>,
 }
 
 impl Speakers {
@@ -1594,6 +1609,7 @@ impl Speakers {
         Ok(Speakers {
             playback: Playback::start()?,
             decoders: HashMap::new(),
+            stretched: HashMap::new(),
         })
     }
 
@@ -1612,13 +1628,34 @@ impl crate::engine::Speaker for Speakers {
     fn voice_frame(&mut self, stream: u32, seq: u32, payload: &[u8]) {
         if let Some(dec) = self.decoders.get_mut(&stream) {
             let pcm = dec.decode(seq, payload);
-            self.playback.push_voice(stream, &pcm);
+            match self.stretched.get_mut(&stream) {
+                Some(stretch) => {
+                    stretch.push(&pcm);
+                    let out = stretched(stretch);
+                    self.playback.push_voice(stream, &out);
+                }
+                None => self.playback.push_voice(stream, &pcm),
+            }
         }
     }
 
     fn voice_ended(&mut self, stream: u32) {
         self.decoders.remove(&stream);
+        if let Some(mut stretch) = self.stretched.remove(&stream) {
+            stretch.set_draining();
+            let out = stretched(&mut stretch);
+            self.playback.push_voice(stream, &out);
+        }
         self.playback.voice_ended(stream);
+    }
+
+    fn voice_speed(&mut self, stream: u32, speed: f32) {
+        let made = std::num::NonZeroU32::new(self.playback.rate)
+            .and_then(|rate| wsola::TimeStretch::new(rate, std::num::NonZeroU16::MIN).ok());
+        if let Some(mut stretch) = made {
+            stretch.set_tempo(speed);
+            self.stretched.insert(stream, stretch);
+        }
     }
 
     fn tone(&mut self, tone: Tone) {
@@ -2199,6 +2236,30 @@ mod tests {
         assert!(!ECHO_REFERENCE.load(Ordering::Relaxed));
         // Both off: nothing is done.
         assert!(Processor::new(&Default::default()).is_none());
+    }
+
+    #[test]
+    fn a_turn_played_faster_is_shorter() {
+        let rate = std::num::NonZeroU32::new(SAMPLE_RATE).unwrap();
+        let mut stretch = wsola::TimeStretch::new(rate, std::num::NonZeroU16::MIN).unwrap();
+        stretch.set_tempo(1.5);
+        let voice: Vec<f32> = (0..SAMPLE_RATE as usize)
+            .map(|i| (i as f32 / 48_000.0 * 180.0 * std::f32::consts::TAU).sin() * 0.3)
+            .collect();
+        let mut out = Vec::new();
+        // As it comes: a packet at a time.
+        for packet in voice.chunks(FRAME_SAMPLES) {
+            stretch.push(packet);
+            out.extend(stretched(&mut stretch));
+        }
+        stretch.set_draining();
+        out.extend(stretched(&mut stretch));
+        let want = SAMPLE_RATE as usize * 2 / 3;
+        assert!(
+            out.len().abs_diff(want) < SAMPLE_RATE as usize / 20,
+            "{}",
+            out.len()
+        );
     }
 
     #[test]

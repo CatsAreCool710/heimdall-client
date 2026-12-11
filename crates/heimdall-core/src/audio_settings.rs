@@ -42,6 +42,25 @@ fn is_default_away_minutes(v: &u32) -> bool {
     *v == DEFAULT_AWAY_MINUTES
 }
 
+/// How fast stored turns can play, in percent.
+pub const REPLAY_SPEEDS: [u16; 5] = [100, 125, 150, 175, 200];
+
+fn default_replay_speed() -> u16 {
+    100
+}
+
+fn is_default_replay_speed(v: &u16) -> bool {
+    *v == 100
+}
+
+/// How a replay speed reads.
+pub fn replay_speed_words(percent: u16) -> String {
+    match percent {
+        100 => "As it was said".into(),
+        n => format!("{} times as fast", f32::from(n) / 100.0),
+    }
+}
+
 fn yes() -> bool {
     true
 }
@@ -257,6 +276,13 @@ pub struct AudioSettings {
     /// What other conversations' voices do while you talk.
     #[serde(default, skip_serializing_if = "is_default")]
     pub while_talking: WhileTalking,
+    /// How fast stored turns play, in percent, one of [`REPLAY_SPEEDS`];
+    /// live voice always plays as it comes.
+    #[serde(
+        default = "default_replay_speed",
+        skip_serializing_if = "is_default_replay_speed"
+    )]
+    pub replay_speed: u16,
     /// Half duplex cuts off every voice and sound while you talk.
     #[serde(default, skip_serializing_if = "is_default")]
     pub duplex: Duplex,
@@ -315,6 +341,7 @@ impl Default for AudioSettings {
             auto_gain: false,
             while_talking: WhileTalking::default(),
             duplex: Duplex::default(),
+            replay_speed: 100,
             sounds_off: BTreeSet::new(),
             sounds_volume: DEFAULT_SOUNDS_VOLUME,
             volumes: BTreeMap::new(),

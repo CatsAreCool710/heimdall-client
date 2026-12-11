@@ -1010,6 +1010,9 @@ pub trait Speaker {
     /// of your own turn; every other voice and sound is dropped, not
     /// played later. Speakers that cannot ignore it.
     fn hush(&mut self, _on: bool) {}
+    /// Plays a stream `speed` times as fast, its pitch kept: for a stored
+    /// turn, just after it starts. Speakers that cannot ignore it.
+    fn voice_speed(&mut self, _stream: u32, _speed: f32) {}
     /// Opens the speakers chosen in [`crate::audio_settings`] in place of
     /// these. Says which they are, or why there are none.
     fn reopen(&mut self) -> Result<String, String> {
@@ -7671,6 +7674,9 @@ impl Speaker for OptionalSpeakers {
     fn hush(&mut self, on: bool) {
         self.0.hush(on);
     }
+    fn voice_speed(&mut self, stream: u32, speed: f32) {
+        self.0.voice_speed(stream, speed);
+    }
     fn reopen(&mut self) -> Result<String, String> {
         // The old ones let go of their device first.
         self.0 = None;
@@ -7748,6 +7754,11 @@ impl<T: Speaker> Speaker for Option<T> {
     fn hush(&mut self, on: bool) {
         if let Some(s) = self {
             s.hush(on);
+        }
+    }
+    fn voice_speed(&mut self, stream: u32, speed: f32) {
+        if let Some(s) = self {
+            s.voice_speed(stream, speed);
         }
     }
     fn reopen(&mut self) -> Result<String, String> {

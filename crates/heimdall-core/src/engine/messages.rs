@@ -61,6 +61,8 @@ pub(super) struct Replay {
     frames: VecDeque<Vec<u8>>,
     /// What its audio is encoded with.
     codec: crate::audio::Codec,
+    /// How fast it plays, in percent, from when it starts.
+    speed: u16,
     pushed: u32,
     /// When the next frame is due to be heard.
     next: Instant,
@@ -1366,6 +1368,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     item: item.id,
                     frames: VecDeque::new(),
                     codec: crate::audio::Codec::Opus,
+                    speed: 100,
                     pushed: 0,
                     next: Instant::now(),
                     started: false,
@@ -1396,6 +1399,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             item: item.id,
             frames: frames.into(),
             codec: self.history.codec(item.id),
+            speed: 100,
             pushed: 0,
             next: Instant::now() + wait + LEAD,
             started: false,
@@ -1508,7 +1512,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         if !r.started {
             r.started = true;
             r.next = now;
+            r.speed = crate::audio_settings::get().replay_speed;
             self.speaker.voice_started(REPLAY_STREAM, r.codec);
+            if r.speed != 100 {
+                self.speaker
+                    .voice_speed(REPLAY_STREAM, f32::from(r.speed) / 100.0);
+            }
         }
         let Some(r) = self.replay.as_mut() else {
             return Vec::new();
@@ -1519,7 +1528,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             };
             self.speaker.voice_frame(REPLAY_STREAM, r.pushed, &frame);
             r.pushed += 1;
-            r.next += crate::audio::packet_duration(r.codec, &frame);
+            // Faster, it is heard sooner.
+            r.next += crate::audio::packet_duration(r.codec, &frame) * 100 / u32::from(r.speed);
         }
         if !r.frames.is_empty() || r.next > now {
             return Vec::new();

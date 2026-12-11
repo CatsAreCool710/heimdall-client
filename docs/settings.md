@@ -65,6 +65,7 @@ Enter on one puts `settings set NAME ` on the command line.
 | `echo-cancellation` | this computer | `on` or `off` |
 | `auto-gain` | this computer | `on` or `off` |
 | `duplex` | this computer | `full` or `half` |
+| `replay-speed` | this computer | `100`, `125`, `150`, `175` or `200` |
 | `while-talking` | this computer | `play`, `quieter` or `silent` |
 | `hear-yourself` | this computer | `on` or `off` |
 | `sync-volumes` | this computer | `on` or `off` |
@@ -162,6 +163,10 @@ While you talk, other conversations' voices play quieter at first, so
 speakers do not carry them into your microphone. They can play as usual
 instead, or be silent: then what they say while you talk is not played.
 Sounds are never lowered.
+
+Turns you missed can play faster (Settings, Audio, "Play missed turns",
+or `settings set replay-speed 150`): 1.25 to 2 times as fast, their pitch
+kept, so voices do not sound high. Live voice always plays as it comes.
 
 Duplex is full at first: while you talk, others' voices play as above, and
 sounds play. Half duplex (Settings, Audio, "Duplex", or `settings set

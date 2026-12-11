@@ -724,6 +724,20 @@ fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> AudioChoices {
         "S&ync conversation volumes with my other devices",
         now.sync_volumes,
     );
+    let speeds: Vec<String> = heimdall_core::audio_settings::REPLAY_SPEEDS
+        .iter()
+        .map(|s| heimdall_core::audio_settings::replay_speed_words(*s))
+        .collect();
+    let speeds: Vec<&str> = speeds.iter().map(String::as_str).collect();
+    let replay_speed = paged.choice(
+        i,
+        "&Play missed turns",
+        &speeds,
+        heimdall_core::audio_settings::REPLAY_SPEEDS
+            .iter()
+            .position(|s| *s == now.replay_speed)
+            .unwrap_or(0),
+    );
     let quality = paged.choice(
         i,
         "&Quality my voice is sent at",
@@ -753,6 +767,7 @@ fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> AudioChoices {
         while_talking,
         hear_yourself,
         sync_volumes,
+        replay_speed,
         quality,
         auto_quality,
     }
@@ -770,6 +785,7 @@ struct AudioChoices {
     while_talking: Choice,
     hear_yourself: CheckBox,
     sync_volumes: CheckBox,
+    replay_speed: Choice,
     quality: Choice,
     auto_quality: CheckBox,
 }
@@ -868,6 +884,15 @@ fn apply_audio(app: &Shared, audio: &AudioChoices) {
     next.hear_yourself = audio.hear_yourself.get_value();
     next.sync_volumes = audio.sync_volumes.get_value();
     next.quality = quality;
+    next.replay_speed = audio
+        .replay_speed
+        .get_selection()
+        .and_then(|n| {
+            heimdall_core::audio_settings::REPLAY_SPEEDS
+                .get(n as usize)
+                .copied()
+        })
+        .unwrap_or(now.replay_speed);
     next.auto_quality = audio.auto_quality.get_value();
     if next != now {
         let _ = heimdall_core::audio_settings::update(|s| {
@@ -879,6 +904,7 @@ fn apply_audio(app: &Shared, audio: &AudioChoices) {
             s.hear_yourself = next.hear_yourself;
             s.sync_volumes = next.sync_volumes;
             s.quality = next.quality;
+            s.replay_speed = next.replay_speed;
             s.auto_quality = next.auto_quality;
         });
     }
