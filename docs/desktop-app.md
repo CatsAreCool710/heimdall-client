@@ -85,6 +85,10 @@ where it was. Meanwhile the talk key and anything else that needs the
 server say "Not connected. Reconnecting.". See
 [troubleshooting](troubleshooting.md#connection-lost-reconnecting).
 
+Just after logging in, or reconnecting, your contacts who are online are
+counted in one sentence, as in "2 contacts online.", with no sound. After
+that, each contact coming online or going is said, with a sound.
+
 Tab goes through them in that order: conversations, history, buttons,
 activity. Alt+V goes to the conversations, Alt+Y to the history and
 Alt+A to the activity log.

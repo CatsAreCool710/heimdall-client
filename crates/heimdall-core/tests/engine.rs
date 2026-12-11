@@ -1288,6 +1288,48 @@ async fn an_unverified_contact_whose_keys_change_gets_a_gentle_notice() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn contacts_online_on_connecting_are_counted_not_each_said() {
+    let server = start_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("kim.db");
+    let kim_login = || Login {
+        server: server.to_string(),
+        username: "Kim".into(),
+        secret: Secret::Password(PASSWORD.into()),
+        remember_as: None,
+        key_store: Some(store.clone()),
+        keep_trying: false,
+    };
+    let mut kim = Client::start_with(kim_login());
+    kim.wait(|e| matches!(e, Event::Lists { .. })).await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    befriend(&mut kim, &mut sam).await;
+    kim.send(Command::Quit);
+    kim.wait(|e| matches!(e, Event::Closed(_))).await;
+
+    // Back, with Sam online: counted, and Sam not said, nor a sound per
+    // contact.
+    let mut kim = Client::start_with(kim_login());
+    kim.wait(|e| {
+        assert!(
+            !matches!(e, Event::Say(t) if t.contains("Sam is online")),
+            "said one by one: {e:?}"
+        );
+        matches!(e, Event::Say(t) if t == "1 contact online.")
+    })
+    .await;
+    assert!(
+        !kim.played().iter().any(|p| p.contains("ContactOnline")),
+        "{:?}",
+        kim.played()
+    );
+
+    // After that, comings and goings are said as before.
+    sam.send(Command::Quit);
+    kim.wait_say("Sam is offline").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn keys_carry_over_and_logging_out_deletes_them() {
     let server = start_server().await;
     let dir = tempfile::tempdir().unwrap();

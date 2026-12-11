@@ -881,6 +881,24 @@ pub trait Speaker {
     }
 }
 
+/// How long after connecting to wait for the first contact to come
+/// online, before counting them.
+const ARRIVALS_FIRST: Duration = Duration::from_secs(3);
+/// How long after the last contact came online, or a conversation opened,
+/// to wait for more before counting them.
+const ARRIVALS_SETTLE: Duration = Duration::from_millis(1500);
+/// The longest to wait, from the lists loading, before counting them.
+const ARRIVALS_AT_MOST: Duration = Duration::from_secs(10);
+
+/// What is said of the contacts online just after connecting.
+pub fn online_count_text(online: usize) -> String {
+    match online {
+        0 => "No contacts online.".to_string(),
+        1 => "1 contact online.".to_string(),
+        n => format!("{n} contacts online."),
+    }
+}
+
 /// How a list row gives a volume set: ", volume 150%", or with this
 /// computer's own, ", volume 80% here"; nothing as
 /// it comes.
@@ -1573,6 +1591,15 @@ struct Session<'a, M: Mic, S: Speaker> {
     statuses: HashMap<String, Status>,
     /// Contacts seen online, to say when that changes.
     online: HashSet<String>,
+    /// Just after connecting, the contacts there were then, whose coming
+    /// online is counted in one sentence rather than said one by one;
+    /// `None` once that is said.
+    arriving: Option<HashSet<String>>,
+    /// When to count them: a moment after the last of them came, and
+    /// never later than [`ARRIVALS_AT_MOST`] after the lists loaded.
+    arrivals_due: Option<tokio::time::Instant>,
+    /// When the lists first loaded, to bound [`Session::arrivals_due`].
+    arrivals_from: tokio::time::Instant,
     directory: HashMap<String, Listing>,
     looked_up: HashMap<String, Instant>,
     /// Accounts being added, waiting for the directory.
@@ -2575,6 +2602,9 @@ async fn session<M: Mic, S: Speaker>(
         rooms: HashMap::new(),
         statuses: HashMap::new(),
         online: HashSet::new(),
+        arriving: None,
+        arrivals_due: None,
+        arrivals_from: tokio::time::Instant::now(),
         directory: HashMap::new(),
         looked_up: HashMap::new(),
         adding: HashSet::new(),
@@ -2676,6 +2706,11 @@ async fn session<M: Mic, S: Speaker>(
             _ = sleep_until(Some(renew_at)) => s.renew_keys().await?,
 
             _ = sleep_until(recheck_at) => s.recheck_due(),
+
+            _ = sleep_until(s.arrivals_due) => {
+                s.arrivals_counted();
+                Vec::new()
+            }
 
             _ = sleep_until(quit_by) => return Ok(End::Final(LOGGED_OUT.into())),
 
@@ -3103,6 +3138,44 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         self.emit(Event::ContactRequests { waiting: requests });
     }
 
+    /// On connecting: the contacts there are now come online in a rush,
+    /// so they are counted once they have, rather than each said.
+    fn await_arrivals(&mut self) {
+        let contacts: HashSet<String> = self
+            .vault
+            .contacts
+            .clone()
+            .into_iter()
+            .filter(|c| c.added)
+            .map(|c| self.contact_address(&c.name))
+            .collect();
+        if contacts.is_empty() {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        self.arriving = Some(contacts);
+        self.arrivals_from = now;
+        self.arrivals_due = Some(now + ARRIVALS_FIRST);
+    }
+
+    /// One of those contacts came, or their conversation opened: wait a
+    /// moment more for the rest.
+    fn arrivals_continue(&mut self) {
+        if self.arriving.is_some() {
+            let latest = self.arrivals_from + ARRIVALS_AT_MOST;
+            self.arrivals_due = Some((tokio::time::Instant::now() + ARRIVALS_SETTLE).min(latest));
+        }
+    }
+
+    /// Says how many contacts are online, once they have come.
+    fn arrivals_counted(&mut self) {
+        self.arrivals_due = None;
+        if self.arriving.take().is_none() {
+            return;
+        }
+        self.say(online_count_text(self.online.len()));
+    }
+
     /// Says when contacts come online or go.
     fn presence_changed(&mut self) {
         let (mut came, mut went) = (false, false);
@@ -3112,7 +3185,15 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 .room_key()
                 .is_some_and(|k| self.here(&k.id()).contains(&address));
             let who = self.display(&address);
-            if online && self.online.insert(address.clone()) {
+            let arriving = self.arriving.as_ref().is_some_and(|a| a.contains(&address));
+            if online && arriving {
+                // Counted with the rest, once they have come.
+                if self.online.insert(address.clone()) {
+                    self.arrivals_continue();
+                }
+            } else if !online && arriving {
+                self.online.remove(&address);
+            } else if online && self.online.insert(address.clone()) {
                 came = true;
                 let status = Status {
                     availability: self
@@ -3226,6 +3307,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         let first = !self.vault_loaded;
         self.vault = vault;
         self.vault_loaded = true;
+        if first {
+            self.await_arrivals();
+        }
         if overwrite {
             self.edits.push(Box::new(|_| {}));
         }
@@ -3529,6 +3613,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         let conversation = r.conversation.clone();
         let mut out = Vec::new();
         if newly {
+            self.arrivals_continue();
             // Joined, or joined again: the room is told once it is clean.
             if let Some(r) = self.rooms.get_mut(id) {
                 r.announced = false;

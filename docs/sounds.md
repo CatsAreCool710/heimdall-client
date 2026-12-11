@@ -75,7 +75,7 @@ sounds of others' turns starting and ending from playing.
 | `incoming_end` | Someone stops talking |
 | `connected` | Logged in |
 | `connection_lost` | The connection is lost or the session ends |
-| `contact_online` | A contact comes online |
+| `contact_online` | A contact comes online (not for those already online when you log in, who are counted instead) |
 | `contact_offline` | A contact goes offline |
 | `invitation` | Someone adds you as a contact or makes you an admin |
 | `keys_changed` | A contact's keys changed |
