@@ -8,7 +8,8 @@
 // No console window behind the app in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 use std::sync::mpsc;
 use std::time::Instant;
@@ -201,6 +202,10 @@ thread_local! {
     static APP: RefCell<Weak<RefCell<App>>> = const { RefCell::new(Weak::new()) };
     /// That work, in order.
     static LATER: RefCell<Vec<Job>> = const { RefCell::new(Vec::new()) };
+    /// Dialogs the pump has to show, in order, one at a time.
+    static DIALOGS: RefCell<VecDeque<Box<dyn FnOnce()>>> = const { RefCell::new(VecDeque::new()) };
+    /// One of them is up.
+    static SHOWING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Runs `f` with the app now, or, if the app is borrowed (an event handler
@@ -272,9 +277,9 @@ fn ipc_text(data: &[u8], format: IPCFormat) -> String {
 
 /// Runs the pump; queued from other threads with `call_after`.
 ///
-/// A dialog the pump opens runs its own event loop, which can call the pump
-/// again: that call does nothing, and the running pump picks up what came
-/// in once the dialog closes, in order.
+/// The pump opens no dialog itself: it leaves them to [`show_soon`], so
+/// engine events keep being handled while one is up (a modal dialog runs
+/// its own event loop, which runs what `call_after` queued).
 fn pump() {
     PUMP.with(|p| {
         if let Ok(mut p) = p.try_borrow_mut()
@@ -283,6 +288,26 @@ fn pump() {
             f();
         }
     });
+}
+
+/// Shows a dialog once the pump is done, after any shown before it.
+fn show_soon(dialog: impl FnOnce() + 'static) {
+    DIALOGS.with(|d| d.borrow_mut().push_back(Box::new(dialog)));
+    wxdragon::app::call_after(Box::new(show_dialogs));
+    wxdragon::app::wake_up_idle();
+}
+
+/// Shows the dialogs waiting, one at a time. Called again while one is
+/// up (from its event loop), it does nothing: the one running goes on to
+/// the next once that dialog closes.
+fn show_dialogs() {
+    if SHOWING.replace(true) {
+        return;
+    }
+    while let Some(dialog) = DIALOGS.with(|d| d.borrow_mut().pop_front()) {
+        dialog();
+    }
+    SHOWING.set(false);
 }
 
 fn wake_pump() {
@@ -4926,20 +4951,31 @@ fn main() {
                             continue;
                         }
                         let dialog = app.borrow_mut().handle(event);
+                        let app = app.clone();
                         match dialog {
                             Some(Event::SafetyWords { contact, words }) => {
-                                safety_words_dialog(&app, &contact, &words)
+                                show_soon(move || safety_words_dialog(&app, &contact, &words))
                             }
-                            Some(Event::NeedsLink { code }) => needs_link_dialog(&app, &code),
+                            Some(Event::NeedsLink { code }) => {
+                                show_soon(move || needs_link_dialog(&app, &code))
+                            }
                             Some(Event::RecoveryKey { words }) => {
-                                account::recovery_key_dialog(&app, &words)
+                                show_soon(move || account::recovery_key_dialog(&app, &words))
                             }
-                            Some(Event::Closed(_)) => account::signup_again(&app),
+                            Some(Event::Closed(_)) => {
+                                show_soon(move || account::signup_again(&app))
+                            }
                             _ => {}
                         }
                     }
                     while let Ok(text) = links_rx.try_recv() {
-                        incoming(&app, &text);
+                        if text == IPC_QUIT || text == IPC_SHOW {
+                            incoming(&app, &text);
+                        } else {
+                            // A link may ask a question first.
+                            let app = app.clone();
+                            show_soon(move || incoming(&app, &text));
+                        }
                     }
                 }))
             });
