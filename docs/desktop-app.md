@@ -265,7 +265,6 @@ A channel's admins also get:
 | Unban someone... | Lets someone back in. |
 | Make someone an admin... | |
 | Remove an admin... | |
-| Which servers may join... | Anyone, only some servers' accounts, or everyone but some. |
 | How long history is kept... | How long the server keeps the channel's messages and voice. |
 | Welcome message... | What people joining are told. It is sealed for members. |
 | Make invite-only... or Make public... | Changes who can join. Members move to a new key either way. |

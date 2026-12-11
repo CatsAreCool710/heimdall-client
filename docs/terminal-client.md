@@ -196,9 +196,6 @@ For a channel's admins:
 | `channel kick NAME` | Puts someone out. |
 | `channel ban NAME`, `channel unban NAME` | Bans or lets back in. Banning asks first, and in an invite-only channel moves it to a new key. |
 | `channel admin NAME`, `channel unadmin NAME` | Makes or unmakes an admin. |
-| `channel servers open` | Accounts of any server may join. |
-| `channel servers allow DOMAIN...` | Only accounts of these servers. |
-| `channel servers block DOMAIN...` | Not accounts of these servers. |
 | `channel keep DAYS HOURS`, `channel keep off` | How long the server keeps the channel's history. |
 | `channel private` | Makes it invite-only, after asking: members move to a new key and the server forgets its name. |
 | `channel public` | Makes it public, after asking. |

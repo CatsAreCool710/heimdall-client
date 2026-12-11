@@ -27,7 +27,6 @@ mod settings;
 mod speech;
 mod talk_key;
 
-use heimdall_proto::moderation::Domains;
 use heimdall_proto::{
     AccountInfo, AdminRequest, Availability, ChannelInfo, ClientMessage, ContactInfo,
     PendingSignup, Retention, SignupMode, Status, Target, is_echo,
@@ -72,7 +71,6 @@ const ID_CH_BAN: i32 = 1035;
 const ID_CH_UNBAN: i32 = 1036;
 const ID_CH_ADMIN: i32 = 1037;
 const ID_CH_UNADMIN: i32 = 1038;
-const ID_CH_SERVERS: i32 = 1039;
 const ID_TALK_KEY: i32 = 1040;
 const ID_SOUNDS: i32 = 1041;
 const ID_MESSAGE: i32 = 1042;
@@ -1722,8 +1720,9 @@ fn action(app: &Shared, id: i32) {
             a.send(Command::Solo(target));
         }
         ID_CH_INFO | ID_CH_LIMIT | ID_CH_KICK | ID_CH_BAN | ID_CH_UNBAN | ID_CH_ADMIN
-        | ID_CH_UNADMIN | ID_CH_SERVERS | ID_CH_KEEP | ID_CH_WELCOME | ID_CH_PRIVATE
-        | ID_CH_PUBLIC => channel_command(app, &frame, id),
+        | ID_CH_UNADMIN | ID_CH_KEEP | ID_CH_WELCOME | ID_CH_PRIVATE | ID_CH_PUBLIC => {
+            channel_command(app, &frame, id)
+        }
         ID_AVAILABLE => app.borrow().set_availability(Availability::Available),
         ID_AWAY => app.borrow().set_availability(Availability::Away),
         ID_BUSY => app.borrow().set_availability(Availability::Busy),
@@ -2032,7 +2031,6 @@ fn channel_command(app: &Shared, frame: &Frame, id: i32) {
             "Remove admin",
         )
         .map(Moderate::RemoveAdmin),
-        ID_CH_SERVERS => servers_dialog(frame, &channel).map(Moderate::Servers),
         ID_CH_KEEP => retention_dialog(frame, &channel).map(Moderate::History),
         ID_CH_WELCOME => ask_with(
             frame,
@@ -2291,40 +2289,6 @@ fn history_menu(app: &Shared) {
     );
     let mut menu = menu.build();
     frame.popup_menu(&mut menu, None);
-}
-
-/// Which servers' accounts may join a channel.
-fn servers_dialog(frame: &Frame, channel: &str) -> Option<Domains> {
-    let choices = [
-        "Anyone".to_string(),
-        "Only accounts of some servers".to_string(),
-        "Everyone but accounts of some servers".to_string(),
-    ];
-    let pick = choose(
-        frame,
-        &format!("Who may join {channel}?"),
-        "Which servers",
-        &choices,
-        0,
-    )?;
-    if pick == 0 {
-        return Some(Domains::Open);
-    }
-    let list = ask(
-        frame,
-        "Which servers? Their domains, separated by spaces or commas, such as example.org.",
-        "Which servers",
-    )?;
-    let domains: Vec<String> = list
-        .split([' ', ','])
-        .map(|d| d.trim().to_lowercase())
-        .filter(|d| !d.is_empty())
-        .collect();
-    Some(if pick == 1 {
-        Domains::Allow(domains)
-    } else {
-        Domains::Block(domains)
-    })
 }
 
 /// This device has no account keys yet: link it, restore them with the
@@ -2796,11 +2760,6 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
                 ID_CH_UNADMIN,
                 "&Remove an admin...",
                 "Admins: take someone's admin rights in the selected channel",
-            )
-            .append_item(
-                ID_CH_SERVERS,
-                "Which &servers may join...",
-                "Admins: anyone, only some servers' accounts, or all but some",
             )
             .append_item(
                 ID_CH_KEEP,

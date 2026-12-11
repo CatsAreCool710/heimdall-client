@@ -11,7 +11,7 @@
 use heimdall_e2ee::AccountSecret;
 use heimdall_proto::RoomRequest;
 use heimdall_proto::moderation::{
-    Admin, ChannelState, Domains, NextRoster, Policy, RosterPin, SignedRoster,
+    Admin, ChannelState, NextRoster, Policy, RosterPin, SignedRoster,
 };
 
 use super::{Mic, Out, Session, Speaker, Target, room};
@@ -62,7 +62,6 @@ pub(super) enum RuleChange {
     RemoveAdmin(String),
     /// Nothing but a new version: a new channel's first rules.
     Start,
-    Domains(Domains),
     History(heimdall_proto::Retention),
     /// The hash of the sealed welcome message, or none.
     Welcome(Option<Vec<u8>>),
@@ -93,7 +92,6 @@ impl RuleChange {
                 admins.retain(|a| !same_address(&a.address, address))
             }
             RuleChange::Start => {}
-            RuleChange::Domains(domains) => p.domains = domains.clone(),
             RuleChange::History(r) => p.history = Some(*r),
             RuleChange::Welcome(hash) => p.welcome = hash.clone(),
         }
@@ -137,8 +135,6 @@ pub enum Moderate {
     MakeAdmin(String),
     /// Take someone's admin rights: they come off the list of admins.
     RemoveAdmin(String),
-    /// Which servers' accounts may be in the channel.
-    Servers(Domains),
     /// How long the server keeps the channel's history.
     History(heimdall_proto::Retention),
     /// What people joining are told; empty for nothing.
@@ -729,20 +725,6 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 self.say(format!("{name} is no longer an admin of {channel}."));
                 self.publish(&id, RuleChange::RemoveAdmin(address))
             }
-            Moderate::Servers(domains) => {
-                self.say(match &domains {
-                    Domains::Open => format!("Anyone may join {channel}."),
-                    Domains::Allow(list) => {
-                        format!("Only accounts of {} may join {channel}.", list.join(", "))
-                    }
-                    Domains::Block(list) => {
-                        format!("Accounts of {} may not join {channel}.", list.join(", "))
-                    }
-                });
-                let mut out = self.publish(&id, RuleChange::Domains(domains));
-                out.extend(self.tidy(&id));
-                out
-            }
             Moderate::History(retention) => {
                 self.say(format!(
                     "{channel} now keeps {}.",
@@ -845,16 +827,11 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         if info.talk_limit > 0 {
             parts.push(format!("Turns up to {} seconds.", info.talk_limit));
         }
-        if let Some(r) = &info.rules {
-            if !r.banned.is_empty() {
-                let names: Vec<String> = r.banned.iter().map(|a| self.display(a)).collect();
-                parts.push(format!("Banned: {}.", names.join(", ")));
-            }
-            match &r.domains {
-                Domains::Open => {}
-                Domains::Allow(l) => parts.push(format!("Only accounts of {}.", l.join(", "))),
-                Domains::Block(l) => parts.push(format!("Not accounts of {}.", l.join(", "))),
-            }
+        if let Some(r) = &info.rules
+            && !r.banned.is_empty()
+        {
+            let names: Vec<String> = r.banned.iter().map(|a| self.display(a)).collect();
+            parts.push(format!("Banned: {}.", names.join(", ")));
         }
         if let Some(text) = self.welcome_text(id) {
             parts.push(format!("Welcome message: {text}"));

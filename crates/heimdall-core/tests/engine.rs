@@ -11,7 +11,6 @@ use std::time::Duration;
 use heimdall_core::audio::Tone;
 use heimdall_core::engine::{self, Command, Event, Login, Mic, Moderate, Refusal, Secret, Speaker};
 use heimdall_e2ee::RoomKey;
-use heimdall_proto::moderation::Domains;
 use heimdall_proto::{Availability, ClientMessage, Status, Target};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -1098,9 +1097,7 @@ async fn admins_changing_the_rules_at_once_both_count() {
     // Both change the rules at the same moment, from the same version: one
     // of them is refused as outdated, and makes its change again on top.
     kim.send(moderate(Moderate::TalkLimit(20)));
-    sam.send(moderate(Moderate::Servers(Domains::Block(vec![
-        "spam.example".into(),
-    ]))));
+    sam.send(moderate(Moderate::Ban("eve@example.org".into())));
 
     for client in [&mut kim, &mut sam] {
         let mut last = String::new();
@@ -1111,8 +1108,7 @@ async fn admins_changing_the_rules_at_once_both_count() {
                 .wait(|e| matches!(e, Event::Say(t) if t.starts_with("General:")))
                 .await
             {
-                both = text.contains("Turns up to 20 seconds")
-                    && text.contains("Not accounts of spam.example");
+                both = text.contains("Turns up to 20 seconds") && text.contains("Banned:");
                 last = text;
             }
             if both {

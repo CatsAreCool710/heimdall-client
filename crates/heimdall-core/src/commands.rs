@@ -2,7 +2,6 @@
 //! line client, its one-shot commands and the terminal UI share it.
 
 use crate::engine::{Command, InvitationInfo, Moderate, describe_status};
-use heimdall_proto::moderation::Domains;
 use heimdall_proto::{
     AdminRequest, ChannelInfo, ClientMessage, ContactInfo, DeviceInfo, InviteInfo, InviteRequest,
     Retention, SecurityEvent, SecurityRequest, SignupMode, Status, Target, is_echo,
@@ -347,7 +346,7 @@ Contacts: contact add ADDRESS, contact remove [NAME], contact words [NAME] shows
 History: history [NAME] shows what this device kept, each item with a number. history reply N TEXT answers item N of the history last shown, and history reply last TEXT the newest message from someone else in it; the answer says which message it answers, sealed with it. history original N shows the message that item N answers. history clear [NAME], or history clear all, deletes it from this device. history keep [NAME] DAYS HOURS sets how long the server keeps a conversation's messages and voice; history keep [NAME] off keeps none.
 Account: account devices lists the devices that stay logged in as you; account forget-device N logs out number N. account password changes your password and logs out your other devices. account paste asks for a Heimdall link (not shown) and opens it. account link CODE links a new device. account recovery makes a new recovery key. account recover WORDS restores keys on an unlinked device. account startover makes new keys on an unlinked device. account changekeys shuts out every other device. account login after a disconnect. account logout forgets this computer's login and keys, after asking.
   account security shows your second factors. account totp on sets up an authenticator app; account totp confirm CODE finishes; account totp off CODE turns it off. account backup-codes CODE makes new backup codes. account passkeys lists passkeys; account passkey remove N removes one. account code CODE answers a login that asks for a code. account approve CODE logs in a browser that shows that code.
-Channel admins: channel limit SECONDS, kick NAME, ban NAME, unban NAME, admin NAME, unadmin NAME, servers open, servers allow DOMAIN..., servers block DOMAIN..., keep DAYS HOURS or keep off, private makes it invite-only, public makes it public; each can end with in CHANNEL. channel welcome TEXT or welcome off sets the chosen channel's welcome message.
+Channel admins: channel limit SECONDS, kick NAME, ban NAME, unban NAME, admin NAME, unadmin NAME, keep DAYS HOURS or keep off, private makes it invite-only, public makes it public; each can end with in CHANNEL. channel welcome TEXT or welcome off sets the chosen channel's welcome message.
 Invitations: server invite create makes a code that lets one person sign up, even when sign-ups are closed; admins may add how many people and how many days, as in server invite create 5 30. server invite list lists those waiting; server invite revoke ID withdraws one. Members may make them only if the server allows it.
 Server: server motd says the server's message of the day again; it is said by itself when you log in only if it changed.
 Server admins: server shows sign-ups and accounts. server signups closed, approval or open. server approve NAME, reject NAME, disable NAME, enable NAME. server announce TEXT tells everyone. server motd TEXT sets the message of the day; server motd off clears it.
@@ -1010,18 +1009,6 @@ fn moderate(what: &str, arg: &str) -> Result<Moderate, String> {
         "admin" => who(Moderate::MakeAdmin),
         "unadmin" => who(Moderate::RemoveAdmin),
         "keep" => retention(&args).map(Moderate::History),
-        "servers" => {
-            let domains: Vec<String> = args[1.min(args.len())..]
-                .iter()
-                .map(|d| d.to_lowercase())
-                .collect();
-            match args.first().map(|w| w.to_lowercase()).as_deref() {
-                Some("open") => Ok(Moderate::Servers(Domains::Open)),
-                Some("allow") if !domains.is_empty() => Ok(Moderate::Servers(Domains::Allow(domains))),
-                Some("block") if !domains.is_empty() => Ok(Moderate::Servers(Domains::Block(domains))),
-                _ => Err("Type channel servers open, channel servers allow followed by domains, or channel servers block followed by domains.".into()),
-            }
-        }
         other => Err(format!(
             "No channel command {other}. Type help for the list."
         )),
@@ -1459,11 +1446,6 @@ mod tests {
             run("ch limit 30 in lab", Some(&lobby)),
             Input::Engine(Command::Moderate { channel, what: Moderate::TalkLimit(30) })
                 if channel == "Lab"
-        ));
-        assert!(matches!(
-            run("channel servers allow Example.org example.net", Some(&lobby)),
-            Input::Engine(Command::Moderate { what: Moderate::Servers(Domains::Allow(d)), .. })
-                if d == ["example.org", "example.net"]
         ));
         assert!(matches!(run("channel info", None), Input::Say(_)));
         let sam = Target::Contact("Sam@example.org".into());
