@@ -409,6 +409,19 @@ pub enum Command {
     /// [`heimdall_proto::MAX_VOLUME`], 100 as they come). A contact's is
     /// their voice everywhere, channels included.
     SetVolume(Target, u16),
+    /// Mute or unmute a conversation's voices: turns there are dropped
+    /// unheard. A contact's is their voice everywhere, channels included.
+    SetVoiceMuted(Target, bool),
+    /// Hear nobody, or everyone again, on this computer.
+    SetDeafened(bool),
+    /// The microphone and speakers to use, by name from
+    /// [`crate::audio::input_devices`] and
+    /// [`crate::audio::output_devices`]; `None` for the default. They
+    /// change at once, for every Heimdall app on this computer.
+    UseDevices {
+        microphone: Option<String>,
+        speakers: Option<String>,
+    },
     /// A channel admin's command, or [`Moderate::Show`] for anyone.
     Moderate {
         channel: String,
@@ -631,6 +644,8 @@ pub enum Event {
     },
     /// People who added you as a contact and wait for an answer.
     ContactRequests { waiting: Vec<ContactRequestInfo> },
+    /// Deafened, or not: when logged in, and whenever it changes.
+    Deafened(bool),
     /// A link to a channel, to copy or show. For an invite-only channel it
     /// lets whoever holds it join, until the channel moves to a new key.
     ChannelLink {
@@ -839,6 +854,11 @@ pub trait Mic {
     /// Stop; the packet channel then gets one empty packet once the last
     /// frame is out.
     fn end_turn(&self);
+    /// Opens the microphone chosen in [`crate::audio_settings`] in place
+    /// of this one. Says which it is, or why there is none.
+    fn reopen(&self) -> Result<String, String> {
+        Err("the microphone cannot change here".into())
+    }
 }
 
 /// The speaker side.
@@ -851,6 +871,11 @@ pub trait Speaker {
     /// How loud to play an incoming turn, from its start: 1.0 as it
     /// comes. Speakers that cannot change it ignore it.
     fn voice_gain(&mut self, _stream: u32, _gain: f32) {}
+    /// Opens the speakers chosen in [`crate::audio_settings`] in place of
+    /// these. Says which they are, or why there are none.
+    fn reopen(&mut self) -> Result<String, String> {
+        Err("the speakers cannot change here".into())
+    }
 }
 
 /// How a list row gives a volume set: ", volume 150%", or nothing as
@@ -1499,6 +1524,9 @@ struct Session<'a, M: Mic, S: Speaker> {
     address: String,
     domain: String,
     talk: Talk,
+    /// No voices play: from [`crate::audio_settings`] when the session
+    /// starts, and as [`Command::SetDeafened`] changes it.
+    deafened: bool,
     /// When we asked for the floor, to give up if no answer comes.
     asked_at: Option<tokio::time::Instant>,
     held: Vec<Vec<u8>>,
@@ -2515,6 +2543,7 @@ async fn session<M: Mic, S: Speaker>(
         address: String::new(),
         domain: String::new(),
         talk: Talk::Idle,
+        deafened: crate::audio_settings::get().deafened,
         asked_at: None,
         held: Vec::new(),
         seq: 0,
@@ -3006,6 +3035,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 muted: prefs.muted,
                 read_aloud: prefs.read_aloud,
                 volume: prefs.volume,
+                voice_muted: prefs.voice_muted,
                 name,
             });
         }
@@ -3022,6 +3052,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             muted: false,
             read_aloud: None,
             volume: None,
+            voice_muted: false,
         }];
         for c in self.vault.contacts.clone().into_iter().filter(|c| c.added) {
             let address = self.contact_address(&c.name);
@@ -3052,6 +3083,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 muted: prefs.muted,
                 read_aloud: prefs.read_aloud,
                 volume: prefs.volume,
+                voice_muted: prefs.voice_muted,
             });
         }
         self.emit(Event::Lists { channels, contacts });
@@ -4799,6 +4831,44 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
 
     /// Asks for the floor in `to`; `scripted` when a program connected
     /// through the control socket asked.
+    /// Deafens or undeafens this computer, and keeps it for next time.
+    fn set_deafened(&mut self, on: bool) {
+        self.deafened = on;
+        if let Err(e) = crate::audio_settings::update(|s| s.deafened = on) {
+            tracing::warn!("keeping deafened: {e:#}");
+        }
+        self.emit(Event::Deafened(on));
+        self.say(if on {
+            "Deafened: nobody's voice plays until you turn it off. Turns are still said."
+        } else {
+            "Not deafened: you hear everyone again."
+        });
+    }
+
+    /// Opens the microphone and speakers chosen, for every Heimdall app
+    /// on this computer, and says which are in use.
+    fn use_devices(&mut self, microphone: Option<String>, speakers: Option<String>) {
+        if self.talk != Talk::Idle {
+            self.say("Stop talking first, then choose the microphone and speakers again.");
+            return;
+        }
+        if let Err(e) = crate::audio_settings::update(|s| {
+            s.microphone = microphone.filter(|m| !m.is_empty());
+            s.speakers = speakers.filter(|m| !m.is_empty());
+        }) {
+            tracing::warn!("keeping the audio devices: {e:#}");
+        }
+        let mic = match self.mic.reopen() {
+            Ok(name) => format!("Microphone: {name}."),
+            Err(e) => format!("No microphone, so you can listen but not talk: {e}."),
+        };
+        let speakers = match self.speaker.reopen() {
+            Ok(name) => format!("Speakers: {name}."),
+            Err(e) => format!("No speakers: {e}."),
+        };
+        self.say(format!("{mic} {speakers}"));
+    }
+
     fn emit_talk_targets(&mut self) {
         self.emit(Event::TalkTargets {
             mode: self.talk_mode,
@@ -5822,6 +5892,18 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             }
             Command::SetMuted(to, muted) => self.set_prefs(to, move |p| p.muted = muted),
             Command::SetReadAloud(to, read) => self.set_prefs(to, move |p| p.read_aloud = read),
+            Command::SetVoiceMuted(to, muted) => self.set_prefs(to, move |p| p.voice_muted = muted),
+            Command::SetDeafened(on) => {
+                self.set_deafened(on);
+                Vec::new()
+            }
+            Command::UseDevices {
+                microphone,
+                speakers,
+            } => {
+                self.use_devices(microphone, speakers);
+                Vec::new()
+            }
             Command::SetVolume(to, percent) => {
                 let percent = percent.min(heimdall_proto::MAX_VOLUME);
                 self.set_prefs(to, move |p| p.volume = (percent != 100).then_some(percent))
@@ -6081,6 +6163,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     web: self.web,
                     resumed: self.resumed,
                 });
+                self.emit(Event::Deafened(self.deafened));
                 self.server_history(history);
                 self.motd(motd, true);
                 self.emit(Event::Keep(keep));
@@ -6601,7 +6684,28 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     return out;
                 }
                 let from = self.display(&talker.address);
+                if self.voice_muted(&conversation, &talker.address) {
+                    // Muted: not heard, not said.
+                    tracing::debug!(%from, "not heard: voice muted");
+                    let talker = Some((talker.address, talker.device));
+                    self.ignore_stream(stream, from, Source::Room(id), talker);
+                    return out;
+                }
                 let talker = Some((talker.address, talker.device));
+                if self.deafened {
+                    // Deafened: said, but not heard.
+                    tracing::debug!(%from, "not heard: deafened");
+                    self.ignore_stream(stream, from.clone(), Source::Room(id), talker);
+                    self.say(match conversation {
+                        Target::Channel(c) => {
+                            format!("{from} talking in {c}, not heard: you are deafened.")
+                        }
+                        Target::Contact(_) => {
+                            format!("{from} talking to you, not heard: you are deafened.")
+                        }
+                    });
+                    return out;
+                }
                 if self.solo.as_ref().is_some_and(|solo| *solo != conversation) {
                     // Solo on another conversation: not heard, not said,
                     // and its audio dropped as it comes.
@@ -6767,9 +6871,10 @@ pub fn start(login: Login, mut notify: impl FnMut(Event) + Send + 'static) -> Ha
                 }
             };
             let mic = OptionalMic {
-                mic,
+                mic: std::cell::RefCell::new(mic),
                 packets: packets_tx,
             };
+            let mut speaker = OptionalSpeakers(speaker.take());
             runtime.block_on(run(
                 login,
                 &mic,
@@ -6785,20 +6890,59 @@ pub fn start(login: Login, mut notify: impl FnMut(Event) + Send + 'static) -> Ha
     }
 }
 
+/// Speakers that may be missing, and can change while the app runs.
+struct OptionalSpeakers(Option<crate::audio::Speakers>);
+
+impl Speaker for OptionalSpeakers {
+    fn voice_started(&mut self, stream: u32) {
+        self.0.voice_started(stream);
+    }
+    fn voice_frame(&mut self, stream: u32, seq: u32, payload: &[u8]) {
+        self.0.voice_frame(stream, seq, payload);
+    }
+    fn voice_ended(&mut self, stream: u32) {
+        self.0.voice_ended(stream);
+    }
+    fn tone(&mut self, tone: Tone) {
+        self.0.tone(tone);
+    }
+    fn voice_gain(&mut self, stream: u32, gain: f32) {
+        self.0.voice_gain(stream, gain);
+    }
+    fn reopen(&mut self) -> Result<String, String> {
+        // The old ones let go of their device first.
+        self.0 = None;
+        let speakers =
+            crate::audio::Speakers::start().map_err(|e| sentence(&format!("{e:#}")).to_string())?;
+        let name = speakers.device_name().to_string();
+        self.0 = Some(speakers);
+        Ok(name)
+    }
+}
+
 /// A microphone that may be missing. Without one, a turn sends nothing.
 struct OptionalMic {
-    mic: Option<crate::audio::Capture>,
+    mic: std::cell::RefCell<Option<crate::audio::Capture>>,
     packets: UnboundedSender<Vec<u8>>,
 }
 
 impl Mic for OptionalMic {
     fn begin_turn(&self) {
-        if let Some(m) = &self.mic {
+        if let Some(m) = &*self.mic.borrow() {
             m.begin_turn();
         }
     }
+    fn reopen(&self) -> Result<String, String> {
+        // The old one lets go of its device first.
+        *self.mic.borrow_mut() = None;
+        let mic = crate::audio::Capture::start(self.packets.clone())
+            .map_err(|e| sentence(&format!("{e:#}")).to_string())?;
+        let name = mic.device_name.clone();
+        *self.mic.borrow_mut() = Some(mic);
+        Ok(name)
+    }
     fn end_turn(&self) {
-        match &self.mic {
+        match &*self.mic.borrow() {
             Some(m) => m.end_turn(),
             // Nothing to flush: finish the turn straight away.
             None => {
@@ -6832,6 +6976,12 @@ impl<T: Speaker> Speaker for Option<T> {
     fn voice_gain(&mut self, stream: u32, gain: f32) {
         if let Some(s) = self {
             s.voice_gain(stream, gain);
+        }
+    }
+    fn reopen(&mut self) -> Result<String, String> {
+        match self {
+            Some(s) => s.reopen(),
+            None => Err("there are no speakers".into()),
         }
     }
 }

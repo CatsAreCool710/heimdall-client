@@ -111,7 +111,7 @@ with it.
 
 The Applications key, Shift+F10 or a right-click opens the selected
 conversation's menu: Talk, Write a message, Play missed turns, Who can
-hear, Mute or Unmute, Mute, volume and read aloud, Verify (a contact) and Remove.
+hear, Mute or Unmute, Mute or Unmute voice, Mute, voice, volume and read aloud, Verify (a contact) and Remove.
 A right-click acts on the row that is selected, so select the row first.
 
 ### Talking
@@ -278,6 +278,7 @@ lists them.
 | Reply mode | | A tick box: the talk keys talk to whoever talked last. Off at first. |
 | Select Echo test | Ctrl+E | Selects Echo, which plays back what you say. |
 | Solo: hear only the selected conversation | Ctrl+Shift+O | A tick box. While on, only that conversation is heard and only its messages are read out; the rest count as missed. |
+| Deafen: hear nobody | Ctrl+Shift+D | A tick box. While on, nobody's voice plays, nor the sounds of turns starting and ending; each turn is still said, as in "Kim talking in General, not heard: you are deafened". The status bar says "Deafened". It stays on when Heimdall starts again, and holds for every Heimdall app on this computer. |
 | Write a message... | Ctrl+M | |
 | Nudge | Ctrl+G | |
 | Play missed turns | Ctrl+P | |
@@ -300,10 +301,11 @@ lists them.
 | Who is online | Ctrl+W | Says who is in the selected channel now. |
 | Who can hear | Ctrl+Shift+W | Lists everyone who can hear the selected conversation, from its encryption: display name, address, devices and whether you verified them. |
 | Mute | Ctrl+Shift+U | A tick box: the selected conversation's messages and nudges make no sound and are not spoken. They are still kept. |
-| Mute, volume and read aloud... | | Mute; the volume, 0% to 200%; and whether its messages are read aloud: on, off, or as the app's setting says. A contact's volume is their voice everywhere, channels included; in a channel, its volume and the talker's multiply. |
+| Mute voice | | A tick box: the selected conversation's voices do not play, and their turns are not said. A contact's voice is muted everywhere, channels included; a channel's for everyone in it. |
+| Mute, voice, volume and read aloud... | | Mute; mute voice; the volume, 0% to 200%; and whether its messages are read aloud: on, off, or as the app's setting says. A contact's volume is their voice everywhere, channels included; in a channel, its volume and the talker's multiply. |
 | Clear activity log | | Empties the activity box. |
 
-Mute, volume and read aloud go to every device of your account.
+Mute, voice, volume and read aloud go to every device of your account.
 
 ### Channel
 
@@ -425,12 +427,36 @@ the Account dialog.
 | Category | What is in it |
 |----------|---------------|
 | Talking | Talk key; the global talk key (none at first); when the talk key is pressed: hold to talk with a double tap to keep talking, or press to start and stop; "Say who can hear when I talk". |
+| Audio | Microphone and Speakers, each "The system's default" or one by name; "Deafen". They hold for every Heimdall app on this computer, and change at once. |
+| Sounds | The sound pack, and each sound to play, turn on or off, or change. See [the Sounds page](#the-sounds-page). |
 | Speech | "Speak announcements through the screen reader"; "Read messages out as they come". |
-| Sounds | The sound pack. See [sounds](sounds.md). |
 | History | Most messages per conversation (10,000 at first), most voice turns per conversation (1,000), most space in all (200 megabytes); Clear all history. |
 | Scripting | "Let scripts and other programs control Heimdall". See [scripting](scripting.md). |
 | Diagnostics | The diagnostic log: off, normal, detailed, or "Everything (trace), until Heimdall next starts"; Open the log folder. |
 | Window | Closing, minimising or starting puts Heimdall in [the notification area](#the-notification-area). Windows and Linux. |
+
+### The Sounds page
+
+- **Sound pack**: "Built-in sounds" or a pack by name. Choosing one uses
+  it at once.
+- **Sounds, checked when they play**: a list with a tick box for each
+  sound, as in "Someone starts talking (built in)" or "(the pack's own)".
+  Space turns the selected one on or off; Enter or a double click plays
+  it.
+- **Play** plays the selected sound, even when it is off. **Play all**
+  plays every sound in turn.
+- **Change...** asks for a WAV, OGG, FLAC or MP3 file and makes it the
+  selected sound, then plays it. Your file goes into the pack in use. With
+  the built-in sounds, Change first offers to make a pack of your own from
+  them, as "My sounds".
+- **Use built-in** takes the pack's own file for the selected sound out,
+  so the built-in one plays.
+- **New pack...** makes a pack from the built-in sounds and uses it.
+  **Open the packs folder** opens the folder they are in.
+
+What the Sounds page changes takes effect at once; OK and Cancel are for
+the other pages. Turned-off sounds hold for every Heimdall app on this
+computer.
 
 **Talk key** asks you to press the key you want. Keys that a screen
 reader or moving around needs are turned down, with the reason: Insert,

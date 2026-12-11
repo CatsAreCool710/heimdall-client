@@ -78,7 +78,6 @@ const ID_CH_UNBAN: i32 = 1036;
 const ID_CH_ADMIN: i32 = 1037;
 const ID_CH_UNADMIN: i32 = 1038;
 const ID_TALK_KEY: i32 = 1040;
-const ID_SOUNDS: i32 = 1041;
 const ID_MESSAGE: i32 = 1042;
 const ID_NUDGE: i32 = 1043;
 const ID_PLAY_MISSED: i32 = 1044;
@@ -123,6 +122,8 @@ const ID_GLOBAL_KEY: i32 = 1084;
 const ID_REPLY: i32 = 1086;
 const ID_REPLY_MODE: i32 = 1087;
 const ID_ADMIN_RESTART: i32 = 1088;
+const ID_DEAFEN: i32 = 1089;
+const ID_MUTE_VOICE: i32 = 1090;
 
 /// The space between controls, in device-independent pixels.
 const GAP: i32 = 8;
@@ -147,7 +148,7 @@ const QUIT_ARGUMENT: &str = "--quit";
 const KEYS_HELP: &str = "Ctrl+T starts talking, and Ctrl+T again stops, from anywhere in the window.\n\
 Ctrl+E selects Echo, the test contact that plays back what you say.\n\
 Ctrl+N makes a new channel, public or invite-only. Ctrl+Shift+A adds an existing channel. Ctrl+K adds a contact. Ctrl+Shift+I invites a contact to the selected channel. Ctrl+Shift+J shows contact requests and invitations waiting.\n\
-Ctrl+D removes the selected conversation. Ctrl+W says who is online in the selected channel. Ctrl+Shift+W lists who can hear the selected conversation, from its encryption, and whether each is verified. Ctrl+Shift+U mutes or unmutes it; Conversations, Mute, volume and read aloud also sets how loud it plays and whether its messages are read out. The Applications key or Shift+F10 on the conversation list opens its menu. Channels and contacts are on two tabs; Ctrl+Tab and Ctrl+Shift+Tab move between them, and the selected row of the tab shown is the one you talk to.\n\
+Ctrl+D removes the selected conversation. Ctrl+W says who is online in the selected channel. Ctrl+Shift+W lists who can hear the selected conversation, from its encryption, and whether each is verified. Ctrl+Shift+U mutes or unmutes its messages and nudges, and Conversations, Mute voice its voices; Conversations, Mute, volume and read aloud also sets how loud it plays and whether its messages are read out. Ctrl+Shift+D deafens you: nobody's voice plays until you press it again. The Applications key or Shift+F10 on the conversation list opens its menu. Channels and contacts are on two tabs; Ctrl+Tab and Ctrl+Shift+Tab move between them, and the selected row of the tab shown is the one you talk to.\n\
 Ctrl+Shift+V shows the safety words to compare with the selected contact, to verify them.\n\
 Ctrl+M writes a message to the selected conversation. Ctrl+G nudges the selected contact, or the selected channel for its admins.\n\
 Ctrl+P plays the missed turns of the selected conversation; Ctrl+Shift+P plays the last one again; Ctrl+Shift+X stops playing. Ctrl+Shift+R reads the newest unread message.\n\
@@ -306,9 +307,10 @@ impl Item {
                 };
                 let muted = if c.muted { ", muted" } else { "" };
                 format!(
-                    "{}: {kind}, {}{muted}{}",
+                    "{}: {kind}, {}{muted}{}{}",
                     c.name,
                     engine::describe_audience(c.can_hear, c.online),
+                    if c.voice_muted { ", voices muted" } else { "" },
                     volume_words(c.volume)
                 )
             }
@@ -342,7 +344,8 @@ impl Item {
                     None => address.clone(),
                 };
                 format!(
-                    "{name}: contact, {state}{verified}{muted}{}{strangers}",
+                    "{name}: contact, {state}{verified}{muted}{}{}{strangers}",
+                    if c.voice_muted { ", voice muted" } else { "" },
                     volume_words(c.volume)
                 )
             }
@@ -426,6 +429,8 @@ struct App {
     channel_private: bool,
     /// Invitations to channels waiting for an answer.
     invitations: Vec<InvitationInfo>,
+    /// No voices play on this computer.
+    deafened: bool,
     /// People who added us, waiting for an answer.
     contact_requests: Vec<ContactRequestInfo>,
     /// Invitations from verified contacts join at once.
@@ -560,9 +565,20 @@ impl App {
                 channel_admin: self.channel_admin,
                 channel_private: self.channel_private,
                 muted: self.selected_muted(),
+                voice_muted: self.selected_voice_muted(),
+                deafened: self.deafened,
                 status: &self.status,
             },
         );
+    }
+
+    /// The selected conversation's voices are muted.
+    fn selected_voice_muted(&self) -> bool {
+        match self.selected() {
+            Some(Item::Channel(c)) => c.voice_muted,
+            Some(Item::Contact(c)) => c.voice_muted,
+            None => false,
+        }
     }
 
     /// The selected conversation is muted.
@@ -592,6 +608,7 @@ impl App {
         }
         if let Some(bar) = self.w.frame.get_menu_bar() {
             bar.check_item(ID_MUTE, self.selected_muted());
+            bar.check_item(ID_MUTE_VOICE, self.selected_voice_muted());
         }
         if self.logged_in() {
             self.show_history_of_selection();
@@ -1013,7 +1030,7 @@ impl App {
     }
 
     /// The status bar: whether and as whom we are logged in, with our
-    /// status, then whether we are talking and to whom. All of it is also
+    /// status, then whether we are talking and to whom, and deafened. All of it is also
     /// announced as it changes; the bar shows it at a glance, and screen
     /// readers read it on request (NVDA+End).
     fn show_state(&self) {
@@ -1035,6 +1052,11 @@ impl App {
             (_, false) => String::new(),
             (Some(name), true) => format!("Talking to {name}"),
             (None, true) => "Talking".to_string(),
+        };
+        let talking = match (self.deafened, talking.is_empty()) {
+            (false, _) => talking,
+            (true, true) => "Deafened".to_string(),
+            (true, false) => format!("{talking}; deafened"),
         };
         self.w.frame.set_status_text(&talking, 1);
     }
@@ -1421,6 +1443,13 @@ impl App {
                 self.auto_join = auto_join;
             }
             Event::ContactRequests { waiting } => self.contact_requests = waiting,
+            Event::Deafened(on) => {
+                self.deafened = on;
+                if let Some(bar) = self.w.frame.get_menu_bar() {
+                    bar.check_item(ID_DEAFEN, on);
+                }
+                self.show_state();
+            }
             Event::ChannelLink {
                 channel,
                 link,
@@ -2458,6 +2487,19 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
         ID_ACCOUNT => settings::account_dialog(app),
         ID_SETTINGS => settings::settings_dialog(app),
         ID_CONVERSATION_SWITCHES => settings::conversation_dialog(app),
+        ID_DEAFEN => {
+            let deafened = app.borrow().deafened;
+            app.borrow().send(Command::SetDeafened(!deafened));
+        }
+        ID_MUTE_VOICE => {
+            let selected = app.borrow().selected().map(Item::target);
+            let Some(target) = selected else {
+                app.borrow_mut().say("Select a conversation first.");
+                return;
+            };
+            let muted = app.borrow().selected_voice_muted();
+            app.borrow().send(Command::SetVoiceMuted(target, !muted));
+        }
         ID_WHO_HEARS | ID_MUTE => {
             let selected = app.borrow().selected().map(Item::target);
             let Some(target) = selected else {
@@ -2571,7 +2613,6 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
             history_command(app, &frame, id)
         }
         ID_TALK_KEY => choose_talk_key(app),
-        ID_SOUNDS => choose_sounds(app),
         ID_ABOUT => {
             MessageDialog::builder(&frame, &about_text(), "About Heimdall")
                 .with_style(MessageDialogStyle::OK)
@@ -2826,9 +2867,9 @@ fn conversation_menu(app: &Shared) {
     let Some(item) = item else {
         return;
     };
-    let muted = match &item {
-        Item::Channel(c) => c.muted,
-        Item::Contact(c) => c.muted,
+    let (muted, voice_muted) = match &item {
+        Item::Channel(c) => (c.muted, c.voice_muted),
+        Item::Contact(c) => (c.muted, c.voice_muted),
     };
     let mut menu = Menu::builder()
         .append_item(ID_TALK, "&Talk\tCtrl+T", "Talk to this conversation")
@@ -2860,6 +2901,15 @@ fn conversation_menu(app: &Shared) {
             } else {
                 "Its messages and nudges make no sound and are not spoken"
             },
+        )
+        .append_item(
+            ID_MUTE_VOICE,
+            match (&item, voice_muted) {
+                (_, true) => "Unmute v&oice",
+                (Item::Contact(_), false) => "Mute their v&oice",
+                (Item::Channel(_), false) => "Mute its v&oices",
+            },
+            "Their voice does not play, here or in channels; a channel's voices do not play there",
         )
         .append_item(
             ID_CONVERSATION_SWITCHES,
@@ -3446,74 +3496,6 @@ fn choose_talk_key(app: &Shared) {
     a.say(&format!("The talk key is now {name}."));
 }
 
-/// Settings, Sounds: choose a sound pack, play the sounds, make a pack.
-fn choose_sounds(app: &Shared) {
-    let frame = app.borrow().w.frame;
-    let packs = sounds::packs();
-    let current = sounds::current();
-    let mut choices = vec!["Built-in sounds".to_string()];
-    choices.extend(packs.iter().map(|p| format!("Sound pack: {p}")));
-    let play = choices.len();
-    choices.push("Play every sound in turn".into());
-    choices.push("Make a new pack from the built-in sounds...".into());
-    choices.push("Open the sound packs folder".into());
-    let selected = current
-        .as_ref()
-        .and_then(|c| packs.iter().position(|p| p == c))
-        .map_or(0, |i| i + 1);
-    let question = format!(
-        "Sounds now: {}. A sound pack is a folder of sound files, one per event; the built-in sound plays for any it leaves out.",
-        current.as_deref().unwrap_or("built in")
-    );
-    let Some(index) = choose(&frame, &question, "Sounds", &choices, selected) else {
-        return;
-    };
-    let said = if index == 0 {
-        match sounds::choose(None) {
-            Ok(p) => sounds::chosen_text(None, &p),
-            Err(e) => format!("Could not change the sounds: {e:#}."),
-        }
-    } else if index < play {
-        let name = &packs[index - 1];
-        match sounds::choose(Some(name)) {
-            Ok(p) => sounds::chosen_text(Some(name), &p),
-            Err(e) => format!("Could not use {name}: {e:#}."),
-        }
-    } else if index == play {
-        sounds::command("play")
-    } else if index == play + 1 {
-        let Some(name) = ask_with(
-            &frame,
-            "A name for the new sound pack. It starts as a copy of the built-in sounds, as WAV files to replace with your own.",
-            "New sound pack",
-            "My sounds",
-        )
-        .filter(|n| !n.is_empty()) else {
-            return;
-        };
-        let said = sounds::command(&format!("new {name}"));
-        if let Some(dir) = sounds::sounds_dir().map(|d| d.join(&name))
-            && dir.is_dir()
-        {
-            let _ = webbrowser::open(&dir.to_string_lossy());
-        }
-        said
-    } else {
-        match sounds::sounds_dir() {
-            Some(dir) => {
-                let _ = links::create_private_dir(&dir);
-                if webbrowser::open(&dir.to_string_lossy()).is_err() {
-                    format!("Sound packs are in {}.", dir.display())
-                } else {
-                    return;
-                }
-            }
-            None => "There is no folder for sound packs on this computer.".into(),
-        }
-    };
-    app.borrow_mut().say(&said);
-}
-
 /// The history limits kept in the settings, or the usual ones.
 fn saved_limits(config: &Config) -> heimdall_core::history::Limits {
     let usual = heimdall_core::history::Limits::default();
@@ -3544,6 +3526,10 @@ struct Menus<'a> {
     channel_private: bool,
     /// The selected conversation is muted.
     muted: bool,
+    /// The selected conversation's voices are muted.
+    voice_muted: bool,
+    /// No voices play.
+    deafened: bool,
     status: &'a Status,
 }
 
@@ -3559,6 +3545,8 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
         channel_admin,
         channel_private,
         muted,
+        voice_muted,
+        deafened,
         status,
     } = menus;
     let file = Menu::builder()
@@ -3621,6 +3609,11 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
             ID_SOLO,
             "&Solo: hear only the selected conversation\tCtrl+Shift+O",
             "Hear only the selected conversation; again to hear them all",
+        )
+        .append_check_item(
+            ID_DEAFEN,
+            "&Deafen: hear nobody\tCtrl+Shift+D",
+            "No voices play, from anyone, until you turn it off; turns are still said",
         )
         .append_separator()
         .append_item(
@@ -3781,6 +3774,11 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
             "&Mute\tCtrl+Shift+U",
             "The selected conversation's messages and nudges make no sound and are not spoken",
         )
+        .append_check_item(
+            ID_MUTE_VOICE,
+            "Mute v&oice",
+            "The selected conversation's voices do not play: a contact's nowhere, a channel's there",
+        )
         .append_item(
             ID_CONVERSATION_SWITCHES,
             "M&ute, volume and read aloud...",
@@ -3888,6 +3886,8 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
     if let Some(bar) = frame.get_menu_bar() {
         bar.check_item(ID_SPEAK, speak);
         bar.check_item(ID_MUTE, muted);
+        bar.check_item(ID_MUTE_VOICE, voice_muted);
+        bar.check_item(ID_DEAFEN, deafened);
         bar.check_item(ID_REPLY_MODE, reply_mode);
     }
     check_status(frame, status);
@@ -4239,6 +4239,8 @@ fn main() {
                 channel_admin: false,
                 channel_private: false,
                 muted: false,
+                voice_muted: false,
+                deafened: heimdall_core::audio_settings::get().deafened,
                 status: &Status::default(),
             },
         );
@@ -4465,6 +4467,7 @@ fn main() {
             channel_admin: false,
             channel_private: false,
             invitations: Vec::new(),
+            deafened: heimdall_core::audio_settings::get().deafened,
             contact_requests: Vec::new(),
             auto_join: false,
             status: Status::default(),

@@ -215,6 +215,8 @@ pub fn chosen_text(name: Option<&str>, problems: &[String]) -> String {
 /// The `sounds` command of a text client: `sounds` lists the packs,
 /// `sounds NAME` or `sounds built-in` chooses one, `sounds new NAME` makes
 /// a pack from the built-in sounds, `sounds play` plays them all.
+/// `sounds show` lists each sound; `sounds play N`, `on N`, `off N`,
+/// `set N FILE` and `reset N` act on one.
 pub fn command(arg: &str) -> String {
     let arg = arg.trim();
     let (word, rest) = match arg.split_once(char::is_whitespace) {
@@ -236,6 +238,50 @@ pub fn command(arg: &str) -> String {
                 format!("Sounds: {current}. Packs: {}.{folder}", packs.join(", "))
             }
         }
+        "show" | "each" => rows()
+            .iter()
+            .enumerate()
+            .map(|(n, row)| format!("{}: {}.", n + 1, row.label()))
+            .chain([
+                "sounds play N plays one, sounds off N and sounds on N turn one off and on, sounds set N FILE gives it your own file, and sounds reset N puts the built-in one back.".to_string(),
+            ])
+            .collect::<Vec<_>>()
+            .join("\n"),
+        "play" | "test" if !rest.is_empty() => match tone_named(rest) {
+            Some(tone) => {
+                preview(tone);
+                format!("Playing: {}.", tone.describe())
+            }
+            None => no_such_sound(rest),
+        },
+        "on" | "off" if !rest.is_empty() => match tone_named(rest) {
+            Some(tone) => match set_on(tone, word == "on") {
+                Ok(()) => format!("{}: {word}.", tone.describe()),
+                Err(e) => format!("Could not change it: {e:#}."),
+            },
+            None => no_such_sound(rest),
+        },
+        "set" | "change" => {
+            let (which, file) = match rest.split_once(char::is_whitespace) {
+                Some((w, f)) => (w, f.trim()),
+                None => (rest, ""),
+            };
+            match (tone_named(which), file) {
+                (None, _) => no_such_sound(which),
+                (Some(_), "") => "Type sounds set N followed by the sound file.".into(),
+                (Some(tone), file) => match set_file(tone, Path::new(file)) {
+                    Ok(()) => format!("{} plays your file now.", tone.describe()),
+                    Err(e) => format!("Could not use it: {e:#}."),
+                },
+            }
+        }
+        "reset" => match tone_named(rest) {
+            Some(tone) => match use_built_in(tone) {
+                Ok(()) => format!("{}: built in again.", tone.describe()),
+                Err(e) => format!("Could not change it: {e:#}."),
+            },
+            None => no_such_sound(rest),
+        },
         "play" | "test" => {
             crate::audio::preview(Tone::ALL.to_vec());
             let names: Vec<&str> = Tone::ALL.iter().map(|t| t.describe()).collect();
@@ -266,6 +312,10 @@ pub fn command(arg: &str) -> String {
             }
         }
     }
+}
+
+fn no_such_sound(word: &str) -> String {
+    format!("There is no sound {word}. Type sounds show to list them, numbered.")
 }
 
 /// The name of the pack in use, if any.
@@ -324,6 +374,145 @@ pub fn write_default_pack_to(dir: &Path) -> anyhow::Result<()> {
         note.push_str(&format!("{}.wav: {}.\r\n", tone.name(), tone.describe()));
     }
     std::fs::write(dir.join("README.txt"), note)?;
+    Ok(())
+}
+
+/// One sound as a settings list shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SoundRow {
+    pub tone: Tone,
+    /// It plays; otherwise it is turned off.
+    pub on: bool,
+    /// The pack in use has its own file for it; otherwise it is built in.
+    pub own: bool,
+}
+
+impl SoundRow {
+    /// "Someone starts talking: on, built in".
+    pub fn label(&self) -> String {
+        format!(
+            "{}: {}, {}",
+            self.tone.describe(),
+            if self.on { "on" } else { "off" },
+            if self.own {
+                "the pack's own"
+            } else {
+                "built in"
+            }
+        )
+    }
+}
+
+/// Every sound, in [`Tone::ALL`]'s order.
+pub fn rows() -> Vec<SoundRow> {
+    let settings = crate::audio_settings::get();
+    let pack = PACK.read().clone();
+    Tone::ALL
+        .iter()
+        .map(|&tone| SoundRow {
+            tone,
+            on: settings.sound_on(tone),
+            own: pack.as_ref().is_some_and(|p| p.clips.contains_key(&tone)),
+        })
+        .collect()
+}
+
+/// A sound by its number in [`rows`] (from 1), its file name, or the
+/// start of what it is for.
+pub fn tone_named(word: &str) -> Option<Tone> {
+    let word = word.trim().to_lowercase();
+    if word.is_empty() {
+        return None;
+    }
+    if let Ok(n) = word.parse::<usize>() {
+        return n.checked_sub(1).and_then(|n| Tone::ALL.get(n)).copied();
+    }
+    Tone::ALL
+        .iter()
+        .find(|t| t.name() == word)
+        .or_else(|| {
+            Tone::ALL
+                .iter()
+                .find(|t| t.describe().to_lowercase().starts_with(&word))
+        })
+        .copied()
+}
+
+/// Turns a sound on or off, for every Heimdall app on this computer.
+pub fn set_on(tone: Tone, on: bool) -> anyhow::Result<()> {
+    crate::audio_settings::update(|s| {
+        if on {
+            s.sounds_off.remove(tone.name());
+        } else {
+            s.sounds_off.insert(tone.name().to_string());
+        }
+    })
+}
+
+/// Plays one sound, even if it is turned off, to hear what it is.
+pub fn preview(tone: Tone) {
+    crate::audio::preview(vec![tone]);
+}
+
+/// Plays every sound in turn, even those turned off.
+pub fn preview_all() {
+    crate::audio::preview(Tone::ALL.to_vec());
+}
+
+/// The folder of the pack in use.
+fn current_dir() -> anyhow::Result<PathBuf> {
+    let name = current().ok_or_else(|| {
+        anyhow!("the built-in sounds are in use: make a sound pack first, to hold your own")
+    })?;
+    Ok(sounds_dir()
+        .ok_or_else(|| anyhow!("there is no data folder for sound packs"))?
+        .join(name))
+}
+
+/// The pack's files for a sound, whatever their kind.
+fn files_for(dir: &Path, tone: Tone) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    let stem = p.file_stem().map(|s| s.to_string_lossy().to_lowercase());
+                    let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase());
+                    stem.as_deref() == Some(tone.name())
+                        && ext.is_some_and(|e| EXTENSIONS.contains(&e.as_str()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Makes `file` the pack's sound for `tone`: it is checked, then copied
+/// in under the sound's name, in place of the one there was.
+pub fn set_file(tone: Tone, file: &Path) -> anyhow::Result<()> {
+    let dir = current_dir()?;
+    let ext = file
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .filter(|e| EXTENSIONS.contains(&e.as_str()))
+        .ok_or_else(|| anyhow!("a sound must be a WAV, OGG, FLAC or MP3 file"))?;
+    decode(file).with_context(|| format!("{} would not play", file.display()))?;
+    for old in files_for(&dir, tone) {
+        std::fs::remove_file(&old).with_context(|| format!("removing {}", old.display()))?;
+    }
+    let to = dir.join(format!("{}.{ext}", tone.name()));
+    std::fs::copy(file, &to).with_context(|| format!("copying to {}", to.display()))?;
+    use_pack(current().as_deref())?;
+    Ok(())
+}
+
+/// Takes the pack's own file for `tone` out, so the built-in sound plays.
+pub fn use_built_in(tone: Tone) -> anyhow::Result<()> {
+    let dir = current_dir()?;
+    for old in files_for(&dir, tone) {
+        std::fs::remove_file(&old).with_context(|| format!("removing {}", old.display()))?;
+    }
+    use_pack(current().as_deref())?;
     Ok(())
 }
 

@@ -25,11 +25,13 @@ The easiest start is to write the built-in sounds out as a new pack, then
 replace the files you want:
 
 - terminal clients: `sounds new NAME`;
-- desktop app: from its sounds setting, "Make a new pack from the built-in
-  sounds" (Settings, Sounds; see [settings](settings.md)).
+- desktop app: Settings, Sounds, New pack (see [the desktop
+  app](desktop-app.md#the-sounds-page)).
 
 This writes the built-in sounds as WAV files, with a README listing them.
-Replace the files you want, then choose the pack again to reload it.
+Change sounds one at a time with `sounds set N FILE` or the desktop app's
+Change button, or replace the files yourself and choose the pack again to
+reload it.
 
 To share a pack, zip its folder; to install one, unzip it into `sounds`.
 
@@ -44,8 +46,20 @@ In the terminal clients:
 | `sounds built-in` | Goes back to the built-in sounds. |
 | `sounds new NAME` | Makes a pack from the built-in sounds. |
 | `sounds play` | Plays every sound in turn. |
+| `sounds show` | Lists each sound, numbered: on or off, the pack's own or built in. |
+| `sounds play N` | Plays one, even when it is off. N is its number, its file name or the start of what it is for. |
+| `sounds off N`, `sounds on N` | Turns one off or on. |
+| `sounds set N FILE` | Copies your file into the pack in use as that sound. |
+| `sounds reset N` | Takes the pack's own file out, so the built-in sound plays. |
 
-In the desktop app, packs are chosen in its settings.
+In the desktop app, all of this is on the Sounds page of its settings.
+
+## Turning sounds off
+
+A sound turned off does not play in any Heimdall app on this computer,
+whatever the pack. Playing it on purpose (`sounds play N`, or Play in the
+desktop app) still plays it, to hear what it is. Deafening also keeps the
+sounds of others' turns starting and ending from playing.
 
 ## The sounds
 

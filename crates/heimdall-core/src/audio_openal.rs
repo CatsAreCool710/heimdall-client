@@ -89,15 +89,44 @@ fn label(spec: Option<&std::ffi::CStr>, driver_hint: &str) -> String {
     }
 }
 
+/// The devices OpenAL offers, microphones or speakers, by name.
+pub(super) fn devices(capture: bool) -> Vec<String> {
+    let Ok(alto) = load() else {
+        return Vec::new();
+    };
+    let all = if capture {
+        alto.enumerate_captures()
+    } else {
+        alto.enumerate_outputs()
+    };
+    all.iter()
+        .map(|d| d.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// `wanted` as OpenAL names it, if it is there; otherwise the default.
+fn chosen(wanted: Option<String>, capture: bool) -> Option<std::ffi::CString> {
+    let name = wanted?;
+    if devices(capture).contains(&name) {
+        std::ffi::CString::new(name).ok()
+    } else {
+        tracing::info!("the chosen device is not here; using the default");
+        None
+    }
+}
+
 /// The microphone: 48 kHz mono, read every 10 ms while the program runs;
-/// only what comes while a turn is open goes on to the encoder.
+/// only what comes while a turn is open goes on to the encoder. `wanted`
+/// names the device; `None` is the default.
 pub(super) fn capture(
     gate: Arc<TurnGate>,
     chunks: std_mpsc::Sender<Chunk>,
+    wanted: Option<String>,
 ) -> anyhow::Result<(Worker, String)> {
     spawn("openal-capture", move |stop, ready| {
         let opened = load().and_then(|alto| {
-            alto.open_capture::<Mono<i16>>(None, SAMPLE_RATE, SAMPLE_RATE as i32 / 2)
+            let device = chosen(wanted, true);
+            alto.open_capture::<Mono<i16>>(device.as_deref(), SAMPLE_RATE, SAMPLE_RATE as i32 / 2)
                 .map_err(|e| anyhow!("no microphone ({e})"))
         });
         let mut mic = match opened {
@@ -124,10 +153,16 @@ pub(super) fn capture(
 
 /// The speakers: 48 kHz mono, a few 10 ms buffers queued ahead, refilled
 /// from the mix as they play.
-pub(super) fn playback(shared: Arc<Mutex<Playout>>) -> anyhow::Result<(Worker, String)> {
+pub(super) fn playback(
+    shared: Arc<Mutex<Playout>>,
+    wanted: Option<String>,
+) -> anyhow::Result<(Worker, String)> {
     spawn("openal-playback", move |stop, ready| {
         let opened = load().and_then(|alto| {
-            let device = alto.open(None).map_err(|e| anyhow!("no speakers ({e})"))?;
+            let device = chosen(wanted, false);
+            let device = alto
+                .open(device.as_deref())
+                .map_err(|e| anyhow!("no speakers ({e})"))?;
             let context = device
                 .new_context(None)
                 .map_err(|e| anyhow!("speakers would not start ({e})"))?;
@@ -191,7 +226,7 @@ mod tests {
     #[test]
     #[ignore]
     fn openal_plays_and_listens() {
-        if let Err(e) = super::playback(Default::default()) {
+        if let Err(e) = super::playback(Default::default(), None) {
             panic!("OpenAL: {e:#}");
         }
         let speakers = Playback::start().unwrap();

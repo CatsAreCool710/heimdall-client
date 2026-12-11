@@ -112,6 +112,7 @@ reverse. The screen is redrawn only when a key or an event comes.
 | Enter, on an empty command line | Starts or stops talking, as F1 does. |
 | Escape | Stops playback, or closes the help or the settings. |
 | F12, or `help` | Shows or hides the keys and commands in a pane to scroll through. |
+| F8, or `audio deafen` | Deafens you, so nobody's voice plays, or hears everyone again. The status line says "deafened" while it is on. |
 | F9, or `settings` | Shows or hides the settings in a pane. Enter on one puts `settings set` and its name on the command line, to type the new value. See [settings](settings.md). |
 | F10, Control+Q or Control+C | Quits. |
 

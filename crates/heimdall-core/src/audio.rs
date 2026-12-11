@@ -240,7 +240,8 @@ impl Capture {
         if use_openal() {
             let gate = Arc::new(TurnGate::default());
             let (chunks_tx, chunks_rx) = std_mpsc::channel();
-            match openal::capture(gate.clone(), chunks_tx.clone()) {
+            let wanted = crate::audio_settings::get().microphone;
+            match openal::capture(gate.clone(), chunks_tx.clone(), wanted) {
                 Ok((worker, device_name)) => {
                     std::thread::Builder::new()
                         .name("opus-encoder".into())
@@ -257,8 +258,16 @@ impl Capture {
             }
         }
         let host = cpal::default_host();
-        let device = host
-            .default_input_device()
+        let wanted = crate::audio_settings::get().microphone;
+        let chosen = wanted.as_deref().and_then(|name| {
+            let found = host.input_devices().ok()?.find(|d| device_label(d) == name);
+            if found.is_none() {
+                tracing::info!("the chosen microphone is not here; using the default");
+            }
+            found
+        });
+        let device = chosen
+            .or_else(|| host.default_input_device())
             .ok_or_else(|| anyhow!("no microphone found"))?;
         let device_name = device_label(&device);
         let supported = device
@@ -602,8 +611,10 @@ pub fn preview(tones: Vec<Tone>) {
                 }
             };
             for tone in tones {
-                let len = crate::sounds::samples(tone, playback.rate).len() as u64;
-                playback.tone(tone);
+                // Played even when turned off, to hear what it is.
+                let samples = crate::sounds::samples(tone, playback.rate);
+                let len = samples.len() as u64;
+                playback.play(samples);
                 let ms = len * 1000 / u64::from(playback.rate.max(1));
                 std::thread::sleep(std::time::Duration::from_millis(ms + 400));
             }
@@ -674,7 +685,8 @@ impl Playback {
                 prebuffer: (rate * PREBUFFER_MS / 1000) as usize,
                 ..Default::default()
             }));
-            match openal::playback(shared.clone()) {
+            let wanted = crate::audio_settings::get().speakers;
+            match openal::playback(shared.clone(), wanted) {
                 Ok((worker, device_name)) => {
                     return Ok(Playback {
                         _running: Running::OpenAl(worker),
@@ -687,8 +699,19 @@ impl Playback {
             }
         }
         let host = cpal::default_host();
-        let device = host
-            .default_output_device()
+        let wanted = crate::audio_settings::get().speakers;
+        let chosen = wanted.as_deref().and_then(|name| {
+            let found = host
+                .output_devices()
+                .ok()?
+                .find(|d| device_label(d) == name);
+            if found.is_none() {
+                tracing::info!("the chosen speakers are not here; using the default");
+            }
+            found
+        });
+        let device = chosen
+            .or_else(|| host.default_output_device())
             .ok_or_else(|| anyhow!("no speakers found"))?;
         let device_name = device_label(&device);
         let supported = device
@@ -759,7 +782,11 @@ impl Playback {
 
     /// The incoming talk turn ended: play what is left, then the end tone.
     pub fn voice_ended(&self, stream: u32) {
-        let tone = crate::sounds::samples(Tone::IncomingEnd, self.rate);
+        let tone = if crate::audio_settings::get().sound_on(Tone::IncomingEnd) {
+            crate::sounds::samples(Tone::IncomingEnd, self.rate)
+        } else {
+            Vec::new()
+        };
         let mut p = self.shared.lock();
         if let Some(v) = p.voices.get_mut(&stream) {
             v.samples.extend(tone);
@@ -767,9 +794,17 @@ impl Playback {
         }
     }
 
-    /// Plays a tone right away, mixed over any voice.
+    /// Plays a tone right away, mixed over any voice; nothing if it is
+    /// turned off.
     pub fn tone(&self, tone: Tone) {
-        let samples = crate::sounds::samples(tone, self.rate);
+        if crate::audio_settings::get().sound_on(tone) {
+            self.play(crate::sounds::samples(tone, self.rate));
+        }
+    }
+
+    /// Plays samples at the speakers' rate right away, mixed over any
+    /// voice.
+    fn play(&self, samples: Vec<f32>) {
         let mut p = self.shared.lock();
         // A flood of turns starting cannot queue tones without end: past
         // a couple of seconds of them, more are skipped.
@@ -923,6 +958,31 @@ pub(crate) fn make_tone(tone: Tone, rate: u32) -> Vec<f32> {
         }
     }
     out
+}
+
+/// The microphones there are, by the names [`crate::audio_settings`]
+/// keeps.
+pub fn input_devices() -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    if use_openal() {
+        return openal::devices(true);
+    }
+    cpal::default_host()
+        .input_devices()
+        .map(|all| all.map(|d| device_label(&d)).collect())
+        .unwrap_or_default()
+}
+
+/// The speakers there are, by name.
+pub fn output_devices() -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    if use_openal() {
+        return openal::devices(false);
+    }
+    cpal::default_host()
+        .output_devices()
+        .map(|all| all.map(|d| device_label(&d)).collect())
+        .unwrap_or_default()
 }
 
 fn device_label(device: &cpal::Device) -> String {

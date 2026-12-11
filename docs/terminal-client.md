@@ -209,6 +209,7 @@ unless you name one. Type the group's name alone for a hint.
 | `channel hear` | Who can hear it, from its encrypted group: each with display name, address, devices and whether you verified them. |
 | `channel mute`, `channel unmute` | Its messages and nudges make no sound and are not printed as they come. |
 | `channel read on`, `off` or `default` | Reads its messages out as they come, or not, whatever the app's setting. |
+| `channel voice off`, `channel voice on` | Mutes everyone's voice in the channel, or hears them again. |
 | `channel volume PERCENT` | How loud the channel plays, 0 to 200, or `default` for 100. A contact's own volume counts as well: 50 here and 150 for Kim plays Kim at 75. |
 | `channel info` | Its admins, rules and welcome message. |
 | `channel share` | A link to give out. For an invite-only channel it lets whoever holds it join, until the channel moves to a new key. |
@@ -248,6 +249,7 @@ someone else is talking takes the floor.
 | `contact hear [NAME]` | Who can hear your conversation with them: anyone besides the two of you is a warning. |
 | `contact mute [NAME]`, `contact unmute [NAME]` | Mutes or unmutes them. |
 | `contact read on`, `off` or `default` `[NAME]` | Reads their messages out as they come, or not. |
+| `contact voice off [NAME]`, `contact voice on [NAME]` | Mutes their voice everywhere, channels included, or hears it again. Their turns are not said while it is muted. |
 | `contact volume PERCENT [NAME]` | How loud they play, 0 to 200, or `default` for 100: when they talk to you, and in every channel. |
 
 See [verifying contacts](keys-and-devices.md#verifying-contacts).
@@ -311,11 +313,26 @@ files, to send with a bug report. Nothing is sent. `log everything` (or
 `settings set log everything`) logs everything until Heimdall next
 starts. See [troubleshooting](troubleshooting.md#logs).
 
+### `audio`
+
+| Command | What it does |
+|---------|--------------|
+| `audio` | Says the microphone and speakers in use, and whether you are deafened. |
+| `audio devices` | Lists the microphones and speakers there are, numbered. |
+| `audio microphone N`, `audio speakers N` | Uses that one, by number, by part of its name, or `default`. They change at once. |
+| `audio deafen` | Deafens you, so nobody's voice plays, or hears everyone again. `audio deafen on` and `off` go one way only. Each turn is still said. |
+
+These hold for every Heimdall app on this computer, and deafening stays
+on when Heimdall starts again. See [settings](settings.md#audio-on-this-computer).
+
 ### `sounds`
 
 `sounds` lists the sound packs; `sounds NAME` uses one; `sounds built-in`
 goes back to the built-in sounds; `sounds new NAME` makes a pack from the
-built-in sounds; `sounds play` plays them all. See
+built-in sounds; `sounds play` plays them all. `sounds show` lists each
+sound, numbered, on or off; `sounds play N` plays one; `sounds off N` and
+`sounds on N` turn one off and on; `sounds set N FILE` gives it your own
+file; `sounds reset N` puts the built-in one back. See
 [sounds](sounds.md).
 
 ## Links on the input line

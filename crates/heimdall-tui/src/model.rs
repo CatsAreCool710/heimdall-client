@@ -39,6 +39,7 @@ Enter on a voice turn in the history plays it; on a message, it starts a reply t
 F1 talks to the chosen conversation. In a terminal that says when a key is let go (kitty, foot, WezTerm, Ghostty, Alacritty), hold it to talk and let go to stop; tap it twice quickly to keep talking, and press again to stop. In other terminals, and with Control+T, press to start and again to stop.
 F2 goes to the command line. Up and Down there bring back commands typed before. Enter on an empty command line starts or stops talking, as F1 does.
 Escape stops playback, or closes this help or the settings. F12 shows or hides this help. F9 shows or hides the settings: Up and Down move, and Enter on one puts settings set and its name on the command line, to type its new value.
+F8 deafens you, so nobody's voice plays, and again hears everyone.
 F10, Control+Q or Control+C quits.
 The status line at the top says whether you are connected, your status, whether you are talking, and invitations waiting.";
 
@@ -525,6 +526,8 @@ pub struct Model {
     pub invitations: Vec<InvitationInfo>,
     /// People who added us, waiting for an answer.
     pub contact_requests: Vec<ContactRequestInfo>,
+    /// No voices play on this computer.
+    pub deafened: bool,
     pub auto_join: bool,
     /// The login was turned down.
     pub refused: bool,
@@ -583,6 +586,7 @@ impl Model {
             admin: false,
             invitations: Vec::new(),
             contact_requests: Vec::new(),
+            deafened: false,
             auto_join: false,
             refused: false,
             quitting: false,
@@ -809,6 +813,9 @@ impl Model {
             0 => {}
             1 => parts.push("1 invitation waiting".to_string()),
             n => parts.push(format!("{n} invitations waiting")),
+        }
+        if self.deafened {
+            parts.push("deafened".to_string());
         }
         match self.contact_requests.len() {
             0 => {}
@@ -1170,6 +1177,7 @@ impl Model {
                 self.toggle_settings();
                 return Vec::new();
             }
+            KeyCode::F(8) => return self.engine_command(Command::SetDeafened(!self.deafened)),
             KeyCode::Esc => return self.escape(),
             KeyCode::Tab | KeyCode::BackTab => {
                 let back =
@@ -1723,6 +1731,10 @@ impl Model {
                     Err(text) => self.say(text),
                 }
             }
+            Input::Audio(arg) => match commands::audio(&arg, self.deafened) {
+                Ok(command) => return self.engine_command(command),
+                Err(text) => self.say(text),
+            },
             Input::ContactRequests(arg) => {
                 match commands::contact_requests(&arg, &self.contact_requests) {
                     Ok(command) => return self.engine_command(command),
@@ -1957,6 +1969,7 @@ impl Model {
                 self.settings.auto_join = auto_join;
             }
             Event::ContactRequests { waiting } => self.contact_requests = waiting,
+            Event::Deafened(on) => self.deafened = on,
             Event::ChannelLink {
                 channel,
                 link,
@@ -2462,6 +2475,23 @@ mod tests {
         ));
         assert!(matches!(&m.key(key(KeyCode::F(10)))[..], [Action::Quit]));
         assert!(matches!(&m.key(ctrl('q'))[..], [Action::Quit]));
+    }
+
+    #[test]
+    fn f8_deafens_and_undeafens() {
+        let mut m = connected();
+        let a = m.key(key(KeyCode::F(8)));
+        assert!(matches!(
+            &a[..],
+            [Action::Engine(Command::SetDeafened(true))]
+        ));
+        m.event(Event::Deafened(true));
+        assert!(m.status_line().contains("deafened"));
+        let a = m.key(key(KeyCode::F(8)));
+        assert!(matches!(
+            &a[..],
+            [Action::Engine(Command::SetDeafened(false))]
+        ));
     }
 
     #[test]

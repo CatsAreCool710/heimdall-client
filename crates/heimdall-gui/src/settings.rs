@@ -4,11 +4,14 @@
 //! vault; Settings holds this computer's.
 //!
 //! Also the smaller dialogs about people: who can hear a conversation, a
-//! conversation's own mute and read-aloud switches, and warnings.
+//! conversation's own mute, voice, volume and read-aloud switches, and
+//! warnings.
 
+use heimdall_core::audio::Tone;
 use heimdall_core::engine::{self, Command, Hearer};
 use heimdall_core::history::Limits;
 use heimdall_core::logs;
+use heimdall_core::sounds;
 use heimdall_proto::{Availability, MAX_DISPLAY_NAME, MAX_STATUS_MESSAGE, Status, Target};
 use wxdragon::prelude::*;
 
@@ -360,8 +363,9 @@ pub(crate) fn settings_dialog(app: &Shared) {
         "Settings",
         &[
             "Talking",
-            "Speech",
+            "Audio",
             "Sounds",
+            "Speech",
             "History",
             "Scripting",
             "Diagnostics",
@@ -395,49 +399,50 @@ pub(crate) fn settings_dialog(app: &Shared) {
     );
 
     let speak = paged.check(
-        1,
+        3,
         "&Speak announcements through the screen reader (Ctrl+Shift+S)",
         speak,
     );
-    let read = paged.check(1, "&Read messages out as they come", read);
-    paged.text(
-        1,
-        "A conversation can have its own: select it, then Conversations, Mute and read aloud.",
-    );
-
-    paged.command(2, "S&ounds...", app, crate::ID_SOUNDS);
-
+    let read = paged.check(3, "&Read messages out as they come", read);
     paged.text(
         3,
+        "A conversation can have its own: select it, then Conversations, Mute, volume and read aloud.",
+    );
+
+    let (microphone, speakers, deafen) = audio_page(&paged, 1, app);
+    sounds_page(&paged, 2, app);
+
+    paged.text(
+        4,
         "How much this computer keeps of your conversations. Older items go first when a limit is reached.",
     );
     let texts = paged.number(
-        3,
+        4,
         "Most &messages per conversation",
         limits.texts,
         1_000_000,
     );
     let turns = paged.number(
-        3,
+        4,
         "Most voice &turns per conversation",
         limits.turns,
         100_000,
     );
     let megabytes = paged.number(
-        3,
+        4,
         "Most &space in all, in megabytes",
         (limits.total_bytes >> 20) as u32,
         100_000,
     );
-    paged.command(3, "C&lear all history...", app, crate::ID_CLEAR_ALL_HISTORY);
+    paged.command(4, "C&lear all history...", app, crate::ID_CLEAR_ALL_HISTORY);
 
     let scripting = paged.check(
-        4,
+        5,
         "&Let scripts and other programs control Heimdall",
         control_socket,
     );
     paged.text(
-        4,
+        5,
         "Scripts and other programs of yours can talk, send messages and follow events while you are logged in.",
     );
 
@@ -453,32 +458,32 @@ pub(crate) fn settings_dialog(app: &Shared) {
         logs::Level::Detailed => 2,
         logs::Level::Everything => 3,
     };
-    let level = paged.choice(5, "Diagnostic &log", &level_names, level_at);
+    let level = paged.choice(6, "Diagnostic &log", &level_names, level_at);
     paged.text(
-        5,
+        6,
         "The log stays on this computer. A detailed log names your conversations, so share it only with someone you trust. Everything is for hunting one bug: it logs every step, grows fast, and goes back to Normal when Heimdall next starts. To send the logs with a bug report, use Help, Save a diagnostic report.",
     );
-    paged.command(5, "Open the log &folder", app, crate::ID_LOG_FOLDER);
+    paged.command(6, "Open the log &folder", app, crate::ID_LOG_FOLDER);
 
     #[cfg(any(windows, target_os = "linux"))]
     let tray_checks = {
         paged.text(
-            6,
+            7,
             "Heimdall can keep running in the notification area, beside the clock, with its window hidden. Starting Heimdall again, or choosing its icon there, brings the window back; File, Quit closes it.",
         );
         (
             paged.check(
-                6,
+                7,
                 "&Closing the window (Alt+F4) puts Heimdall in the notification area",
                 tray.close,
             ),
             paged.check(
-                6,
+                7,
                 "&Minimising puts Heimdall in the notification area",
                 tray.minimize,
             ),
             paged.check(
-                6,
+                7,
                 "&Start in the notification area when the login is saved",
                 tray.start,
             ),
@@ -488,6 +493,7 @@ pub(crate) fn settings_dialog(app: &Shared) {
     let _ = tray;
     let app = app.clone();
     paged.run(move || {
+        apply_audio(&app, &microphone, &speakers, &deafen);
         let mut a = app.borrow_mut();
         #[cfg(any(windows, target_os = "linux"))]
         {
@@ -541,7 +547,339 @@ pub(crate) fn settings_dialog(app: &Shared) {
     });
 }
 
-/// Conversations, Mute and read aloud: the selected conversation's own
+/// The devices as a choice lists them: the system's default first, then
+/// each by name, and the one chosen before if it is not here now.
+fn device_names(all: Vec<String>, chosen: Option<&str>) -> (Vec<String>, Vec<Option<String>>) {
+    let mut names = vec!["The system's default".to_string()];
+    let mut values = vec![None];
+    for d in all {
+        names.push(d.clone());
+        values.push(Some(d));
+    }
+    if let Some(chosen) = chosen
+        && !values.iter().any(|v| v.as_deref() == Some(chosen))
+    {
+        names.push(format!("{chosen} (not connected)"));
+        values.push(Some(chosen.to_string()));
+    }
+    (names, values)
+}
+
+/// What the Audio page shows, to apply.
+pub(crate) struct AudioPage {
+    choice: Choice,
+    values: Vec<Option<String>>,
+}
+
+impl AudioPage {
+    fn chosen(&self) -> Option<String> {
+        self.choice
+            .get_selection()
+            .and_then(|n| self.values.get(n as usize).cloned())
+            .flatten()
+    }
+}
+
+/// Settings, Audio: the microphone, the speakers, and deafening.
+fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> (AudioPage, AudioPage, CheckBox) {
+    let now = heimdall_core::audio_settings::get();
+    let device = |label: &str, all: Vec<String>, chosen: Option<&str>| {
+        let (names, values) = device_names(all, chosen);
+        let at = values
+            .iter()
+            .position(|v| v.as_deref() == chosen)
+            .unwrap_or(0);
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        AudioPage {
+            choice: paged.choice(i, label, &names, at),
+            values,
+        }
+    };
+    let microphone = device(
+        "&Microphone",
+        heimdall_core::audio::input_devices(),
+        now.microphone.as_deref(),
+    );
+    let speakers = device(
+        "S&peakers",
+        heimdall_core::audio::output_devices(),
+        now.speakers.as_deref(),
+    );
+    let deafen = paged.check(
+        i,
+        "&Deafen: nobody's voice plays until this is off (Ctrl+Shift+D)",
+        now.deafened,
+    );
+    paged.text(
+        i,
+        "These hold for every Heimdall app on this computer. A device that is not connected is kept, and used again when it is back; the default plays meanwhile. Each conversation's own volume and voice mute are in Conversations, Mute, volume and read aloud.",
+    );
+    (microphone, speakers, deafen)
+}
+
+/// Takes what the Audio page says: through the engine when logged in, so
+/// the devices change at once; otherwise kept for when it starts.
+fn apply_audio(app: &Shared, microphone: &AudioPage, speakers: &AudioPage, deafen: &CheckBox) {
+    let now = heimdall_core::audio_settings::get();
+    let (mic, out, deaf) = (microphone.chosen(), speakers.chosen(), deafen.get_value());
+    let a = app.borrow();
+    let online = a.logged_in();
+    if (mic.clone(), out.clone()) != (now.microphone.clone(), now.speakers.clone()) {
+        if online {
+            a.send(Command::UseDevices {
+                microphone: mic,
+                speakers: out,
+            });
+        } else if let Err(e) = heimdall_core::audio_settings::update(|s| {
+            s.microphone = mic;
+            s.speakers = out;
+        }) {
+            drop(a);
+            app.borrow_mut()
+                .say(&format!("Could not keep the devices: {e:#}."));
+            return;
+        }
+    }
+    if deaf != now.deafened {
+        if online {
+            a.send(Command::SetDeafened(deaf));
+        } else {
+            let _ = heimdall_core::audio_settings::update(|s| s.deafened = deaf);
+            drop(a);
+            let mut a = app.borrow_mut();
+            a.deafened = deaf;
+            a.refresh_menus();
+            a.show_state();
+        }
+    }
+}
+
+/// Settings, Sounds: the pack in use, and each sound, to play, turn on or
+/// off, or give a file of your own. These take effect at once.
+fn sounds_page(paged: &Paged, i: usize, app: &Shared) {
+    let (panel, sizer) = paged.page(i);
+    let (panel, sizer) = (*panel, sizer);
+    let frame = app.borrow().w.frame;
+    let gap = panel.from_dip_int(GAP);
+    let packs_now = sounds::packs();
+    let pack_names = |packs: &[String]| {
+        let mut names = vec!["Built-in sounds".to_string()];
+        names.extend(packs.iter().cloned());
+        names
+    };
+    let pack_at = |packs: &[String]| {
+        sounds::current()
+            .and_then(|c| packs.iter().position(|p| *p == c))
+            .map_or(0, |n| n as u32 + 1)
+    };
+    let names = pack_names(&packs_now);
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let pack = paged.choice(i, "Sound &pack", &names, pack_at(&packs_now) as usize);
+    let list = crate::labelled(
+        &panel,
+        sizer,
+        "&Sounds, checked when they play",
+        |p| {
+            CheckListBox::builder(p)
+                .with_size(p.from_dip(Size::new(PAGE_WIDTH, 220)))
+                .build()
+        },
+        1,
+    );
+    let packs = std::rc::Rc::new(std::cell::RefCell::new(packs_now));
+    // Fills the list from what is in use now, keeping the selection.
+    let refresh = move || {
+        let at = list.get_selection();
+        list.clear();
+        for (n, row) in sounds::rows().iter().enumerate() {
+            list.append(&format!(
+                "{} ({})",
+                row.tone.describe(),
+                if row.own {
+                    "the pack's own"
+                } else {
+                    "built in"
+                }
+            ));
+            list.check(n as u32, row.on);
+        }
+        if let Some(at) = at {
+            list.set_selection(at, true);
+        } else if list.get_count() > 0 {
+            list.set_selection(0, true);
+        }
+    };
+    refresh();
+    let selected = move || {
+        list.get_selection()
+            .and_then(|n| Tone::ALL.get(n as usize).copied())
+    };
+    let say = {
+        let app = app.clone();
+        move |text: String| app.borrow_mut().say(&text)
+    };
+
+    {
+        let (say, refresh, packs) = (say.clone(), refresh, packs.clone());
+        pack.on_selection_changed(move |_| {
+            let name = pack
+                .get_selection()
+                .and_then(|n| (n as usize).checked_sub(1))
+                .and_then(|n| packs.borrow().get(n).cloned());
+            let said = match sounds::choose(name.as_deref()) {
+                Ok(problems) => sounds::chosen_text(name.as_deref(), &problems),
+                Err(e) => format!("Could not change the sounds: {e:#}."),
+            };
+            refresh();
+            say(said);
+        });
+    }
+    list.on_toggled(move |e| {
+        if let Some(n) = e.get_selection()
+            && let Some(tone) = Tone::ALL.get(n as usize).copied()
+        {
+            let on = list.is_checked(n);
+            if let Err(e) = sounds::set_on(tone, on) {
+                tracing::warn!("turning a sound on or off: {e:#}");
+            }
+        }
+    });
+    list.on_double_clicked(move |_| {
+        if let Some(tone) = selected() {
+            sounds::preview(tone);
+        }
+    });
+
+    let row = BoxSizer::builder(Orientation::Horizontal).build();
+    let button = |label: &str| {
+        let b = Button::builder(&panel).with_label(label).build();
+        row.add(&b, 0, SizerFlag::All, gap / 2);
+        b
+    };
+    let play = button("P&lay");
+    let change = button("&Change...");
+    let built_in = button("Use &built-in");
+    let play_all = button("Play &all");
+    sizer.add_sizer(&row, 0, SizerFlag::All, gap / 2);
+    let row2 = BoxSizer::builder(Orientation::Horizontal).build();
+    let new_pack = Button::builder(&panel).with_label("&New pack...").build();
+    let folder = Button::builder(&panel)
+        .with_label("Open the packs &folder")
+        .build();
+    row2.add(&new_pack, 0, SizerFlag::All, gap / 2);
+    row2.add(&folder, 0, SizerFlag::All, gap / 2);
+    sizer.add_sizer(&row2, 0, SizerFlag::All, gap / 2);
+    paged.text(
+        i,
+        "Space on a sound turns it on or off; Enter or Play plays it, even when off. Change gives it a WAV, OGG, FLAC or MP3 file of yours, up to three seconds; it goes into the pack in use, so the built-in sounds need a pack of your own first, which Change offers to make.",
+    );
+
+    play.on_click(move |_| {
+        if let Some(tone) = selected() {
+            sounds::preview(tone);
+        }
+    });
+    play_all.on_click(move |_| sounds::preview_all());
+
+    // Makes a pack from the built-in sounds and uses it; its name, if made.
+    let make_pack = {
+        let (say, refresh, packs) = (say.clone(), refresh, packs.clone());
+        move |why: &str| -> Option<String> {
+            let name = crate::ask_with(&frame, why, "New sound pack", "My sounds")
+                .filter(|n| !n.trim().is_empty())?;
+            let name = name.trim().to_string();
+            if let Err(e) = sounds::write_default_pack(&name) {
+                say(format!("Could not make the sound pack: {e:#}."));
+                return None;
+            }
+            if let Err(e) = sounds::choose(Some(&name)) {
+                say(format!("Made {name}, but it would not load: {e:#}."));
+                return None;
+            }
+            let now = sounds::packs();
+            pack.clear();
+            for n in pack_names(&now) {
+                pack.append(&n);
+            }
+            pack.set_selection(pack_at(&now));
+            *packs.borrow_mut() = now;
+            refresh();
+            Some(name)
+        }
+    };
+    {
+        let (say, make_pack) = (say.clone(), make_pack.clone());
+        new_pack.on_click(move |_| {
+            if let Some(name) = make_pack(
+                "A name for the new sound pack. It starts as a copy of the built-in sounds, for you to change one by one.",
+            ) {
+                say(format!("Made the sound pack {name}, and it is in use."));
+            }
+        });
+    }
+    {
+        let (say, refresh) = (say.clone(), refresh);
+        change.on_click(move |_| {
+            let Some(tone) = selected() else {
+                return;
+            };
+            if sounds::current().is_none()
+                && make_pack(
+                    "The built-in sounds cannot change, so your sound goes into a pack of your own: a copy of the built-in sounds. A name for it:",
+                )
+                .is_none()
+            {
+                return;
+            }
+            let dialog = FileDialog::builder(&panel)
+                .with_message(&format!("A sound for: {}", tone.describe()))
+                .with_wildcard(
+                    "Sound files (*.wav, *.ogg, *.flac, *.mp3)|*.wav;*.ogg;*.flac;*.mp3|All files|*.*",
+                )
+                .with_style(FileDialogStyle::Open | FileDialogStyle::FileMustExist)
+                .build();
+            if dialog.show_modal() != ID_OK {
+                return;
+            }
+            let Some(path) = dialog.get_path() else {
+                return;
+            };
+            match sounds::set_file(tone, std::path::Path::new(&path)) {
+                Ok(()) => {
+                    refresh();
+                    sounds::preview(tone);
+                    say(format!("{} plays your sound now.", tone.describe()));
+                }
+                Err(e) => say(format!("Could not use it: {e:#}.")),
+            }
+        });
+    }
+    {
+        let (say, refresh) = (say.clone(), refresh);
+        built_in.on_click(move |_| {
+            let Some(tone) = selected() else {
+                return;
+            };
+            match sounds::use_built_in(tone) {
+                Ok(()) => {
+                    refresh();
+                    say(format!("{}: built in again.", tone.describe()));
+                }
+                Err(e) => say(format!("Could not change it: {e:#}.")),
+            }
+        });
+    }
+    folder.on_click(move |_| {
+        if let Some(dir) = sounds::sounds_dir() {
+            let _ = heimdall_core::links::create_private_dir(&dir);
+            if webbrowser::open(&dir.to_string_lossy()).is_err() {
+                say(format!("Sound packs are in {}.", dir.display()));
+            }
+        }
+    });
+}
+
+/// Conversations, Mute, voice, volume and read aloud: the selected conversation's own
 /// switches.
 pub(crate) fn conversation_dialog(app: &Shared) {
     let (frame, item, global) = {
@@ -552,9 +890,19 @@ pub(crate) fn conversation_dialog(app: &Shared) {
         app.borrow_mut().say("Select a conversation first.");
         return;
     };
-    let (muted, read_aloud, volume) = match &item {
-        Item::Channel(c) => (c.muted, c.read_aloud, c.volume.unwrap_or(100)),
-        Item::Contact(c) => (c.muted, c.read_aloud, c.volume.unwrap_or(100)),
+    let (muted, voice_muted, read_aloud, volume) = match &item {
+        Item::Channel(c) => (
+            c.muted,
+            c.voice_muted,
+            c.read_aloud,
+            c.volume.unwrap_or(100),
+        ),
+        Item::Contact(c) => (
+            c.muted,
+            c.voice_muted,
+            c.read_aloud,
+            c.volume.unwrap_or(100),
+        ),
     };
     // A contact is a person: "their", not "its".
     let (its, voices) = match &item {
@@ -566,7 +914,11 @@ pub(crate) fn conversation_dialog(app: &Shared) {
     };
     let target = item.target();
     let name = engine::target_name(&target).to_string();
-    let dialog = Dialog::builder(&frame, &format!("{name}: mute, volume and read aloud")).build();
+    let dialog = Dialog::builder(
+        &frame,
+        &format!("{name}: mute, voice, volume and read aloud"),
+    )
+    .build();
     let gap = dialog.from_dip_int(GAP);
     let sizer = BoxSizer::builder(Orientation::Vertical).build();
     let mute = CheckBox::builder(&dialog)
@@ -576,6 +928,14 @@ pub(crate) fn conversation_dialog(app: &Shared) {
         .build();
     mute.set_value(muted);
     sizer.add(&mute, 0, SizerFlag::All, gap);
+    let voice = CheckBox::builder(&dialog)
+        .with_label(match &item {
+            Item::Contact(_) => "Mute their &voice: it plays nowhere, channels included",
+            Item::Channel(_) => "Mute its &voices: nobody in it plays here",
+        })
+        .build();
+    voice.set_value(voice_muted);
+    sizer.add(&voice, 0, SizerFlag::All, gap);
     let volume_label = StaticText::builder(&dialog)
         .with_label(&format!("&Volume of {voices}"))
         .build();
@@ -656,6 +1016,9 @@ pub(crate) fn conversation_dialog(app: &Shared) {
         let a = app.borrow();
         if mute.get_value() != muted {
             a.send(Command::SetMuted(target.clone(), mute.get_value()));
+        }
+        if voice.get_value() != voice_muted {
+            a.send(Command::SetVoiceMuted(target.clone(), voice.get_value()));
         }
         let wanted = match read.get_selection() {
             Some(1) => Some(true),

@@ -165,6 +165,8 @@ pub async fn start_server() -> Server {
 /// With `advertise`, its discovery document gives its own address as the
 /// WebSocket URL, as a server on another host than its domain would.
 pub async fn start_server_for(domain: &str, advertise: bool) -> Server {
+    // Deafening and the like stay in memory, off the tester's own files.
+    heimdall_core::audio_settings::in_memory_only();
     start_server_with(domain, advertise, true).await
 }
 

@@ -115,7 +115,20 @@ comes back once the check is done, usually within a few seconds.
   warning straight away. Such a device fails the checks every member
   makes, and is taken out.
 
-## Mute, volume and read aloud
+## Audio on this computer
+
+The microphone, the speakers, deafening and which sounds are off are this
+computer's, and hold for every Heimdall app on it: the desktop app's
+Settings, Audio and Sounds, or the terminal clients' `audio` and `sounds`
+commands. They are kept in `audio.json` in the data folder. A device that
+is not connected is kept and used again when it is back; the system's
+default plays meanwhile.
+
+Deafening stops every voice playing, and the sounds of turns starting and
+ending, until it is turned off; each turn is still said. It stays on when
+Heimdall starts again.
+
+## Mute, voice, volume and read aloud
 
 Muting a conversation makes its messages and nudges silent: no sound,
 nothing spoken, though they are still kept in its history. Read aloud can
@@ -123,6 +136,10 @@ be on, off, or follow the app's own setting (Settings, Speech, "Read
 messages out", on by default). The terminal clients do not print a muted
 or not-read-aloud conversation's messages as they come; `history` shows
 them.
+
+Mute voice stops a conversation's voices playing; their turns are not
+said either. A contact's voice is muted everywhere, channels included; a
+channel's is everyone in it.
 
 Volume is how loud a conversation's voices play, from 0% to 200%; 100% is
 as they come. A contact's volume is their voice wherever you hear it, in

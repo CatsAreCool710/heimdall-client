@@ -43,9 +43,10 @@ impl Item {
                 };
                 let muted = if c.muted { ", muted" } else { "" };
                 format!(
-                    "{}: {kind}, {}{muted}{}",
+                    "{}: {kind}, {}{muted}{}{}",
                     c.name,
                     crate::engine::describe_audience(c.can_hear, c.online),
+                    if c.voice_muted { ", voices muted" } else { "" },
                     volume_words(c.volume)
                 )
             }
@@ -79,7 +80,8 @@ impl Item {
                     None => address.clone(),
                 };
                 format!(
-                    "{name}: contact, {state}{verified}{muted}{}{strangers}",
+                    "{name}: contact, {state}{verified}{muted}{}{}{strangers}",
+                    if c.voice_muted { ", voice muted" } else { "" },
                     volume_words(c.volume)
                 )
             }
@@ -113,6 +115,8 @@ pub enum Input {
     Invitations(String),
     /// The contact requests command, with what followed it.
     ContactRequests(String),
+    /// The audio group, with what followed it: see [`audio`].
+    Audio(String),
     /// The settings command (`settings list`, `get NAME`, `set NAME VALUE`).
     Settings(crate::settings::Ask),
     /// Answer an item of the history last shown (`history reply N TEXT`).
@@ -409,12 +413,12 @@ Talking: F1, or Enter on an empty line, starts talking to the chosen conversatio
   talk NAME talks to a conversation; talk to NAME if it is called on, off or the like. talk on starts talking where talking goes; talk off stops; talk toggle does either. talk reply talks to whoever talked last. talk mode reply makes talking go to whoever talked last, talk mode selected to the chosen conversation. talk status says whether you are talking and where talking goes.
 Everyday: list (or l) numbers the conversations; go NAME or go NUMBER chooses one, and a name can be shortened. msg TEXT writes to the chosen conversation, msg NAME: TEXT to another. nudge [NAME] gets a contact's attention, or a channel's admins'.
   play [NAME] plays missed turns; play again repeats the last; play stop stops; missed says where turns wait. solo [NAME] hears only that conversation; solo off hears them all. status available, away, busy or invisible, and a message if you like. Invisible shows you offline to your contacts; the server still knows you are connected, and members of your conversations still see you in them.
-Commands come in groups: channel, contact, history, account, server, sounds, settings. Each acts on the chosen conversation unless you name one.
+Commands come in groups: channel, contact, history, account, server, audio, sounds, settings. Each acts on the chosen conversation unless you name one.
 Channels: channel create NAME, or channel create private NAME for an invite-only one. channel join NAME or LINK. channel leave [CHANNEL].
   channel who, channel hear (who can hear, from the encryption, verified or not), channel info, channel share (a link to give out), channel invite NAME. End with in CHANNEL for another than the chosen one, as in channel who in Lobby. ch is short for channel.
-  channel mute and channel unmute; channel read on, off or default reads its messages aloud or not, whatever the app's setting. channel volume PERCENT sets how loud it plays, 0 to 200, or default; a contact's own volume counts too.
+  channel mute and channel unmute; channel read on, off or default reads its messages aloud or not, whatever the app's setting. channel volume PERCENT sets how loud it plays, 0 to 200, or default; a contact's own volume counts too. channel voice off mutes its voices; channel voice on hears them again.
   channel invitations lists invitations waiting; channel invitations join N or decline N answers one; channel invitations auto on joins those from verified contacts at once, auto off has them wait.
-Contacts: contact add ADDRESS, contact remove [NAME], contact words [NAME] shows the safety words, contact verify [NAME], contact unverify [NAME], contact accept [NAME] takes their new keys. contact requests lists who added you; contact requests accept N or decline N answers one. contact hear [NAME] says who can hear your conversation. contact mute [NAME], contact unmute [NAME], contact read on, off or default [NAME]. contact volume PERCENT [NAME] sets how loud they play, everywhere, channels too: 0 to 200, or default.
+Contacts: contact add ADDRESS, contact remove [NAME], contact words [NAME] shows the safety words, contact verify [NAME], contact unverify [NAME], contact accept [NAME] takes their new keys. contact requests lists who added you; contact requests accept N or decline N answers one. contact hear [NAME] says who can hear your conversation. contact mute [NAME], contact unmute [NAME], contact read on, off or default [NAME]. contact volume PERCENT [NAME] sets how loud they play, everywhere, channels too: 0 to 200, or default. contact voice off [NAME] mutes their voice everywhere; contact voice on hears it again.
 History: history [NAME] shows what this device kept, each item with a number. history reply N TEXT answers item N of the history last shown, and history reply last TEXT the newest message from someone else in it; the answer says which message it answers, sealed with it. history original N shows the message that item N answers. history clear [NAME], or history clear all, deletes it from this device. history keep [NAME] DAYS HOURS sets how long the server keeps a conversation's messages and voice; history keep [NAME] off keeps none.
 Account: account devices lists the devices that stay logged in as you; account forget-device N logs out number N. account password changes your password and logs out your other devices. account paste asks for a Heimdall link (not shown) and opens it. account link CODE links a new device. account recovery makes a new recovery key. account recover WORDS restores keys on an unlinked device. account startover makes new keys on an unlinked device. account changekeys shuts out every other device. account login after a disconnect. account logout forgets this computer's login and keys, after asking.
   account security shows your second factors. account totp on sets up an authenticator app; account totp confirm CODE finishes; account totp off CODE turns it off. account backup-codes CODE makes new backup codes. account passkeys lists passkeys; account passkey remove N removes one. account code CODE answers a login that asks for a code. account approve CODE logs in a browser that shows that code.
@@ -422,8 +426,9 @@ Channel admins: channel limit SECONDS, kick NAME, ban NAME, unban NAME, admin NA
 Invitations: server invite create makes a code that lets one person sign up, even when sign-ups are closed; admins may add how many people and how many days, as in server invite create 5 30. server invite list lists those waiting; server invite revoke ID withdraws one. Members may make them only if the server allows it.
 Server: server motd says the server's message of the day again; it is said by itself when you log in only if it changed.
 Server admins: server shows sign-ups and accounts. server signups closed, approval or open. server approve NAME, reject NAME, disable NAME, enable NAME. server announce TEXT tells everyone. server motd TEXT sets the message of the day; server motd off clears it. server restart 5m REASON restarts the server in five minutes, telling everyone now and as it comes closer; the reason is optional. server restart off calls it off.
+Audio: audio says the microphone and speakers in use, and whether you are deafened. audio devices lists them, numbered; audio microphone N and audio speakers N choose one, or default. audio deafen stops every voice playing, and again starts them; audio deafen on or off for one way. It holds for every Heimdall app on this computer.
 Settings: settings list shows every setting, its value and what it does. settings get NAME; settings set NAME VALUE, as in settings set display-name Sam Jones or settings set say-listeners off.
-Sounds: sounds lists the sound packs. sounds NAME uses one; sounds built-in goes back to the built-in sounds. sounds new NAME makes a pack from the built-in sounds, to change. sounds play plays them all.
+Sounds: sounds show lists each sound, numbered, on or off; sounds play N plays one, sounds off N and sounds on N turn it off and on, sounds set N FILE gives it your own file, sounds reset N the built-in one. sounds lists the sound packs. sounds NAME uses one; sounds built-in goes back to the built-in sounds. sounds new NAME makes a pack from the built-in sounds, to change. sounds play plays them all.
   settings report FILE saves a diagnostic report to that file, to attach to a bug report: the version, this computer's settings and the last two log files. Nothing is sent anywhere.
 Other: log off, normal, detailed or everything; everything is for hunting one bug, and goes back to normal when Heimdall next starts. quit, or F10.";
 
@@ -470,6 +475,7 @@ pub fn parse(line: &str, ctx: &Context) -> Input {
             let (sub, args) = split_word(rest);
             ("server", sub, args)
         }
+        "audio" => return Input::Audio(rest.to_string()),
         "settings" | "setting" | "set" => {
             return match crate::settings::parse(rest) {
                 Ok(ask) => Input::Settings(ask),
@@ -488,7 +494,7 @@ pub fn parse(line: &str, ctx: &Context) -> Input {
         (
             "contact",
             "add" | "remove" | "words" | "verify" | "unverify" | "accept" | "hear" | "mute"
-            | "unmute" | "read" | "volume",
+            | "unmute" | "read" | "volume" | "voice",
         ) => sub.as_str(),
         ("contact", "requests" | "request" | "req") => {
             return Input::ContactRequests(args.to_string());
@@ -607,6 +613,14 @@ fn command(group: &str, word: &str, rest: &str, ctx: &Context) -> Input {
             Ok(target) => Input::Engine(Command::SetMuted(target, word == "mute")),
             Err(e) => Input::Say(e),
         },
+        "voice" => {
+            let (how, name) = split_word(rest);
+            match (voice_muted(&how), chosen(name, ctx)) {
+                (Some(muted), Ok(target)) => Input::Engine(Command::SetVoiceMuted(target, muted)),
+                (None, _) => need("on or off"),
+                (_, Err(e)) => Input::Say(e),
+            }
+        }
         "volume" => {
             let (level, name) = split_word(rest);
             match (volume(&level), chosen(name, ctx)) {
@@ -1044,6 +1058,12 @@ fn channel_command(rest: &str, ctx: &Context) -> Input {
                 "mute" | "unmute" => {
                     Input::Engine(Command::SetMuted(Target::Channel(channel), sub == "mute"))
                 }
+                "voice" => match voice_muted(args) {
+                    Some(muted) => {
+                        Input::Engine(Command::SetVoiceMuted(Target::Channel(channel), muted))
+                    }
+                    None => need("on or off"),
+                },
                 "volume" => match volume(args) {
                     Some(level) => Input::Engine(Command::SetVolume(Target::Channel(channel), level)),
                     None => need(VOLUME_NEEDED),
@@ -1290,6 +1310,103 @@ pub fn invitations(
     }
 }
 
+/// voice on hears a conversation's voices; voice off mutes them.
+fn voice_muted(word: &str) -> Option<bool> {
+    match word.trim().to_lowercase().as_str() {
+        "on" | "heard" | "unmute" => Some(false),
+        "off" | "muted" | "mute" => Some(true),
+        _ => None,
+    }
+}
+
+/// The audio group: `audio` says what is in use, `audio devices` lists
+/// the microphones and speakers, `audio microphone N` and `audio speakers
+/// N` choose one (by number, name or default), `audio deafen` turns
+/// deafening on or off (or `on` and `off` for one way). `deafened` is how
+/// it stands now.
+pub fn audio(arg: &str, deafened: bool) -> Result<Command, String> {
+    let (word, rest) = split_word(arg);
+    let chosen = crate::audio_settings::get();
+    let pick = |all: Vec<String>, what: &str| -> Result<Option<String>, String> {
+        let rest = rest.trim();
+        if rest.is_empty() {
+            return Err(format!(
+                "Give the {what}'s number from audio devices, or default."
+            ));
+        }
+        if rest.eq_ignore_ascii_case("default") {
+            return Ok(None);
+        }
+        if let Some(name) = rest
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|n| all.get(n))
+        {
+            return Ok(Some(name.clone()));
+        }
+        let lower = rest.to_lowercase();
+        all.iter()
+            .find(|d| d.to_lowercase().contains(&lower))
+            .map(|d| Some(d.clone()))
+            .ok_or_else(|| {
+                format!("There is no {what} called {rest}. Type audio devices to list them.")
+            })
+    };
+    let shown = |d: &Option<String>| d.clone().unwrap_or_else(|| "the default".into());
+    match word.as_str() {
+        "" | "show" => Err(format!(
+            "Microphone: {}. Speakers: {}. {}",
+            shown(&chosen.microphone),
+            shown(&chosen.speakers),
+            if deafened {
+                "Deafened: nobody's voice plays."
+            } else {
+                "Not deafened."
+            }
+        )),
+        "devices" | "list" => {
+            let list = |all: Vec<String>| {
+                if all.is_empty() {
+                    "  none found".to_string()
+                } else {
+                    all.iter()
+                        .enumerate()
+                        .map(|(n, d)| format!("  {}: {d}", n + 1))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+            };
+            Err(format!(
+                "Microphones:\n{}\nSpeakers:\n{}\nIn use: microphone {}, speakers {}.",
+                list(crate::audio::input_devices()),
+                list(crate::audio::output_devices()),
+                shown(&chosen.microphone),
+                shown(&chosen.speakers),
+            ))
+        }
+        "microphone" | "mic" | "input" => Ok(Command::UseDevices {
+            microphone: pick(crate::audio::input_devices(), "microphone")?,
+            speakers: chosen.speakers,
+        }),
+        "speakers" | "speaker" | "output" => Ok(Command::UseDevices {
+            microphone: chosen.microphone,
+            speakers: pick(crate::audio::output_devices(), "speakers")?,
+        }),
+        "deafen" | "deaf" => match rest.trim().to_lowercase().as_str() {
+            "" => Ok(Command::SetDeafened(!deafened)),
+            "on" => Ok(Command::SetDeafened(true)),
+            "off" => Ok(Command::SetDeafened(false)),
+            _ => Err("Type audio deafen, or audio deafen on or off.".into()),
+        },
+        "undeafen" => Ok(Command::SetDeafened(false)),
+        _ => Err(
+            "Type audio, audio devices, audio microphone N, audio speakers N or audio deafen."
+                .into(),
+        ),
+    }
+}
+
 const VOLUME_NEEDED: &str = "a volume in percent, 0 to 200, or default";
 
 /// A volume as typed: 150, 150%, or default (100).
@@ -1341,6 +1458,27 @@ pub fn contact_requests(arg: &str, waiting: &[ContactRequestInfo]) -> Result<Com
 mod tests {
     use super::*;
     use heimdall_proto::Availability;
+
+    #[test]
+    fn voices_are_muted_and_audio_is_chosen() {
+        let current = Target::Channel("Lobby".into());
+        let muted = |line| match run(line, Some(&current)) {
+            Input::Engine(Command::SetVoiceMuted(t, m)) => Some((t, m)),
+            _ => None,
+        };
+        assert_eq!(muted("channel voice off"), Some((current.clone(), true)));
+        assert_eq!(muted("channel voice on"), Some((current.clone(), false)));
+        assert_eq!(
+            muted("contact voice off Sam"),
+            Some((Target::Contact("Sam@example.org".into()), true))
+        );
+        assert!(matches!(run("audio deafen", None), Input::Audio(a) if a == "deafen"));
+        assert_eq!(audio("deafen", false), Ok(Command::SetDeafened(true)));
+        assert_eq!(audio("deafen", true), Ok(Command::SetDeafened(false)));
+        assert_eq!(audio("deafen off", false), Ok(Command::SetDeafened(false)));
+        assert!(audio("microphone", false).is_err());
+        assert!(audio("loud", false).is_err());
+    }
 
     #[test]
     fn volumes_are_set_for_contacts_and_channels() {

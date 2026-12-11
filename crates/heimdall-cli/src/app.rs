@@ -211,6 +211,8 @@ pub(crate) struct State {
     pub(crate) invitations: Vec<InvitationInfo>,
     /// People who added us, waiting for an answer.
     pub(crate) contact_requests: Vec<ContactRequestInfo>,
+    /// No voices play on this computer.
+    pub(crate) deafened: bool,
     pub(crate) auto_join: bool,
     /// The user is leaving, or the program says what to do next itself:
     /// no hint to log in again.
@@ -1484,6 +1486,13 @@ fn input_loop(
                     Err(text) => out!("{}", printable(&text)),
                 }
             }
+            Input::Audio(arg) => {
+                let deafened = state.lock().deafened;
+                match commands::audio(&arg, deafened) {
+                    Ok(command) => send(&engine, command),
+                    Err(text) => out!("{}", printable(&text)),
+                }
+            }
             Input::ContactRequests(arg) => {
                 let s = state.lock();
                 match commands::contact_requests(&arg, &s.contact_requests) {
@@ -2133,6 +2142,7 @@ pub(crate) fn on_event(
             s.auto_join = auto_join;
         }
         Event::ContactRequests { waiting } => state.lock().contact_requests = waiting,
+        Event::Deafened(on) => state.lock().deafened = on,
         Event::ChannelLink {
             channel,
             link,

@@ -50,6 +50,10 @@ pub(super) struct ConversationPrefs {
     /// How loud its voices play, in percent; `None` is 100.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) volume: Option<u16>,
+    /// Its voices are not played: turns there are dropped unheard. For a
+    /// contact, their voice everywhere.
+    #[serde(default)]
+    pub(super) voice_muted: bool,
 }
 
 impl ConversationPrefs {
@@ -606,6 +610,21 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         gain
     }
 
+    /// Whether a turn is not to be heard: its conversation's voice is
+    /// muted, or in a channel the talker's, if they are a contact.
+    pub(super) fn voice_muted(&self, heard: &Target, talker: &str) -> bool {
+        if self.prefs(heard).voice_muted {
+            return true;
+        }
+        matches!(heard, Target::Channel(_))
+            && self
+                .vault
+                .contacts
+                .iter()
+                .find(|c| c.added && self.contact_address(&c.name) == talker)
+                .is_some_and(|c| self.prefs(&Target::Contact(c.name.clone())).voice_muted)
+    }
+
     /// Whether a room is muted.
     pub(super) fn muted(&self, id: &str) -> bool {
         self.rooms
@@ -628,8 +647,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         change(&mut now);
         let name = target_name(&target).to_string();
         self.say(format!(
-            "{name}: {}; messages {}; volume {}%.",
+            "{name}: {}; voice {}; messages {}; volume {}%.",
             if now.muted { "muted" } else { "not muted" },
+            if now.voice_muted { "muted" } else { "heard" },
             match now.read_aloud {
                 Some(true) => "read aloud",
                 Some(false) => "not read aloud",

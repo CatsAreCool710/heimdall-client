@@ -5,6 +5,7 @@
 //! show or speak its events.
 
 pub mod audio;
+pub mod audio_settings;
 pub mod commands;
 pub mod control;
 pub mod crash;
