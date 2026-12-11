@@ -6140,6 +6140,11 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             Command::TalkReply => self.talk_reply(false),
             Command::Select(chosen) => {
                 if self.selected != chosen {
+                    // A change, as a radio's channel knob; not the first
+                    // choice as the app starts.
+                    if self.selected.is_some() && chosen.is_some() {
+                        self.speaker.tone(Tone::ChannelChanged);
+                    }
                     self.selected = chosen;
                     self.emit_talk_targets();
                 }

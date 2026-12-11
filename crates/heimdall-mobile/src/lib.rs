@@ -374,20 +374,38 @@ pub struct SoundInfo {
     pub on: bool,
     /// The sound pack in use has its own file for it; otherwise it is built in.
     pub own: bool,
-    /// The built-in sound's notes, which its vibration is written from.
-    pub notes: Vec<SoundNote>,
+    /// How it is felt: the vibration that goes with the built-in sound of
+    /// the style in use, following what is heard.
+    pub feel: Vec<SoundPulse>,
 }
 
-/// A note of a built-in sound: its pitch in Hz (0 for a gap) and length.
+/// One pulse of a sound's vibration.
 #[derive(Debug, Clone, Copy, uniffi::Record)]
-pub struct SoundNote {
-    pub hz: f32,
-    pub ms: u32,
+pub struct SoundPulse {
+    /// When it starts, from the start of the sound.
+    pub at_ms: u32,
+    pub feel: SoundFeel,
+}
+
+/// How a pulse feels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SoundFeel {
+    /// A short, firm knock: a note.
+    Thud,
+    /// Quickly stronger: a note higher than the one before.
+    Rise,
+    /// Quickly weaker: a note lower than the one before.
+    Fall,
+    /// Slowly stronger: a long rising sweep.
+    SlowRise,
+    /// A buzz: noise, or a burst of data.
+    Spin,
 }
 
 /// Every sound, in the order they are listed to the user.
 #[uniffi::export]
 pub fn sounds() -> Vec<SoundInfo> {
+    use heimdall_core::sound_styles::{Feel, feel};
     heimdall_core::sounds::rows()
         .into_iter()
         .map(|r| SoundInfo {
@@ -395,12 +413,63 @@ pub fn sounds() -> Vec<SoundInfo> {
             about: r.tone.describe().into(),
             on: r.on,
             own: r.own,
-            notes: heimdall_core::audio::notes(r.tone)
-                .iter()
-                .map(|&(hz, ms)| SoundNote { hz, ms })
+            feel: feel(r.tone)
+                .into_iter()
+                .map(|p| SoundPulse {
+                    at_ms: p.at_ms,
+                    feel: match p.feel {
+                        Feel::Thud => SoundFeel::Thud,
+                        Feel::Rise => SoundFeel::Rise,
+                        Feel::Fall => SoundFeel::Fall,
+                        Feel::SlowRise => SoundFeel::SlowRise,
+                        Feel::Spin => SoundFeel::Spin,
+                    },
+                })
                 .collect(),
         })
         .collect()
+}
+
+/// A style of built-in sounds.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SoundStyleInfo {
+    /// How it is chosen: [`choose_sound_style`] takes it.
+    pub name: String,
+    /// Its name, for the user.
+    pub label: String,
+    /// What it sounds like, for the user.
+    pub about: String,
+}
+
+/// The styles of built-in sounds, in the order they are listed to the user.
+#[uniffi::export]
+pub fn sound_styles() -> Vec<SoundStyleInfo> {
+    heimdall_core::sound_styles::SoundStyle::ALL
+        .iter()
+        .map(|s| SoundStyleInfo {
+            name: s.name().into(),
+            label: s.label().into(),
+            about: s.describe().into(),
+        })
+        .collect()
+}
+
+/// The style of built-in sounds in use, by name.
+#[uniffi::export]
+pub fn sound_style() -> String {
+    heimdall_core::sound_styles::current().name().into()
+}
+
+/// Plays a style of built-in sounds from now on, by name, and plays its
+/// "You can talk" to hear it. Returns what went wrong, if anything.
+#[uniffi::export]
+pub fn choose_sound_style(name: String) -> Option<String> {
+    let Some(style) = heimdall_core::sound_styles::SoundStyle::named(&name) else {
+        return Some(format!("There is no sound style {name}."));
+    };
+    heimdall_core::sound_styles::choose(style)
+        .err()
+        .map(|e| format!("Could not change the sounds: {e:#}."))
 }
 
 /// The sound packs installed (folders in the data folder's `sounds`), by name.

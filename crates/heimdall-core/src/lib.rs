@@ -18,6 +18,7 @@ pub mod oauth;
 pub mod report;
 pub mod secret;
 pub mod settings;
+pub mod sound_styles;
 pub mod sounds;
 pub mod talk_latch;
 pub mod terminal;

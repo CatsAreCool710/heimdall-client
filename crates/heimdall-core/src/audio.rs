@@ -772,7 +772,8 @@ impl StreamDecoder {
 // ---------------------------------------------------------------------------
 
 /// A sound the app plays for something that happened. Each can come from
-/// a sound pack (see [`crate::sounds`]); the built-in ones are beeps.
+/// a sound pack (see [`crate::sounds`]); the built-in ones are in the
+/// chosen style (see [`crate::sound_styles`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tone {
     /// Someone else started talking.
@@ -822,11 +823,13 @@ pub enum Tone {
     Deafened,
     /// You undeafened it.
     Undeafened,
+    /// The conversation you talk to changed, as a radio's channel does.
+    ChannelChanged,
 }
 
 impl Tone {
     /// Every sound, in the order they are listed to the user.
-    pub const ALL: [Tone; 23] = [
+    pub const ALL: [Tone; 24] = [
         Tone::Granted,
         Tone::OwnEnd,
         Tone::Busy,
@@ -834,6 +837,7 @@ impl Tone {
         Tone::TimeWarning,
         Tone::Deafened,
         Tone::Undeafened,
+        Tone::ChannelChanged,
         Tone::IncomingStart,
         Tone::IncomingEnd,
         Tone::Connected,
@@ -878,6 +882,7 @@ impl Tone {
             Tone::Reaction => "reaction",
             Tone::Deafened => "deafened",
             Tone::Undeafened => "undeafened",
+            Tone::ChannelChanged => "channel_changed",
         }
     }
 
@@ -901,6 +906,7 @@ impl Tone {
             Tone::Reaction => "Someone reacts to one of your messages",
             Tone::Deafened => "You deafen this device",
             Tone::Undeafened => "You undeafen it",
+            Tone::ChannelChanged => "You choose another conversation to talk to",
             Tone::KeysChanged => "A contact's keys changed",
             Tone::Message => "A text message comes",
             Tone::MessageSent => "Your text message is sent",
@@ -1289,9 +1295,9 @@ where
     Ok(stream)
 }
 
-/// A built-in sound's notes: (frequency in Hz, length in ms), with
-/// frequency 0 meaning a gap. A phone writes its vibration from them, so
-/// what is felt follows what is heard.
+/// A classic sound's notes: (frequency in Hz, length in ms), with
+/// frequency 0 meaning a gap. Its vibration is made from them, so what is
+/// felt follows what is heard (see [`crate::sound_styles::feel`]).
 pub fn notes(tone: Tone) -> &'static [(f32, u32)] {
     match tone {
         Tone::IncomingStart => &[(880.0, 50), (1320.0, 70)],
@@ -1343,6 +1349,8 @@ pub fn notes(tone: Tone) -> &'static [(f32, u32)] {
         // Down for quiet, up for sound again.
         Tone::Deafened => &[(659.3, 60), (0.0, 20), (440.0, 100)],
         Tone::Undeafened => &[(440.0, 60), (0.0, 20), (659.3, 100)],
+        // A short high tick, as a channel knob.
+        Tone::ChannelChanged => &[(2093.0, 25)],
         // The invitation's notes, coming back down.
         Tone::ContactRequest => &[
             (1318.5, 60),
@@ -1367,7 +1375,7 @@ pub fn notes(tone: Tone) -> &'static [(f32, u32)] {
     }
 }
 
-/// Builds a tone from its [`notes`].
+/// Builds a classic sound from its [`notes`].
 pub(crate) fn make_tone(tone: Tone, rate: u32) -> Vec<f32> {
     let mut out = Vec::new();
     for &(freq, ms) in notes(tone) {

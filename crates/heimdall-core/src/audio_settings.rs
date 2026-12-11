@@ -226,6 +226,12 @@ pub struct AudioSettings {
     /// 46, for slow or costly connections, a little later and less clear.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub low_data: bool,
+    /// The built-in sounds' style, by [`SoundStyle::name`]; empty, or one
+    /// this version does not know, for the default.
+    ///
+    /// [`SoundStyle::name`]: crate::sound_styles::SoundStyle::name
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sound_style: String,
 }
 
 impl Default for AudioSettings {
@@ -243,6 +249,7 @@ impl Default for AudioSettings {
             away_minutes: DEFAULT_AWAY_MINUTES,
             sync_volumes: true,
             low_data: false,
+            sound_style: String::new(),
         }
     }
 }

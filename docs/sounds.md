@@ -1,6 +1,29 @@
 # Sounds and sound packs
 
-Every sound the apps play can be changed with a sound pack.
+The built-in sounds come in several styles, and every sound can be changed
+with a sound pack.
+
+## Styles
+
+| Style | What it sounds like |
+|-------|---------------------|
+| Dispatch radio (the default) | A business radio: a quick high talk permit, a low bonk when someone else is talking, and a data burst as someone starts |
+| Handheld radio | A walkie-talkie: a chirp to talk, a roger beep as you let go, and a squelch tail as others stop |
+| Digital radio | A digital radio: short chirps, and a warbled squawk as others start and stop |
+| Soft | Gentle plucks and tones, with no radio sounds |
+| Classic beeps | Plain beeps, as Heimdall first had |
+
+The radio styles have their own sounds for talking and changing
+conversations, and use Soft's for the rest: messages, contacts and the like.
+On a phone, each sound's vibration follows it, and no two sounds of a style
+feel alike. A pack changes sounds over the style: a sound it has no file for
+plays the style's.
+
+In the terminal clients, `sounds style` lists the styles and `sounds style
+NAME` chooses one (by name or the start of it: `sounds style hand`). The
+choice is kept for every Heimdall app on this computer.
+
+The sounds are made by `tools/sounds/render_sounds.py`; none is a recording.
 
 ## Where packs go
 
@@ -28,7 +51,7 @@ replace the files you want:
 - desktop app: Settings, Sounds, New pack (see [the desktop
   app](desktop-app.md#the-sounds-page)).
 
-This writes the built-in sounds as WAV files, with a README listing them.
+This writes the built-in sounds of the style in use as WAV files, with a README listing them.
 Change sounds one at a time with `sounds set N FILE` or the desktop app's
 Change button, or replace the files yourself and choose the pack again to
 reload it.
@@ -42,6 +65,8 @@ In the terminal clients:
 | Command | What it does |
 |---------|--------------|
 | `sounds` | Lists the packs. |
+| `sounds style` | Lists the styles of built-in sounds. |
+| `sounds style NAME` | Uses a style. |
 | `sounds NAME` | Uses a pack. |
 | `sounds built-in` | Goes back to the built-in sounds. |
 | `sounds new NAME` | Makes a pack from the built-in sounds. |
@@ -73,6 +98,7 @@ sounds of others' turns starting and ending from playing.
 | `time_warning` | Five seconds of your turn are left |
 | `deafened` | You deafen this device |
 | `undeafened` | You undeafen it |
+| `channel_changed` | You choose another conversation to talk to |
 | `incoming_start` | Someone starts talking |
 | `incoming_end` | Someone stops talking |
 | `connected` | Logged in |

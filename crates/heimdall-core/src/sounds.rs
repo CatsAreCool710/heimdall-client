@@ -25,7 +25,8 @@ use symphonia::core::formats::{FormatOptions, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 
-use crate::audio::{Tone, make_tone};
+use crate::audio::Tone;
+use crate::sound_styles::SoundStyle;
 
 /// The kinds of file a pack may hold, by extension.
 pub const EXTENSIONS: [&str; 4] = ["wav", "ogg", "flac", "mp3"];
@@ -197,12 +198,13 @@ pub fn restore() -> Vec<String> {
 /// Says what a pack choice did, for the user.
 pub fn chosen_text(name: Option<&str>, problems: &[String]) -> String {
     let mut text = match name {
-        None => "Sounds: built in.".to_string(),
+        None => format!("Sounds: {}.", crate::sound_styles::current().label()),
         Some(name) => {
             let own = PACK.read().as_ref().map_or(0, |p| p.len());
             format!(
-                "Sounds: {name}, with {own} of its own out of {}; the rest are built in.",
-                Tone::ALL.len()
+                "Sounds: {name}, with {own} of its own out of {}; the rest are {}.",
+                Tone::ALL.len(),
+                crate::sound_styles::current().label()
             )
         }
     };
@@ -212,8 +214,9 @@ pub fn chosen_text(name: Option<&str>, problems: &[String]) -> String {
     text
 }
 
-/// The `sounds` command of a text client: `sounds` lists the packs,
-/// `sounds NAME` or `sounds built-in` chooses one, `sounds new NAME` makes
+/// The `sounds` command of a text client: `sounds` lists the packs and
+/// styles, `sounds style NAME` chooses a style of built-in sounds,
+/// `sounds NAME` or `sounds built-in` chooses a pack, `sounds new NAME` makes
 /// a pack from the built-in sounds, `sounds play` plays them all.
 /// `sounds show` lists each sound; `sounds play N`, `on N`, `off N`,
 /// `set N FILE` and `reset N` act on one; `sounds volume [PERCENT]` says
@@ -226,19 +229,43 @@ pub fn command(arg: &str) -> String {
     };
     let packs = packs();
     match word.as_str() {
+        "style" | "styles" if rest.is_empty() => {
+            let now = crate::sound_styles::current();
+            let all: Vec<String> = SoundStyle::ALL
+                .iter()
+                .map(|s| format!("{}: {}.", s.label(), s.describe()))
+                .collect();
+            format!(
+                "The built-in sounds are {}. sounds style NAME changes them. The styles:\n{}",
+                now.label(),
+                all.join("\n")
+            )
+        }
+        "style" => match SoundStyle::named(rest) {
+            Some(style) => match crate::sound_styles::choose(style) {
+                Ok(()) => format!("The built-in sounds are {} now.", style.label()),
+                Err(e) => format!("Could not change them: {e:#}."),
+            },
+            None => format!("There is no sound style {rest}. Type sounds style to list them."),
+        },
         "" | "list" => {
-            let current = current().unwrap_or_else(|| "built in".into());
+            let style = crate::sound_styles::current().label();
+            let current = current().map_or_else(
+                || style.to_string(),
+                |p| format!("{p}, and {style} for the rest"),
+            );
             let folder = sounds_dir()
                 .map(|d| format!(" Packs are folders in {}.", d.display()))
                 .unwrap_or_default();
             let volume = crate::audio_settings::get().sounds_volume;
+            let styles = " sounds style lists the styles of built-in sounds.";
             if packs.is_empty() {
                 format!(
-                    "Sounds: {current}, volume {volume}%. There are no sound packs yet: sounds new NAME makes one from the built-in sounds.{folder}"
+                    "Sounds: {current}, volume {volume}%.{styles} There are no sound packs yet: sounds new NAME makes one from the built-in sounds.{folder}"
                 )
             } else {
                 format!(
-                    "Sounds: {current}, volume {volume}%. Packs: {}.{folder}",
+                    "Sounds: {current}, volume {volume}%.{styles} Packs: {}.{folder}",
                     packs.join(", ")
                 )
             }
@@ -369,7 +396,7 @@ pub(crate) fn samples(tone: Tone, rate: u32) -> Vec<f32> {
     let pack = PACK.read().clone();
     match pack.as_ref().and_then(|p| p.clips.get(&tone)) {
         Some(clip) => crate::audio::resample_all(clip.rate, rate, &clip.samples),
-        None => make_tone(tone, rate),
+        None => crate::sound_styles::samples(tone, rate),
     }
 }
 
@@ -408,7 +435,7 @@ pub fn write_default_pack_to(dir: &Path) -> anyhow::Result<()> {
         let path = dir.join(format!("{}.wav", tone.name()));
         let mut w = hound::WavWriter::create(&path, spec)
             .with_context(|| format!("writing {}", path.display()))?;
-        for s in make_tone(tone, DEFAULT_RATE) {
+        for s in crate::sound_styles::samples(tone, DEFAULT_RATE) {
             w.write_sample((s.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16)?;
         }
         w.finalize()?;
@@ -582,7 +609,22 @@ fn decode(path: &Path) -> anyhow::Result<Clip> {
     if let Some(ext) = path.extension() {
         hint.with_extension(&ext.to_string_lossy());
     }
-    let stream = MediaSourceStream::new(Box::new(file), Default::default());
+    decode_from(Box::new(file), hint)
+}
+
+/// Decodes a built-in sound, as OGG Vorbis: its rate and mono samples.
+pub(crate) fn decode_built_in(bytes: &'static [u8]) -> anyhow::Result<(u32, Vec<f32>)> {
+    let mut hint = Hint::new();
+    hint.with_extension("ogg");
+    let clip = decode_from(Box::new(std::io::Cursor::new(bytes)), hint)?;
+    Ok((clip.rate, clip.samples))
+}
+
+fn decode_from(
+    source: Box<dyn symphonia::core::io::MediaSource>,
+    hint: Hint,
+) -> anyhow::Result<Clip> {
+    let stream = MediaSourceStream::new(source, Default::default());
     let mut format = symphonia::default::get_probe()
         .probe(
             &hint,
@@ -663,7 +705,7 @@ mod tests {
         assert_eq!(pack.len(), Tone::ALL.len());
         assert_eq!(pack.name(), "Mine");
         let clip = &pack.clips[&Tone::Busy];
-        let built_in = make_tone(Tone::Busy, DEFAULT_RATE);
+        let built_in = crate::sound_styles::samples(Tone::Busy, DEFAULT_RATE);
         assert_eq!(clip.rate, DEFAULT_RATE);
         assert_eq!(clip.samples.len(), built_in.len());
         let worst = clip
