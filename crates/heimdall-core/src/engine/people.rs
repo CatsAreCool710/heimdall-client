@@ -88,6 +88,9 @@ pub struct Hearer {
     pub display_name: Option<String>,
     /// How many of their devices are in the group.
     pub devices: u32,
+    /// Their profile says the account is a bot.
+    #[serde(default)]
+    pub bot: bool,
     /// A contact you verified, with the keys you verified.
     pub verified: bool,
     /// Online here right now, as their devices said.
@@ -102,6 +105,9 @@ impl Hearer {
             Some(name) => format!("{name} ({})", self.address),
             None => self.address.clone(),
         };
+        if self.bot {
+            text.push_str(", bot");
+        }
         text.push_str(&match self.devices {
             1 => ", 1 device".to_string(),
             n => format!(", {n} devices"),
@@ -215,6 +221,11 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         (!name.is_empty()).then_some(name)
     }
 
+    /// Whether the server's admins marked someone's account as a bot.
+    pub(super) fn is_bot(&self, address: &str) -> bool {
+        self.bots.contains(address)
+    }
+
     /// The status message someone's profile gives, made safe to show.
     /// None while a newer profile than the one opened is being fetched:
     /// the old message may be one they took away while offline.
@@ -319,6 +330,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             self.own_shown = Some(name.clone());
             self.emit(Event::OwnProfile { display_name: name });
         }
+
         let Some(share) = self.own_share() else {
             return Vec::new();
         };
@@ -365,6 +377,42 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             v.profile.display_name = name.clone();
             bump(v);
         })
+    }
+
+    /// Asks the server's admins to mark the account as a bot, saying
+    /// what it does (`Some`), or takes the mark or the request away
+    /// (`None`): for programs built on the engine, such as bridges and
+    /// voice models.
+    pub(super) fn ask_bot(&mut self, about: Option<String>) -> Vec<Out> {
+        let about = about.map(|a| a.trim().to_string());
+        if about.as_ref().is_some_and(|a| a.is_empty()) {
+            self.say("Say what the bot does and who runs it, for the server's admins.");
+            return Vec::new();
+        }
+        vec![super::account(ClientMessage::BotRequest {
+            bot: about.is_some(),
+            about: about.unwrap_or_default(),
+        })]
+    }
+
+    /// Where the account stands as a bot, from the server.
+    pub(super) fn bot_state(&mut self, bot: bool, pending: bool) {
+        let now = (bot, pending);
+        if self.own_bot == Some(now) {
+            return;
+        }
+        let first = self.own_bot.is_none();
+        self.own_bot = Some(now);
+        if !first || bot || pending {
+            self.say(match now {
+                (true, _) => "This account is marked as a bot: people see that it is a program.",
+                (false, true) => {
+                    "Asked to be marked as a bot. It shows once a server admin approves it."
+                }
+                (false, false) => "This account is not marked as a bot.",
+            });
+        }
+        self.emit(Event::OwnBot { bot, pending });
     }
 
     /// A contact is gone: a new profile key, so they cannot read what the
@@ -477,6 +525,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     .iter()
                     .any(|c| c.verified && self.contact_address(&c.name) == l.address),
                 online: here.contains(&l.address),
+                bot: self.is_bot(&l.address),
                 devices: l.devices,
                 address: l.address,
             })

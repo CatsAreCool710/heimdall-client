@@ -2896,3 +2896,53 @@ async fn asked_to_keep_trying_a_first_connection_waits_for_the_server() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bot_shows_as_one_once_an_admin_approves_it() {
+    let server = start_server().await;
+    let mut root = Client::logged_in(&server, "Root").await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("kim.db");
+    let mut kim = Client::with_keys(&server, "Kim", &store).await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    befriend(&mut kim, &mut sam).await;
+
+    // Sam's program asks, saying what it does; Root reads that.
+    sam.send(Command::AskBot(Some(
+        "A bridge to the weather radio.".into(),
+    )));
+    sam.wait(|e| {
+        *e == Event::OwnBot {
+            bot: false,
+            pending: true,
+        }
+    })
+    .await;
+    root.wait(|e| {
+        matches!(e, Event::Admin { bots, .. }
+            if bots.iter().any(|b| b.name == "Sam" && b.about == "A bridge to the weather radio."))
+    })
+    .await;
+    root.send(Command::Send(ClientMessage::Admin(
+        heimdall_proto::AdminRequest::ApproveBot { name: "Sam".into() },
+    )));
+    sam.wait(|e| {
+        *e == Event::OwnBot {
+            bot: true,
+            pending: false,
+        }
+    })
+    .await;
+
+    // Kim's lists say so when Kim next looks Sam up: here, logging in.
+    drop(kim);
+    let mut kim = Client::with_keys(&server, "Kim", &store).await;
+    kim.wait_lists(|_, contacts| contacts.iter().any(|c| c.name == "Sam" && c.bot))
+        .await;
+    kim.send(Command::WhoCanHear(Target::Contact("Sam".into())));
+    kim.wait(|e| {
+        matches!(e, Event::Audience { hearers, .. }
+            if hearers.iter().any(|h| h.bot && h.line().contains(", bot")))
+    })
+    .await;
+}

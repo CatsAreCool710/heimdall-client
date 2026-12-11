@@ -237,6 +237,7 @@ pub(crate) struct State {
     pub(crate) shown: Vec<heimdall_core::history::HistoryItem>,
     /// The account's own display name and status, as the engine last said.
     pub(crate) display_name: String,
+
     pub(crate) status: heimdall_proto::Status,
     /// Talking as the engine last told it, for `talk status`.
     pub(crate) talk: commands::TalkState,
@@ -2043,6 +2044,8 @@ pub(crate) fn on_event(
             say(format!("Your status: {}.", describe_status(&status)));
         }
         Event::OwnProfile { display_name } => state.lock().display_name = display_name,
+        // Set by programs that use the engine, not here.
+        Event::OwnBot { .. } => {}
         Event::Audience {
             conversation,
             hearers,
@@ -2066,6 +2069,7 @@ pub(crate) fn on_event(
             signups,
             pending,
             accounts,
+            bots,
         } => {
             let mut s = state.lock();
             let show = std::mem::take(&mut s.show_admin);
@@ -2082,6 +2086,11 @@ pub(crate) fn on_event(
                     ));
                 }
             }
+            for b in &bots {
+                if s.pending_seen.insert(format!("bot {}", b.name)) && !show {
+                    say(heimdall_core::commands::bot_request_line(b));
+                }
+            }
             drop(s);
             if show {
                 say(format!("Sign-ups: {}.", signups.as_str()));
@@ -2096,24 +2105,10 @@ pub(crate) fn on_event(
                     };
                     say(format!("Waiting: {}{note}.", p.name));
                 }
-                let names: Vec<String> = accounts
-                    .iter()
-                    .map(|a| {
-                        let mut n = a.name.clone();
-                        if a.admin {
-                            n.push_str(" (admin)");
-                        }
-                        if a.disabled {
-                            n.push_str(" (disabled)");
-                        }
-                        n
-                    })
-                    .collect();
-                let count = match names.len() {
-                    1 => "1 account".to_string(),
-                    n => format!("{n} accounts"),
-                };
-                say(format!("{count}: {}.", names.join(", ")));
+                for b in &bots {
+                    say(heimdall_core::commands::bot_request_line(b));
+                }
+                say(heimdall_core::commands::accounts_line(&accounts));
             }
         }
         Event::Lists { channels, contacts } => {

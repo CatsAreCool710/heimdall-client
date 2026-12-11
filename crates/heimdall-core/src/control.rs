@@ -114,6 +114,7 @@ pub fn allowed(command: &Command) -> bool {
             | Command::HistoryLimits(_)
             | Command::SetStatus(_)
             | Command::SetDisplayName(_)
+            | Command::AskBot(_)
             | Command::WhoCanHear(_)
             | Command::SayListeners(_)
             | Command::Log(_)
@@ -380,6 +381,7 @@ impl State {
             }
             Event::OwnStatus(_) => "1 status",
             Event::OwnProfile { .. } => "1 profile",
+            Event::OwnBot { .. } => "1 bot",
             Event::AdminChanged(_) | Event::Admin { .. } => "2 admin",
             Event::Lists { .. } => "3 lists",
             Event::Invitations { .. } => "4 invitations",

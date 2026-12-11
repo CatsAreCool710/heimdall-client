@@ -34,7 +34,7 @@ mod talk_key;
 mod tray;
 
 use heimdall_proto::{
-    AccountInfo, AdminRequest, Availability, ChannelInfo, ClientMessage, ContactInfo,
+    AccountInfo, AdminRequest, Availability, ChannelInfo, ClientMessage, ContactInfo, PendingBot,
     PendingSignup, Retention, SignupMode, Status, Target, is_echo,
 };
 use scripting::ControlChange;
@@ -125,6 +125,7 @@ const ID_ADMIN_RESTART: i32 = 1088;
 const ID_DEAFEN: i32 = 1089;
 const ID_MUTE_VOICE: i32 = 1090;
 const ID_PIN: i32 = 1091;
+const ID_ADMIN_BOTS: i32 = 1092;
 
 /// The space between controls, in device-independent pixels.
 const GAP: i32 = 8;
@@ -344,6 +345,7 @@ impl Item {
                     Some(shown) => format!("{shown} ({address})"),
                     None => address.clone(),
                 };
+                let name = if c.bot { format!("{name}, bot") } else { name };
                 format!(
                     "{name}: contact, {state}{verified}{muted}{}{}{strangers}",
                     if c.voice_muted { ", voice muted" } else { "" },
@@ -360,6 +362,7 @@ struct AdminView {
     signups: SignupMode,
     pending: Vec<PendingSignup>,
     accounts: Vec<AccountInfo>,
+    bots: Vec<PendingBot>,
 }
 
 #[derive(Clone, Copy)]
@@ -1422,6 +1425,8 @@ impl App {
                 self.say(&text);
             }
             Event::OwnProfile { display_name } => self.display_name = display_name,
+            // Set by programs that use the engine, not here.
+            Event::OwnBot { .. } => {}
             Event::Audience {
                 conversation,
                 hearers,
@@ -1435,11 +1440,13 @@ impl App {
                 signups,
                 pending,
                 accounts,
+                bots,
             } => {
                 self.admin = Some(AdminView {
                     signups,
                     pending,
                     accounts,
+                    bots,
                 });
             }
             Event::Lists { channels, contacts } => {
@@ -2059,7 +2066,7 @@ fn choose(
 /// server answers with the new state and a line saying what happened.
 fn admin_action(app: &Shared, id: i32) {
     let frame = app.borrow().w.frame;
-    let Some((signups, pending, accounts, me)) = app.borrow().admin.as_ref().map(|a| {
+    let Some((signups, pending, accounts, bots, me)) = app.borrow().admin.as_ref().map(|a| {
         let name = app
             .borrow()
             .address
@@ -2067,7 +2074,13 @@ fn admin_action(app: &Shared, id: i32) {
             .next()
             .unwrap_or_default()
             .to_string();
-        (a.signups, a.pending.clone(), a.accounts.clone(), name)
+        (
+            a.signups,
+            a.pending.clone(),
+            a.accounts.clone(),
+            a.bots.clone(),
+            name,
+        )
     }) else {
         return;
     };
@@ -2121,6 +2134,48 @@ fn admin_action(app: &Shared, id: i32) {
                 _ => {}
             }
         }
+        ID_ADMIN_BOTS => {
+            if bots.is_empty() {
+                app.borrow_mut().say("No bots are waiting for approval.");
+                return;
+            }
+            let rows: Vec<String> = bots
+                .iter()
+                .map(|b| format!("{}: {}", b.name, b.about))
+                .collect();
+            let Some(i) = choose(
+                &frame,
+                "Accounts asking to be marked as bots, with what each says it does:",
+                "Bot requests",
+                &rows,
+                0,
+            ) else {
+                return;
+            };
+            let name = bots[i].name.clone();
+            let actions = [
+                format!("Approve {name} as a bot"),
+                format!("Turn {name} down"),
+            ];
+            match choose(
+                &frame,
+                &format!(
+                    "{name} says: {}\n\nWhat to do with this request?",
+                    bots[i].about
+                ),
+                "Bot request",
+                &actions,
+                0,
+            ) {
+                Some(0) => app
+                    .borrow()
+                    .send_msg(ClientMessage::Admin(AdminRequest::ApproveBot { name })),
+                Some(1) => app
+                    .borrow()
+                    .send_msg(ClientMessage::Admin(AdminRequest::RejectBot { name })),
+                _ => {}
+            }
+        }
         ID_ADMIN_MODE => {
             let modes = [SignupMode::Closed, SignupMode::Approval, SignupMode::Open];
             let rows = vec![
@@ -2146,6 +2201,9 @@ fn admin_action(app: &Shared, id: i32) {
                     if a.admin {
                         row += ", admin";
                     }
+                    if a.bot {
+                        row += ", bot";
+                    }
                     if a.disabled {
                         row += ", disabled";
                     }
@@ -2157,6 +2215,17 @@ fn admin_action(app: &Shared, id: i32) {
             };
             let account = &accounts[i];
             let name = account.name.clone();
+            if account.bot
+                && confirm(
+                    &frame,
+                    &format!("{name} is marked as a bot. Take the mark off?"),
+                    "Bot",
+                )
+            {
+                app.borrow()
+                    .send_msg(ClientMessage::Admin(AdminRequest::RejectBot { name }));
+                return;
+            }
             if name.eq_ignore_ascii_case(&me) {
                 app.borrow_mut().say("You cannot disable your own account.");
             } else if account.disabled {
@@ -2669,7 +2738,7 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
                 .build()
                 .show_modal();
         }
-        ID_ADMIN_SIGNUPS | ID_ADMIN_MODE | ID_ADMIN_ACCOUNTS | ID_ADMIN_PAGE => {
+        ID_ADMIN_SIGNUPS | ID_ADMIN_MODE | ID_ADMIN_ACCOUNTS | ID_ADMIN_BOTS | ID_ADMIN_PAGE => {
             admin_action(app, id)
         }
         ID_ADMIN_ANNOUNCE => {
@@ -3909,6 +3978,16 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
                 ID_ADMIN_MODE,
                 "Who may &sign up...",
                 "Close sign-ups, require approval, or open them",
+            )
+            .append_item(
+                ID_SERVER_INVITE,
+                "&Invite someone to this server...",
+                "A link that lets someone sign up, even when sign-ups are closed",
+            )
+            .append_item(
+                ID_ADMIN_BOTS,
+                "&Bot requests...",
+                "Read what each bot does, and approve it or turn it down",
             )
             .append_item(
                 ID_ADMIN_ACCOUNTS,

@@ -79,6 +79,7 @@ impl Item {
                     Some(shown) => format!("{shown} ({address})"),
                     None => address.clone(),
                 };
+                let name = if c.bot { format!("{name}, bot") } else { name };
                 format!(
                     "{name}: contact, {state}{verified}{muted}{}{}{strangers}",
                     if c.voice_muted { ", voice muted" } else { "" },
@@ -255,6 +256,43 @@ fn history_item(sub: &str, args: &str) -> Input {
                 .into(),
         ),
     }
+}
+
+/// What the terminal clients say of a new request to be marked as a bot.
+pub fn bot_request_line(b: &heimdall_proto::PendingBot) -> String {
+    format!(
+        "{} asks to be marked as a bot. What it does: {}. Type server approve-bot {} or server reject-bot {}.",
+        b.name,
+        b.about.trim_end_matches('.'),
+        b.name,
+        b.name
+    )
+}
+
+/// The admin's account list in the terminal clients: "3 accounts: Bo,
+/// Kim (admin), Sam (bot)".
+pub fn accounts_line(accounts: &[heimdall_proto::AccountInfo]) -> String {
+    let names: Vec<String> = accounts
+        .iter()
+        .map(|a| {
+            let mut n = a.name.clone();
+            for (on, word) in [
+                (a.admin, " (admin)"),
+                (a.bot, " (bot)"),
+                (a.disabled, " (disabled)"),
+            ] {
+                if on {
+                    n.push_str(word);
+                }
+            }
+            n
+        })
+        .collect();
+    let count = match names.len() {
+        1 => "1 account".to_string(),
+        n => format!("{n} accounts"),
+    };
+    format!("{count}: {}.", names.join(", "))
 }
 
 /// How the history is listed in the terminal clients: each item with its
@@ -516,8 +554,8 @@ pub fn parse(line: &str, ctx: &Context) -> Input {
         ("server", "" | "show" | "info") => "admin",
         (
             "server",
-            "signups" | "approve" | "reject" | "disable" | "enable" | "announce" | "motd"
-            | "restart",
+            "signups" | "approve" | "reject" | "approve-bot" | "reject-bot" | "disable" | "enable"
+            | "announce" | "motd" | "restart",
         ) => sub.as_str(),
         (_, "") => {
             return Input::Say(format!(
@@ -760,16 +798,22 @@ fn command(group: &str, word: &str, rest: &str, ctx: &Context) -> Input {
             Some(mode) => admin(AdminRequest::SetSignups { mode }),
             None => need("closed, approval or open"),
         },
-        "approve" | "reject" | "disable" | "enable" if !rest.is_empty() => {
+        "approve" | "reject" | "approve-bot" | "reject-bot" | "disable" | "enable"
+            if !rest.is_empty() =>
+        {
             let name = rest.to_string();
             admin(match word {
                 "approve" => AdminRequest::Approve { name },
                 "reject" => AdminRequest::Reject { name },
+                "approve-bot" => AdminRequest::ApproveBot { name },
+                "reject-bot" => AdminRequest::RejectBot { name },
                 "disable" => AdminRequest::Disable { name },
                 _ => AdminRequest::Enable { name },
             })
         }
-        "approve" | "reject" | "disable" | "enable" => need("the account's name"),
+        "approve" | "reject" | "approve-bot" | "reject-bot" | "disable" | "enable" => {
+            need("the account's name")
+        }
         "log" => {
             use crate::logs::Level;
             match rest.to_lowercase().as_str() {

@@ -301,6 +301,7 @@ For server admins:
 | `server` | Shows the sign-up setting, waiting requests and accounts. |
 | `server signups closed`, `approval` or `open` | Sets who may sign up. |
 | `server approve NAME`, `server reject NAME` | Answers a sign-up request. |
+| `server approve-bot NAME`, `server reject-bot NAME` | Answers a request to be marked as a bot, after reading what the bot does; `reject-bot` also takes a bot's mark away. |
 | `server disable NAME`, `server enable NAME` | Disables or enables an account. |
 | `server announce TEXT` | Tells everyone. |
 | `server motd TEXT`, `server motd off` | Sets or clears the message of the day. |

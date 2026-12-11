@@ -266,12 +266,6 @@ pub(crate) fn account_dialog(app: &Shared) {
         "Otherwise every invitation waits in Conversations, Invitations, for you to join or decline it.",
     );
     paged.command(1, "Invitations &waiting...", app, crate::ID_INVITATIONS);
-    paged.command(
-        1,
-        "&Invite someone to this server...",
-        app,
-        crate::ID_SERVER_INVITE,
-    );
 
     paged.command(2, "Change pass&word...", app, crate::ID_CHANGE_PASSWORD);
     paged.command(

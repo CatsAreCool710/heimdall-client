@@ -1891,6 +1891,8 @@ impl Model {
                 self.own_status = Some(status);
             }
             Event::OwnProfile { display_name } => self.settings.display_name = display_name,
+            // Set by programs that use the engine, not here.
+            Event::OwnBot { .. } => {}
             Event::Audience {
                 conversation,
                 hearers,
@@ -1913,6 +1915,7 @@ impl Model {
                 signups,
                 pending,
                 accounts,
+                bots,
             } => {
                 let show = std::mem::take(&mut self.show_admin);
                 for p in &pending {
@@ -1928,6 +1931,11 @@ impl Model {
                         ));
                     }
                 }
+                for b in &bots {
+                    if self.pending_seen.insert(format!("bot {}", b.name)) && !show {
+                        self.say(heimdall_core::commands::bot_request_line(b));
+                    }
+                }
                 if show {
                     self.say(format!("Sign-ups: {}.", signups.as_str()));
                     if pending.is_empty() {
@@ -1941,24 +1949,10 @@ impl Model {
                         };
                         self.say(format!("Waiting: {}{note}.", p.name));
                     }
-                    let names: Vec<String> = accounts
-                        .iter()
-                        .map(|a| {
-                            let mut n = a.name.clone();
-                            if a.admin {
-                                n.push_str(" (admin)");
-                            }
-                            if a.disabled {
-                                n.push_str(" (disabled)");
-                            }
-                            n
-                        })
-                        .collect();
-                    let count = match names.len() {
-                        1 => "1 account".to_string(),
-                        n => format!("{n} accounts"),
-                    };
-                    self.say(format!("{count}: {}.", names.join(", ")));
+                    for b in &bots {
+                        self.say(heimdall_core::commands::bot_request_line(b));
+                    }
+                    self.say(heimdall_core::commands::accounts_line(&accounts));
                 }
             }
             Event::Lists { channels, contacts } => self.lists(channels, contacts),

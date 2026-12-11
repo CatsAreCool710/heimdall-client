@@ -118,6 +118,22 @@ back:
 A turn a script starts shows in the app too, and the app says so. In the
 desktop app, Ctrl+T stops it.
 
+## Bots
+
+A program built on Heimdall, such as a bridge to another service, a voice
+model or an agent, asks to have its account marked as a bot, saying what
+it does and who runs it:
+
+```json
+{"AskBot":"A bridge to the weather radio, run by Kim."}
+```
+
+The request waits for a server admin, who reads that and approves it or
+turns it down. Once approved, people see ", bot" after the account's name
+in their lists and in who can hear. `{"AskBot":null}` takes the mark, or
+the request, away. The apps people use offer no way to ask: it is for
+programs, so people know when they are talking to one.
+
 ## From a shell on Linux
 
 `heimdall-cli` one-shot commands work through the socket, whichever

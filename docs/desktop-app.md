@@ -365,7 +365,9 @@ Only the server's admins have this menu.
 |------|--------------|
 | Sign-up requests... | Approve or turn away people asking for an account. |
 | Who may sign up... | Close sign-ups, require approval, or open them. |
-| Accounts... | Disable or enable accounts. |
+| Invite someone to this server... | Makes an invitation link that lets someone sign up, even when sign-ups are closed. The link and the code are shown once, each in a read-only box with a Copy button; the invitations still waiting are listed below, to withdraw one. |
+| Bot requests... | Lists accounts asking to be marked as bots, with what each says it does and who runs it; approve one, or turn it down. |
+| Accounts... | Disable or enable accounts, or take a bot's mark off. |
 | Send an announcement... | A message to everyone on the server. |
 | Message of the day... | A message everyone sees when they next log in, and again only when it changes. |
 | Plan a restart... | Restarts the server later: asks how long (5m, 1h30m, 90s) and, optionally, why. Everyone hears it now, ten minutes, one minute and ten seconds before. Type off to call off a planned restart. |
@@ -399,7 +401,7 @@ larger by dragging its edge; the controls grow with it.
 | Category | What is in it |
 |----------|---------------|
 | Profile | Display name; status; status message. People see your display name with your address after it. Both are sealed so the server cannot read them. |
-| Invitations | "Join invitations from verified contacts at once"; Invitations waiting; Invite someone to this server. |
+| Invitations | "Join invitations from verified contacts at once"; Invitations waiting. |
 | Security | Change password; Authenticator app, backup codes and passkeys; Open my account page (if the server has web pages). |
 | Keys and devices | Devices; Link a device; Make a new recovery key; Change keys and unlink other devices; Start over with new keys. |
 | Lists | Sort the conversation lists, on every device: in the order added, by name, online first, or most recent first. Pinned conversations come first. |
@@ -420,10 +422,6 @@ the dialog open at that box.
 - **Devices** lists the devices and browsers that stay logged in as you,
   with this one marked. Forget device logs the selected one out, after
   asking.
-- **Invite someone to this server** makes an invitation to create an
-  account. The link and the code are shown once, each in a read-only box
-  with a Copy button; the invitations still waiting are listed below, to
-  withdraw one.
 
 [Keys and devices](keys-and-devices.md) explains the recovery key,
 linking, changing keys and starting over.

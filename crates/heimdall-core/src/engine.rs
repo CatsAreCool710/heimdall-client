@@ -26,9 +26,9 @@ use heimdall_e2ee::{
 use heimdall_proto::{
     AccountInfo, AudioDown, AudioUp, Availability, ChannelInfo, ClientMessage, ContactInfo,
     DEFAULT_PORT, DeviceCert, DeviceInfo, ECHO, IdentityInfo, InboxItem, InviteInfo,
-    MAX_STATUS_MESSAGE, PROTOCOL_VERSION, PendingSignup, Retention, RoomCommit, RoomEvent,
-    RoomRequest, SecurityEvent, ServerMessage, SignupMode, SortOrder, Status, Target, address_key,
-    is_echo, same_address, user_key,
+    MAX_STATUS_MESSAGE, PROTOCOL_VERSION, PendingBot, PendingSignup, Retention, RoomCommit,
+    RoomEvent, RoomRequest, SecurityEvent, ServerMessage, SignupMode, SortOrder, Status, Target,
+    address_key, is_echo, same_address, user_key,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -396,6 +396,11 @@ pub enum Command {
     /// The name to show instead of the address: sealed in the account's
     /// profile, shared with contacts and fellow members. Empty for none.
     SetDisplayName(String),
+    /// Ask the server's admins to mark the account as a bot, saying what
+    /// it does and who runs it (`Some`), or take the mark or the request
+    /// away (`None`). Only for programs built on the engine, such as
+    /// bridges and voice models: the apps people use offer no way to ask.
+    AskBot(Option<String>),
     /// Say "To Testers, 4 can hear" when a turn starts (this device's
     /// setting; on unless told otherwise).
     SayListeners(bool),
@@ -622,6 +627,9 @@ pub enum Event {
     OwnStatus(Status),
     /// Our own display name, as set from this or another of our devices.
     OwnProfile { display_name: String },
+    /// Whether the server's admins marked our account as a bot, and
+    /// whether it asked and waits ([`Command::AskBot`]).
+    OwnBot { bot: bool, pending: bool },
     /// Who can hear a conversation, from its encrypted group: each account
     /// with a device in it that checks out, you left out; `online`, how
     /// many others are online there now; `strangers`, in a contact's
@@ -643,6 +651,8 @@ pub enum Event {
         signups: SignupMode,
         pending: Vec<PendingSignup>,
         accounts: Vec<AccountInfo>,
+        /// Accounts asking to be marked as bots, with what each does.
+        bots: Vec<PendingBot>,
     },
     /// The conversation lists, in display order: channels, then contacts
     /// with Echo first; in each, the pinned first, then the rest as
@@ -1754,6 +1764,12 @@ struct Session<'a, M: Mic, S: Speaker> {
     profile_sent: Option<heimdall_e2ee::ProfileShare>,
     /// Our display name as last told the UI.
     own_shown: Option<String>,
+    /// Where our account stands as a bot, from the server
+    /// ([`Event::OwnBot`]).
+    own_bot: Option<(bool, bool)>,
+    /// Accounts the server's admins marked as bots, by address, from the
+    /// directory.
+    bots: HashSet<String>,
     /// Whether the server was told to hide this connection.
     hidden_sent: bool,
     /// Say who can hear as a turn starts.
@@ -2711,6 +2727,8 @@ async fn session<M: Mic, S: Speaker>(
         strangers_told: HashMap::new(),
         profile_sent: None,
         own_shown: None,
+        own_bot: None,
+        bots: HashSet::new(),
         hidden_sent: false,
         say_listeners: true,
     };
@@ -3145,6 +3163,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 volume: None,
                 local_volume: None,
                 voice_muted: false,
+                bot: false,
                 pinned: echo_prefs.pinned,
                 local_pinned: self.local_pin(&Target::Contact(ECHO.into())),
             });
@@ -3158,6 +3177,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 name: c.name.clone(),
                 address: self.full_address(&address),
                 display_name: self.display_name_of(&address),
+                bot: self.is_bot(&address),
                 online,
                 mutual: self.mutual(&c),
                 status: if online {
@@ -6057,6 +6077,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 Vec::new()
             }
             Command::SetDisplayName(name) => self.set_display_name(name),
+            Command::AskBot(about) => self.ask_bot(about),
             Command::SayListeners(on) => {
                 self.say_listeners = on;
                 Vec::new()
@@ -6386,6 +6407,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             ServerMessage::Announcement { at, text, .. } => self.announcement(at, text),
             ServerMessage::Motd { motd } => self.motd(motd, false),
             ServerMessage::Keep { keep } => self.emit(Event::Keep(keep)),
+            ServerMessage::BotState { bot, pending } => self.bot_state(bot, pending),
             ServerMessage::IdentityChanged { identity } => {
                 let ours = self.keys.secret().map(AccountSecret::identity_info);
                 self.identity = Some(identity.clone());
@@ -6504,7 +6526,16 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 signups,
                 pending,
                 accounts,
+                bots,
             } => {
+                let bots = bots
+                    .into_iter()
+                    .map(|b| PendingBot {
+                        name: one_line(&b.name, MAX_SERVER_TEXT),
+                        about: one_line(&b.about, MAX_SERVER_TEXT),
+                        ..b
+                    })
+                    .collect();
                 // Names and notes come from strangers signing up: each on
                 // one line, so none can pass as another line in a terminal.
                 let pending = pending
@@ -6526,6 +6557,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     signups,
                     pending,
                     accounts,
+                    bots,
                 });
             }
             ServerMessage::Notice { message } => {
@@ -6652,7 +6684,19 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 devices,
                 device_list,
                 profile,
-            } => out.extend(self.directory_entry(name, identity, devices, device_list, profile)),
+                bot,
+            } => {
+                let address = self.contact_address(&name);
+                let changed = if bot {
+                    self.bots.insert(address)
+                } else {
+                    self.bots.remove(&address)
+                };
+                if changed {
+                    self.lists_changed();
+                }
+                out.extend(self.directory_entry(name, identity, devices, device_list, profile))
+            }
             RoomEvent::Channel {
                 query,
                 name,
