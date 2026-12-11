@@ -21,6 +21,9 @@ history. Read the "Very experimental" section of the
 - [Installing and building](install.md): the Windows installer and
   portable copy, the Arch packages, and building from source on Windows
   and Linux.
+- [The desktop app](desktop-app.md): the login window, the main window
+  and what is where in it, talking, the history list and replies, every
+  menu and dialog with its shortcut, verifying contacts, and settings.
 - [Logging in](logging-in.md): servers, passwords, login and invitation
   links, logging in through the browser, second factors, and new devices.
 - [Keys and devices](keys-and-devices.md): safety words and verifying
@@ -37,10 +40,6 @@ history. Read the "Very experimental" section of the
   invisible, who can hear a conversation, mute and read aloud.
 - [Sounds and sound packs](sounds.md).
 - [Troubleshooting](troubleshooting.md): logs and common problems.
-
-The desktop app's own guide, with its menus, dialogs and settings, is
-still to come. Until then, the "Using it" section of the
-[README](../README.md#using-it) describes it.
 
 ## Elsewhere
 

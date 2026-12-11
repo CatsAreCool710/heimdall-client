@@ -9,7 +9,7 @@ especially [devices and recovery](../protocol/docs/encryption.md#devices-and-rec
 and [safety words](../protocol/docs/encryption.md#safety-words).
 
 Commands below are for the terminal client and the terminal UI's command
-line. The desktop app's menus are covered in its guide, still to come;
+line. The desktop app's menus are covered in [its guide](desktop-app.md);
 its shortcuts for the most common ones are given here.
 
 ## Your keys on this computer

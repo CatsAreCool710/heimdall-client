@@ -3,7 +3,7 @@
 This page covers logging in with every Heimdall app: finding the server,
 passwords, `heimdall://` links, logging in through the browser, second
 factors, and what happens on a new device. The desktop app's login window
-is described briefly here; its full guide is still to come.
+is described briefly here, and in full in [the desktop app](desktop-app.md).
 
 ## Your address and the server
 

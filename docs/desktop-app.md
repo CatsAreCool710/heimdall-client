@@ -1,0 +1,403 @@
+# The desktop app
+
+`heimdall` is the desktop app for Windows and Linux. It is made with
+native controls: every control has a visible label and can be reached
+with the keyboard, everything it announces is also written in the window,
+and everything it does has a menu item. This guide goes through the
+window from top to bottom, then each menu and dialog.
+
+For installing it, see [installing and building](install.md). The
+`heimdall-cli` and `heimdall-tui` terminal clients have their own guides:
+[the terminal client](terminal-client.md) and [the terminal UI](tui.md).
+
+## The login window
+
+When you are not logged in, the window shows a form in its middle, under
+the heading "Log in to Heimdall". From top to bottom, which is also the
+Tab order:
+
+| Control | What it is for |
+|---------|----------------|
+| Address, like kim@example.org (Alt+A) | Your whole address. The app finds the server from it. |
+| Password (Alt+P) | Enter here logs in. |
+| Server, only if it cannot be found from your address (Alt+V) | Usually empty. See [logging in](logging-in.md#your-address-and-the-server). |
+| Stay logged in on this computer (Alt+R) | Ticked at first. The app then logs in by itself next time. |
+| Log in (Alt+L) | The default button. |
+| Log in with your browser... (Alt+B) | Logs in on the server's web page, with your password or a passkey there. |
+| Create a new account... (Alt+W) | Opens the sign-up dialog. |
+
+A line of text under the buttons says what is happening ("Connecting",
+why a login was turned down), and the status bar at the bottom of the
+window says "Not logged in". The same is spoken.
+
+- **Create a new account** asks for the address you want, a password
+  twice, an invitation code or link if you have one, and a note for the
+  server's admins. If something is wrong (the name is taken, the password
+  too short, the invitation used up), the dialog opens again at the box
+  concerned. If the account must wait for an admin's approval, the app
+  says so.
+- **Log in with your browser** asks how: in the browser on this computer,
+  which opens the server's page and comes back by itself; or with a code
+  to approve on another device, where the dialog shows a web address and a
+  short code that works for 15 minutes.
+- **A second factor.** If your account has an authenticator app on, a
+  dialog asks for its 6-digit code or a backup code after the password.
+  Cancel gives up the login.
+- **Links.** A `heimdall://` link pasted into the Address box is taken out
+  of the box at once, never shown, and opened: a login link logs in after
+  asking, an invitation opens Create a new account with the server and
+  code filled in, and a channel link is kept and added once you are
+  logged in. Links opened from a browser or another program arrive the
+  same way, and the app always asks before logging in with one.
+
+[Logging in](logging-in.md) has the details of each.
+
+## The main window
+
+Once logged in, the window has, from top to bottom:
+
+1. **The menu bar**: File, Talk, Conversations, Channel, Status, Admin
+   (for the server's admins only) and Help.
+2. **Two lists side by side.** On the left, "Conversations (hold ` to
+   talk)", naming your talk key. On the right, "History of the selected
+   conversation". The history list is the wider one.
+3. **A row of buttons**: Talk (in bold), New channel, Add channel, Add
+   contact, Remove, Who is online. They wrap onto a second row in a
+   narrow window. Each does what the menu item of the same name does.
+4. **Activity**, a read-only text box that keeps a line for everything
+   the app announced, newest at the bottom.
+5. **The status bar**, in two parts: on the left who you are logged in as
+   and your status; on the right who you are talking to while you talk.
+
+Tab goes through them in that order: conversations, history, buttons,
+activity. Alt+V goes to the conversations, Alt+Y to the history and
+Alt+A to the activity log.
+
+Everything the app says through your screen reader is also written in
+the activity log, so nothing is only spoken or only a sound.
+
+### The conversation list
+
+Channels come first, then contacts. Echo, a test contact that plays back
+what you say, is always there. A row reads like:
+
+- `Testers: channel, 4 can hear, 2 online`
+- `Sam Jones (sam@example.org): contact, online, available`
+
+with `, 2 unread` and `, 1 missed` added for messages not read out and
+voice turns not heard. "Can hear" counts everyone with a device in the
+conversation's encrypted group, online or not; see
+[who can hear](settings.md#who-can-hear).
+
+Selecting a conversation shows its history on the right and makes it the
+one you talk and write to. Typing a letter moves to the next row starting
+with it.
+
+The Applications key, Shift+F10 or a right-click opens the selected
+conversation's menu: Talk, Write a message, Play missed turns, Who can
+hear, Mute or Unmute, Mute and read aloud, Verify (a contact) and Remove.
+A right-click acts on the row that is selected, so select the row first.
+
+### Talking
+
+- **Hold the talk key** (the backtick, `` ` ``, left of 1, unless you
+  changed it) anywhere in the main window to talk to the selected
+  conversation, and let go to stop.
+- **Ctrl+T**, the Talk button or Talk, Talk or stop talking starts
+  talking; the same again stops.
+- While you talk, the right part of the status bar says "Talking to" and
+  the conversation's name, and a talk tone plays when the floor is yours.
+- Starting to talk says who can hear, as in "To Testers, 4 can hear",
+  unless you turn that off in File, Settings, Talking.
+- Before you talk in an invite-only conversation that someone you have
+  not verified joined since you last spoke there, a message box names
+  them. Talking again goes ahead.
+- Talking stops by itself, and says so, when the window loses focus
+  (switching to another window, minimising, a dialog opening). A held
+  talk key's turn also stops when a menu opens. The microphone is never
+  left on behind your back.
+- In a channel, an admin who talks while someone else is talking takes
+  the floor.
+
+### The history list
+
+The history list shows what this computer kept of the selected
+conversation: messages, and voice turns heard, sent or missed. The oldest
+is at the top and the list opens at the newest. Lines read like:
+
+- `Kim, 14:02, voice, 8 seconds, missed`
+- `Kim, 14:05: on my way`
+- `Sam, 14:06, replying to Kim, "on my way": see you there`
+
+| Key or click | What it does |
+|--------------|--------------|
+| Enter, or a double-click | On a voice turn, plays it. On a message, opens a box to write a reply to it. |
+| Escape | Stops playing. |
+| Ctrl+O | On a reply, goes to the message it answers. |
+| Applications key, Shift+F10, or a right-click | Opens the selected item's menu. |
+
+The item's menu has Play and Stop playing and Mark heard or unheard (a
+voice turn), Reply and Copy text (a message), Reply in text (a voice
+turn), Go to the original (a reply), Reply by talking, Delete from this
+computer, Delete for everyone (your own items, or any item for a
+channel's admins) and Clear this conversation's history.
+
+Deleting for everyone sends a signed note. Other devices delete their
+copy only if the note comes from the item's sender or one of the
+channel's admins, never on the server's word alone.
+
+### Replies
+
+A reply is a message that says which message or voice turn it answers.
+The link is sealed inside the message, so the server cannot tell a reply
+from any other message.
+
+- To reply, select the item in the history list and press Enter (for a
+  voice turn, choose Reply in text from its menu). The box names who you
+  are answering and quotes the start of their message.
+- A reply is read out, and listed, with a lead-in: `Sam in Testers,
+  replying to Kim, "on my way": see you there`. The quote is at most the
+  first 60 characters of the original.
+- If the original was deleted, the lead-in is "replying to a deleted
+  message". If this computer never had it, because you joined later or
+  its history limits dropped it, it is "replying to a message this
+  computer does not have".
+- Ctrl+O on a reply moves the selection to the original when it is in
+  the list. Otherwise the app says what it knows of it, in the activity
+  log too.
+
+### Messages and nudges
+
+- **Ctrl+M** (Talk, Write a message) writes a message to the selected
+  conversation. Messages are at most 2,000 characters on one line.
+- An incoming message plays a sound and is read out, as in "Kim in
+  Testers: on my way", and is written in the activity log and the
+  history. The conversation list counts it as unread until you select
+  the conversation.
+- **Ctrl+Shift+R** (Talk, Read the newest unread message) reads the
+  newest message that was not read out.
+- **Ctrl+G** (Talk, Nudge) gets the selected contact's attention with a
+  sound and "Kim nudged you". In a channel, only its admins can nudge.
+- File, Settings, Speech, "Read messages out as they come" turns reading
+  off for all conversations; Conversations, Mute and read aloud sets it
+  for one.
+
+### Missed voice
+
+Turns you were away for wait on the server, sealed, for as long as the
+conversation's settings allow, and count as missed in the conversation
+list.
+
+- **Ctrl+P** (Talk, Play missed turns) plays the selected conversation's
+  missed turns one after another. Live talk comes first: playing pauses
+  for it.
+- **Ctrl+Shift+P** plays the last turn played again, and **Ctrl+Shift+X**
+  stops playing.
+
+## The menus
+
+Every shortcut works from anywhere in the main window. F1 (Help, Keys)
+lists them.
+
+### File
+
+| Item | Shortcut | What it does |
+|------|----------|--------------|
+| Account... | | Your display name, status, invitations, security, keys and devices. See [the Account dialog](#the-account-dialog). |
+| Settings... | Ctrl+, | What this computer does. See [the Settings dialog](#the-settings-dialog). |
+| Speak announcements | Ctrl+Shift+S | A tick box: whether announcements go through your screen reader. On at first when a screen reader is running. |
+| Paste a link | Ctrl+Shift+K | Opens the Heimdall link on the clipboard: a channel link adds the channel, a login link logs in after asking, an invitation is for a new account. |
+| Link a device... | Ctrl+Shift+L | Gives a new device your account's keys, with the code it shows. See [keys and devices](keys-and-devices.md). |
+| Log out | Ctrl+L | Logs out. If this computer stays logged in, it asks first: logging out then also deletes this computer's encryption keys and history for the account, so using the account here again needs another of your devices or your recovery key. |
+| Quit | Ctrl+Q | Closes Heimdall. Closing the window does the same; both keep a saved login. |
+
+### Talk
+
+| Item | Shortcut | What it does |
+|------|----------|--------------|
+| Talk or stop talking | Ctrl+T | Talks to the selected conversation. |
+| Select Echo test | Ctrl+E | Selects Echo, which plays back what you say. |
+| Solo: hear only the selected conversation | Ctrl+Shift+O | A tick box. While on, only that conversation is heard and only its messages are read out; the rest count as missed. |
+| Write a message... | Ctrl+M | |
+| Nudge | Ctrl+G | |
+| Play missed turns | Ctrl+P | |
+| Play the last turn again | Ctrl+Shift+P | |
+| Stop playing | Ctrl+Shift+X | |
+| Read the newest unread message | Ctrl+Shift+R | |
+
+### Conversations
+
+| Item | Shortcut | What it does |
+|------|----------|--------------|
+| New channel... | Ctrl+N | Asks for a name, then who can join: public (anyone on the server can find it by name; the server can see who is in it) or invite only (only people its members invite; the server does not know its name). |
+| Add channel... | Ctrl+Shift+A | Adds an existing channel by its name, or by a link to it. |
+| Add contact... | Ctrl+K | Adds a person by name or address, as in `kim` or `kim@example.org`. You can talk once they add you back. |
+| Invitations... | Ctrl+Shift+J | Lists the invitations to channels that wait for you, to join or decline. |
+| Remove selected... | Ctrl+D | Removes the selected conversation, after asking. Removing a contact closes the conversation for both of you. |
+| Verify contact... | Ctrl+Shift+V | Shows the safety words to compare with the selected contact. See [verifying](#verifying-a-contact). |
+| How long the server keeps history... | | For the selected contact: how long the server keeps messages and voice for whoever was away. The shorter of your two choices counts. |
+| Clear history... | | Deletes what this computer kept of the selected conversation, after asking. |
+| Who is online | Ctrl+W | Says who is in the selected channel now. |
+| Who can hear | Ctrl+Shift+W | Lists everyone who can hear the selected conversation, from its encryption: display name, address, devices and whether you verified them. |
+| Mute | Ctrl+Shift+U | A tick box: the selected conversation's messages and nudges make no sound and are not spoken. They are still kept. |
+| Mute and read aloud... | | Mute, and whether its messages are read aloud: on, off, or as the app's setting says. |
+| Clear activity log | | Empties the activity box. |
+
+Mute and read aloud go to every device of your account.
+
+### Channel
+
+These act on the selected channel.
+
+| Item | Shortcut | What it does |
+|------|----------|--------------|
+| Channel info | Ctrl+I | Says its admins, rules, welcome message and bans. |
+| Invite someone... | Ctrl+Shift+I | Invites a contact, or `name@server`. They choose whether to join. |
+| Copy invite link | | Copies a link to the channel, to share. Pasting it in Add channel joins it. |
+
+A channel's admins also get:
+
+| Item | What it does |
+|------|--------------|
+| Longest turn... | How long a turn may last, in seconds; 0 uses the server's limit. |
+| Kick someone... | Puts someone out; they can come back. |
+| Ban someone... | Puts someone out and keeps them out. In an invite-only channel this moves it to a new key, so old links stop working. |
+| Unban someone... | Lets someone back in. |
+| Make someone an admin... | |
+| Remove an admin... | |
+| Which servers may join... | Anyone, only some servers' accounts, or everyone but some. |
+| How long history is kept... | How long the server keeps the channel's messages and voice. |
+| Welcome message... | What people joining are told. It is sealed for members. |
+| Make invite-only... or Make public... | Changes who can join. Members move to a new key either way. |
+
+Admins act under their own account's keys. There is no channel password,
+and an admin who is taken off can do nothing more.
+
+### Status
+
+| Item | Shortcut | What your contacts see |
+|------|----------|------------------------|
+| Available | Ctrl+1 | |
+| Away | Ctrl+2 | |
+| Busy, do not disturb | Ctrl+3 | |
+| Invisible | Ctrl+4 | Offline, with no status message. |
+| Status message... | Ctrl+Shift+M | A short message, up to 100 characters; empty for none. |
+
+The one in force has a tick, and the status bar shows it. Invisible does
+not hide everything: the server still knows you are connected, and the
+members of your conversations still see that you are in them. See
+[being invisible](settings.md#being-invisible).
+
+### Admin
+
+Only the server's admins have this menu.
+
+| Item | What it does |
+|------|--------------|
+| Sign-up requests... | Approve or turn away people asking for an account. |
+| Who may sign up... | Close sign-ups, require approval, or open them. |
+| Accounts... | Disable or enable accounts. |
+| Send an announcement... | A message to everyone on the server. |
+| Message of the day... | A message everyone sees when they next log in, and again only when it changes. |
+| Open the admin page | The admin page, in the browser. |
+
+Admins manage accounts, never content: nothing here reads or hears a
+conversation.
+
+### Help
+
+| Item | Shortcut | What it does |
+|------|----------|--------------|
+| Keys | F1 | Lists the keys in a message box. |
+| Message of the day | | Says the server's message of the day again, and writes it in the activity log. |
+
+## The Account dialog
+
+File, Account holds what goes with your account to every device. It has
+a list of categories on the left, the chosen category's controls on the
+right, and OK, Cancel and Apply at the bottom. The dialog can be made
+larger by dragging its edge; the controls grow with it.
+
+| Category | What is in it |
+|----------|---------------|
+| Profile | Display name; status; status message. People see your display name with your address after it. Both are sealed so the server cannot read them. |
+| Invitations | "Join invitations from verified contacts at once"; Invitations waiting; Invite someone to this server. |
+| Security | Change password; Authenticator app, backup codes and passkeys; Open my account page (if the server has web pages). |
+| Keys and devices | Devices; Link a device; Make a new recovery key; Change keys and unlink other devices; Start over with new keys. |
+
+If a display name or status message is too long, OK says so and leaves
+the dialog open at that box.
+
+- **Change password** asks for the current password and the new one
+  twice, all hidden. This device stays logged in; your other devices and
+  browsers are logged out.
+- **Authenticator app, backup codes and passkeys** opens Login security,
+  which says what is on. Setting up an authenticator app shows the secret
+  as text, with a Copy button, and its `otpauth://` link; type a code
+  from the app to turn it on. The backup codes are then shown once, to
+  copy and keep. Passkeys are listed, to remove one; adding one is done
+  on your account page, in the browser. "Approve a browser's login" logs
+  in a browser that shows a code.
+- **Devices** lists the devices and browsers that stay logged in as you,
+  with this one marked. Forget device logs the selected one out, after
+  asking.
+- **Invite someone to this server** makes an invitation to create an
+  account. The link and the code are shown once, each in a read-only box
+  with a Copy button; the invitations still waiting are listed below, to
+  withdraw one.
+
+[Keys and devices](keys-and-devices.md) explains the recovery key,
+linking, changing keys and starting over.
+
+## The Settings dialog
+
+File, Settings (Ctrl+comma) holds what this computer does, laid out like
+the Account dialog.
+
+| Category | What is in it |
+|----------|---------------|
+| Talking | Talk key; "Say who can hear when I talk". |
+| Speech | "Speak announcements through the screen reader"; "Read messages out as they come". |
+| Sounds | The sound pack. See [sounds](sounds.md). |
+| History | Most messages per conversation (10,000 at first), most voice turns per conversation (1,000), most space in all (200 megabytes); Clear all history. |
+| Scripting | "Let scripts and other programs control Heimdall". See [scripting](scripting.md). |
+| Diagnostics | The diagnostic log: off, normal, or detailed; Open the log folder. |
+
+**Talk key** asks you to press the key you want. Keys that a screen
+reader or moving around needs are turned down, with the reason: Insert,
+Caps Lock, Tab, Enter, Space, Escape, the arrows, Home, End, Page Up,
+Page Down, letters and digits, F1, F10, lock keys and modifier keys on
+their own. Escape cancels.
+
+## Verifying a contact
+
+Conversations, Verify contact (Ctrl+Shift+V) shows two rows of twelve
+safety words, one row for each of you. You both see the same two rows in
+the same order. Read them to each other in person or by phone; if they
+match, answer Yes and the contact is marked verified. If they do not, the
+app says so and the contact stays unverified.
+
+When a verified contact's keys change, the app holds the conversation
+until you compare the words again and accept the new keys.
+[Keys and devices](keys-and-devices.md#verifying-contacts) has more.
+
+## Announcements from the server
+
+Announcements from the server's admins and the message of the day are
+spoken and written in the activity log. The message of the day is shown
+when you log in only if it changed since this computer last showed it to
+you, and when it changes while you are logged in. Help, Message of the
+day reads it again.
+
+## What is kept on this computer
+
+- Your address, the server if you gave one, and this computer's settings.
+- With "Stay logged in on this computer" ticked, a device token in the
+  system's credential store (Windows Credential Manager, or the Secret
+  Service on Linux). File, Log out revokes it.
+- This device's encryption keys and its history of each conversation,
+  encrypted with a key in the same credential store. File, Log out
+  deletes them, after asking; closing the window or Quit keeps them.
+
+[Troubleshooting](troubleshooting.md) says where the logs are and what
+to do about common problems.
