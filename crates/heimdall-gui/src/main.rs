@@ -341,8 +341,8 @@ struct Widgets {
     login_status: StaticText,
     /// The login page, laid out again when its status line changes.
     login_page: Panel,
-    /// The conversation list's label, which names the talk key.
-    list_label: StaticText,
+    /// The Channels and Contacts lists' labels, which name the talk key.
+    list_labels: [StaticText; 2],
     /// The Channels and Contacts tabs, and their lists.
     tabs: Notebook,
     lists: [ListBox; 2],
@@ -2658,8 +2658,15 @@ fn talk_key_name(code: i32) -> String {
     talk_key::check(code).unwrap_or_else(|_| "the talk key".into())
 }
 
-fn list_label_text(code: i32) -> String {
-    format!("Con&versations (hold {} to talk)", talk_key_name(code))
+/// A conversation list's label: what is in it, and the talk key. The
+/// screen reader reads it as the list's name.
+fn list_label_text(tab: usize, code: i32) -> String {
+    let what = if tab == CHANNELS {
+        "Channels"
+    } else {
+        "Contacts"
+    };
+    format!("{what} (hold {} to talk)", talk_key_name(code))
 }
 
 /// Asks for a new talk key: the next key pressed, unless it is one the
@@ -2765,7 +2772,9 @@ fn choose_talk_key(app: &Shared) {
     a.key_held = a.logged_in();
     a.config.write_long("talk_key", code as i64);
     a.config.flush(false);
-    a.w.list_label.set_label(&list_label_text(code));
+    for (tab, label) in a.w.list_labels.iter().enumerate() {
+        label.set_label(&list_label_text(tab, code));
+    }
     let name = talk_key_name(code);
     a.say(&format!("The talk key is now {name}."));
 }
@@ -3593,7 +3602,7 @@ fn main() {
         let lists = BoxSizer::builder(Orientation::Horizontal).build();
         let left = BoxSizer::builder(Orientation::Vertical).build();
         let list_label = StaticText::builder(&main_page)
-            .with_label(&list_label_text(talk_key))
+            .with_label("Con&versations")
             .build();
         left.add(
             &list_label,
@@ -3604,11 +3613,22 @@ fn main() {
         // A tab for channels and one for contacts; Ctrl+Tab moves
         // between them.
         let tabs = Notebook::builder(&main_page).build();
-        let conversation_lists = [CHANNELS, CONTACTS].map(|tab| {
+        let pages = [CHANNELS, CONTACTS].map(|tab| {
             let panel = Panel::builder(&tabs).build();
             let sizer = BoxSizer::builder(Orientation::Vertical).build();
+            // Made just before its list, so the screen reader names the
+            // list with it.
+            let label = StaticText::builder(&panel)
+                .with_label(&list_label_text(tab, talk_key))
+                .build();
+            sizer.add(
+                &label,
+                0,
+                SizerFlag::Left | SizerFlag::Right | SizerFlag::Top,
+                gap / 2,
+            );
             let list = ListBox::builder(&panel).build();
-            sizer.add(&list, 1, SizerFlag::Expand, 0);
+            sizer.add(&list, 1, SizerFlag::Expand | SizerFlag::Top, gap / 2);
             panel.set_sizer(sizer, true);
             let name = if tab == CHANNELS {
                 "Channels"
@@ -3616,8 +3636,10 @@ fn main() {
                 "Contacts"
             };
             tabs.add_page(&panel, name, tab == CHANNELS, None);
-            list
+            (label, list)
         });
+        let list_labels = pages.map(|(label, _)| label);
+        let conversation_lists = pages.map(|(_, list)| list);
         left.add(&tabs, 1, SizerFlag::Expand | SizerFlag::All, gap);
         let right = BoxSizer::builder(Orientation::Vertical).build();
         let history = labelled(
@@ -3685,7 +3707,7 @@ fn main() {
             login_button,
             login_status,
             login_page,
-            list_label,
+            list_labels,
             tabs,
             lists: conversation_lists,
             history,
