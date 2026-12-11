@@ -1,0 +1,123 @@
+# Scripting and the control socket
+
+While it is logged in, the program running Heimdall serves a control
+socket: a local connection that your scripts and other programs use to
+work it. They can press and release talk, send messages and follow
+everything the app hears: a foot pedal script, say, or a status light.
+Only your own user account can open it.
+
+Whichever program runs Heimdall serves the socket: the desktop app, the
+terminal UI, `heimdall-cli`, or `heimdall-cli daemon`. Only one program
+serves it at a time; if another Heimdall already does, the desktop app
+says so once and scripts reach that one. In the desktop app, scripting can
+be turned off in Settings, Scripting (see [settings](settings.md)).
+It is on unless you turn it off.
+
+## Where it is
+
+| System | Socket |
+|--------|--------|
+| Windows | The named pipe `\\.\pipe\heimdall-control-SID`, where SID is your account's security id, such as `S-1-5-21-...` (`whoami /user` shows it). |
+| Linux | `$XDG_RUNTIME_DIR/heimdall/control.sock`, in a folder only you can open. |
+
+`HEIMDALL_SOCKET` set to another pipe name or path moves it; set it the
+same for the program serving it and the programs using it.
+
+Both sides check that the other runs as the same user before sending
+anything. There is no background service on Windows: the pipe is there
+only while the desktop app runs and is logged in.
+
+## The format
+
+Each line is one JSON value: a command from your program, or an event
+from Heimdall. Lines from your program may be up to 64 KiB.
+
+As soon as you connect, Heimdall sends the current state (who you are,
+your lists, your status, waiting invitations, whether you are talking),
+then every event as it happens. For example:
+
+```json
+{"Talking":{"on":true,"to":{"kind":"channel","name":"Lobby"},"scripted":true}}
+{"Say":"kim@example.org talking in Lobby."}
+```
+
+In `Talking`, `to` is the conversation of the turn, and `scripted` says a
+program connected to the socket asked for it rather than the app. `Say`
+carries what the app announces, as it appears in the activity log.
+
+The commands are the ones the apps themselves send. A conversation is
+`{"kind":"channel","name":"..."}` or `{"kind":"contact","name":"..."}`:
+
+```json
+{"TalkStart":{"kind":"channel","name":"Lobby"}}
+{"TalkStart":{"kind":"contact","name":"kim@example.org"}}
+"TalkStop"
+{"SendMessage":{"to":{"kind":"channel","name":"Lobby"},"text":"Back in five."}}
+```
+
+The full list of commands and events is the `Command` and `Event` types
+in `crates/heimdall-core/src/engine.rs`. They are still changing as
+Heimdall develops: do not rely on them staying the same between versions.
+
+## What the socket takes
+
+Everyday commands are taken: talking, contacts and channels, invitations
+to channels, channel links, solo, nudges, messages, history and playing
+missed turns, stored-history settings, status, display name, who can
+hear, mute and read aloud, saying who can hear, safety words and
+verifying, channel moderation, server administration, server invitations,
+and listing your devices.
+
+Not taken: linking a device, new keys, recovery, changing the password,
+logging out a device, logging out, second factors, and any other account
+request. These are done in the program running Heimdall, which alone shows
+the codes and recovery words they involve. A refused command gets this
+back:
+
+```json
+{"Say":"That can only be done in the program running Heimdall."}
+```
+
+A turn a script starts shows in the app too, and the app says so. In the
+desktop app, Ctrl+T stops it.
+
+## From a shell on Linux
+
+`heimdall-cli` one-shot commands work through the socket, whichever
+Heimdall serves it:
+
+```sh
+heimdall-cli talk Lobby
+sleep 3
+heimdall-cli stop
+```
+
+See [one-shot commands](terminal-client.md#one-shot-commands). With the
+systemd user socket enabled, the first use starts `heimdall-cli daemon`
+by itself; see [running in the background](terminal-client.md#running-in-the-background).
+
+## From PowerShell on Windows
+
+This script talks in Lobby for three seconds, then lets go:
+
+```powershell
+$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$name = "heimdall-control-$sid"
+$pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', $name, 'InOut')
+$pipe.Connect(2000)   # fails if Heimdall is not running
+$writer = New-Object System.IO.StreamWriter($pipe)
+$writer.NewLine = "`n"
+$writer.AutoFlush = $true
+try {
+    $writer.WriteLine('{"TalkStart":{"kind":"channel","name":"Lobby"}}')
+    Start-Sleep -Seconds 3
+} finally {
+    # Runs on Ctrl+C too, so the microphone is never left on.
+    $writer.WriteLine('"TalkStop"')
+    $pipe.WaitForPipeDrain()
+    $pipe.Dispose()
+}
+```
+
+Always send `"TalkStop"` when your script ends, even when it is
+interrupted, as above.

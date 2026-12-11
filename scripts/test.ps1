@@ -10,7 +10,7 @@ if (-not $env:HEIMDALL_SERVER) {
         throw 'Clone heimdall-server next to this repository, or set HEIMDALL_SERVER.'
     }
     Push-Location $server
-    cargo build --locked -p heimdall-server
+    cargo build --locked -p heimdall-server-bin
     $code = $LASTEXITCODE
     Pop-Location
     if ($code -ne 0) { exit $code }

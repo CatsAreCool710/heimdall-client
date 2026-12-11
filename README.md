@@ -18,368 +18,34 @@ private or to reach anyone when it matters. It's written with AI help; see
 
 - `crates/heimdall-core`: what every client shares: the engine
   (connections, encryption, talk turns, moderation), audio, saved logins
-  and the diagnostic log. Front ends send it commands and show or speak its
-  events.
-- `crates/heimdall-gui`: the desktop app, made with native controls
-  (wxWidgets through wxDragon) so screen readers work with it out of the
-  box. The program is called `heimdall`.
+  and the diagnostic log.
+- `crates/heimdall-gui`: the desktop app for Windows and Linux, made with
+  native controls (wxWidgets through wxDragon) so screen readers work with
+  it out of the box. The program is called `heimdall`.
 - `crates/heimdall-cli`: the terminal client for Linux, `heimdall-cli`.
 - `crates/heimdall-tui`: the full-screen terminal app for Linux,
   `heimdall-tui`.
-- `scripts/`: building on Windows, installing build dependencies on Linux,
-  running the tests.
-- `packaging/`: the Arch package and the Linux menu entry.
+- `scripts/`: building and packaging on Windows and Linux, installing
+  build dependencies, running the tests.
+- `packaging/`: the Windows installer, the Arch packages and the Linux
+  menu entry.
 - `protocol/`: the wire protocol and encryption shared with the server, a
-  git submodule (the heimdall-protocol repository). How the encryption
-  works is in `protocol/docs/encryption.md`, what the server can and cannot
-  see in `protocol/docs/privacy.md`.
+  git submodule (the heimdall-protocol repository).
+- `docs/`: the documentation.
 
-Clone with the submodule:
+## Getting it
 
-```
-git clone --recursive <url>
-```
+- **Windows:** the installer, or the portable zip, made by
+  `scripts\package-windows.ps1`.
+- **Arch Linux:** `cd packaging/arch/cli && makepkg -si` for the terminal
+  clients, or `cd packaging/arch/desktop && makepkg -si` for the desktop
+  app as well.
+- **From source:** clone with `git clone --recursive`, then
+  `scripts\build-windows.ps1` on Windows, or `scripts/install-deps.sh` and
+  `cargo build --release -p heimdall-gui` on Linux.
 
-or, in a clone made without it, `git submodule update --init`.
-
-## Building on Windows
-
-Needs Rust (`winget install Rustlang.Rustup`), Visual Studio 2022 or newer
-or its Build Tools with "Desktop development with C++" (which brings CMake
-and Ninja), and LLVM (`winget install LLVM.LLVM`). Then:
-
-```
-scripts\build-windows.ps1
-```
-
-It finds the tools, says which are missing and how to install them, and
-builds `target\release\heimdall.exe`. `-Debug` builds faster but runs
-slower; `-Run` starts the app afterwards. The first build compiles
-wxWidgets and takes a while. Keep `nvdaControllerClient64.dll` and
-`SAAPI64.dll` next to the program: they let it speak through NVDA and
-other screen readers.
-
-The app keeps each account's keys and history in two database files
-encrypted with SQLCipher, with their key in the Windows Credential Manager
-(a portable copy keeps the key in a file in its `data` folder instead).
-Building it compiles OpenSSL for SQLCipher, which needs Strawberry Perl
-(`winget install StrawberryPerl.StrawberryPerl`) and NASM (`winget install
-NASM.NASM`). Git Bash's own Perl cannot build OpenSSL: point the build at
-Strawberry's with `OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe`, and
-put NASM on `PATH`. Files made by an earlier version cannot be opened:
-delete the account's `.db` files in the `keys` folder and link the device
-again.
-
-### Installer and portable copy
-
-With [NSIS](https://nsis.sourceforge.io) 3 installed
-(`winget install NSIS.NSIS`):
-
-```
-scripts\package-windows.ps1
-```
-
-builds the release app and writes two downloads to `dist\` (CI builds
-them too, as the `heimdall-windows` artifact):
-
-- `heimdall-<version>-windows-setup.exe` installs for the current user,
-  without administrator rights, into `%LOCALAPPDATA%\Programs\Heimdall`,
-  with a Start menu shortcut and an entry in Installed apps. Settings, keys
-  and logs go in `%APPDATA%\Heimdall`; a saved login goes in the Windows
-  Credential Manager. Uninstalling keeps them.
-- `heimdall-<version>-windows-portable.zip` holds a `Heimdall` folder to
-  run from anywhere, a USB stick say. Its `data` folder, beside the
-  program, is what makes it portable: it keeps everything there, the saved
-  login included, and writes nothing to the registry, so `heimdall://`
-  links do not open it. Keep the folder private: anyone who copies it can
-  use your account. It runs alongside an installed copy, or another
-  portable one, without the two getting in each other's way. Any copy of
-  the program with a `data` folder next to it is portable; remove or
-  rename the folder and it behaves like an installed copy.
-
-Both include the licences of the screen reader DLLs they ship, in a
-`licenses` folder: NVDA's controller client (LGPL 2.1) and Tolk (LGPL 3).
-
-## Building on Linux
-
-`scripts/install-deps.sh` installs what the build needs (GTK 3, ALSA,
-Speech Dispatcher, OpenSSL, OpenGL, clang, cmake, ninja, pkg-config) with
-pacman, apt, dnf or zypper. Then:
-
-```
-cargo build --release -p heimdall-gui
-```
-
-The program is `target/release/heimdall`. For the terminal client,
-`cargo build --release -p heimdall-cli` makes `target/release/heimdall-cli`
-and `-p heimdall-tui` makes `target/release/heimdall-tui`; they need only
-ALSA and OpenSSL of those, and no desktop at all.
-
-The terminal clients and the Linux desktop app play and record sound
-through OpenAL Soft when it is installed (`openal` on Arch, `libopenal1`
-on Debian and Ubuntu), as barnard does: it reaches PipeWire, PulseAudio,
-ALSA or OSS, in a text console as well as on a desktop. Without it they use
-ALSA directly. `--audio-driver pipewire` (or `pulse`, `alsa`, `oss`, or the
-`HEIMDALL_AUDIO_DRIVER` variable) chooses the sound system;
-`HEIMDALL_AUDIO=alsa` skips OpenAL.
-
-On Arch, make packages instead. `cd packaging/arch/cli && makepkg -si`
-builds and installs only the terminal clients (`heimdall-cli`: the line
-client, the terminal UI and the systemd user units), with no desktop build.
-`cd packaging/arch/desktop && makepkg -si` builds both and installs
-`heimdall-desktop` (the app, with a menu entry that opens `heimdall://`
-login links) and `heimdall-cli`; for the app alone, install just its
-package file with `pacman -U heimdall-desktop-*.pkg.tar.zst`. The user
-units are installed but not enabled: see "In the background" below.
-
-## The terminal client
-
-`heimdall-cli` is Heimdall for a Linux console or terminal, in the spirit
-of barnard. It prints every announcement as a plain line, so Speakup,
-Fenrir or Orca read it as it comes, and takes commands on one input line.
-
-```
-heimdall-cli login kim@example.org
-heimdall-cli --server 127.0.0.1:7373 login kim@heimdall.test
-heimdall-cli login --link
-heimdall-cli --browser login kim@example.org
-heimdall-cli account signup kim@example.org
-heimdall-cli account signup --invite
-heimdall-cli
-```
-
-`heimdall-cli login` asks for the password, then stays logged in unless
-`--no-remember` is given: in the system keyring, or where there is none,
-as on a server or a plain console, in a file only you can read
-(`~/.local/share/heimdall/tokens`). `heimdall-cli` on its own, or with
-just your address, logs in with that kept login from then on. A login
-link from the account page works like a password, so it is never taken
-on the command line, where the shell's history keeps it: `heimdall-cli
-login --link` asks you to paste it, and does not show it.
-
-`heimdall-cli login` always logs in itself, even when Heimdall already
-runs in the background. If it does, the login is kept for it and
-`heimdall-cli login` ends; restart the background Heimdall if it was
-logged in before (`systemctl --user restart heimdall.service`). Otherwise
-it stays as the interactive client.
-
-With `--browser` it never sees the password: it prints a web address and
-a short code (OAuth device authorization, RFC 8628). Open the address in
-any browser, on a phone if you like, log in there with your password or a
-passkey, and type the code; `heimdall-cli` logs in by itself once you
-approve it. The code works for 15 minutes; Control+C gives up. The app
-then shows on your account page, where you can log it out. With
-`--no-remember` too, it gives its login back when you quit. A server whose
-web pages are off says so, and you log in with the password instead.
-
-Passwords never leave the app: logging in, signing up and changing the
-password use OPAQUE (RFC 9807), so the server keeps only a record it
-cannot guess passwords from, and learns nothing it could log in with.
-If your account has a second factor on, logging in with the password
-then asks for a code: the 6-digit code from your authenticator app, or a
-backup code. With passkeys only, use a backup code or `--browser`.
-
-`heimdall-cli account signup [ADDRESS]` makes a new account, then logs in
-and keeps the login as `heimdall-cli login` does. It asks for the address
-if not given, the password twice (not shown), and a note for the server's
-admins, for servers where they approve new accounts. If the account must
-wait for approval, it says so and ends; log in with `heimdall-cli login`
-once it is approved. With `--invite` it first asks for an invitation from
-the server, its code or link, without showing it: an invitation works
-like a password, so it is never taken on the command line. An invitation
-link also says which server it is for, so a bare name will do for the
-address.
-
-Wherever `heimdall-cli` asks for your address, you may paste a Heimdall
-link instead. A login link logs in as its account, once you say yes to
-what it names; an invitation link starts a sign-up with it; a channel link
-is kept and the channel added once you are logged in. A login link or
-invitation shows as stars while it is on the line, and is never kept in
-the input line's history. `heimdall-cli login --link` takes any of the
-three, pasted where it is not shown.
-
-- **F1**, or Enter on an empty line, starts talking to the chosen
-  conversation; press again to stop. **F10** or Control+D quits.
-- `list` numbers the conversations; `go NAME` or `go NUMBER` chooses one
-  (a name can be shortened). It starts on Echo.
-- Everyday commands stand alone: `msg TEXT` writes to the chosen
-  conversation, `msg NAME: TEXT` to another (incoming messages print as
-  lines); `nudge [NAME]`; `play [NAME]`, `play again`, `play stop`,
-  `missed`; `solo [NAME]`; `status away [message]`.
-- The rest come in groups, each acting on the chosen conversation unless
-  you name one:
-  - `channel` (or `ch`): `create NAME`, `create private NAME`, `join NAME`
-    or a link, `leave`, `who`, `info`, `share` (a link to give out),
-    `invite NAME`, `invitations` (`join N`, `decline N`, `auto on` or
-    `off`), and for admins `ban NAME`, `private`, `public`, `welcome
-    TEXT` and more. End with `in CHANNEL` for another channel.
-  - `contact`: `add ADDRESS`, `remove`, `words`, `verify`, `unverify`,
-    `accept`.
-  - `history [NAME]`, `history clear`, `history keep DAYS HOURS`.
-  - `account`: `link CODE`, `recovery`, `recover WORDS`, `startover`,
-    `changekeys`, `login`, `logout`; `password` asks for the current and
-    the new password (twice), unseen, and logs out your other devices;
-    `devices` numbers the devices that stay logged in as you, and
-    `forget-device N` logs out number N, after asking; `paste` asks for a
-    Heimdall link, unseen: a channel link adds the channel, and a login
-    link or invitation says what it is for. Second factors: `security`
-    shows what is on; `totp on` shows a secret (as text and an
-    `otpauth://` link) to add to an authenticator app, `totp confirm
-    CODE` turns it on with a code the app shows (backup codes are shown
-    then, once), `totp off CODE` turns it off; `backup-codes CODE` makes
-    new backup codes; `passkeys` lists passkeys and `passkey remove N`
-    removes one (they are added on the account web page); `code CODE`
-    answers a login that asks for one; `approve CODE` logs in a browser
-    whose "log in with the app" page shows that code.
-  - `server invite create [PEOPLE] [DAYS]` makes an invitation that lets
-    someone sign up even when sign-ups are closed, and shows its link and
-    code this once; `server invite list` and `server invite revoke ID`.
-    Members may make them for one person each if the server allows it.
-  - `server` for server admins: `signups`, `approve`, `announce`, `motd`
-    and more.
-  - `sounds`.
-- `help` lists them all.
-
-### One-shot commands
-
-Any of those commands can follow the program's name instead. It then
-works the Heimdall already running here (the daemon below, the terminal
-UI, another `heimdall-cli` or the desktop app), prints what comes of it
-(and nothing else going on meanwhile) and ends, with exit status 1 if it
-could not: Heimdall is not running or not connected, the command was
-wrong, `talk` did not get the floor, or the command is one only the
-program running Heimdall may do. A refusal the server gives in words is
-printed, but does not yet change the exit status.
-
-```
-heimdall-cli talk Lobby
-heimdall-cli stop
-heimdall-cli msg Sam: running late
-heimdall-cli status away at lunch
-heimdall-cli --yes contact remove sam@example.org
-```
-
-Options go before the command, as `--yes`, which answers yes to a
-command's question. Recovery words, login links and invitations are never
-taken as one-shot commands, where the shell's history and other programs
-would see them. `account devices` and `server invite` work as one-shot
-commands; changing the password and logging out a device are only done in
-the program running Heimdall; `account paste` asks for the link unseen. Started with no command while Heimdall already runs, `heimdall-cli`
-is interactive and works that one too, with no login of its own; it opens
-its input line once that Heimdall says it is connected, and throws away
-what was typed before, so a password typed for a prompt that never came
-goes nowhere.
-
-### In the background
-
-`heimdall-cli daemon` runs Heimdall with no terminal or desktop: it logs in
-with the saved login (log in once with `heimdall-cli login` first, or it
-asks for the password if it has a terminal), serves the control socket,
-prints what happens, and connects again if the connection drops or the
-server turns it away for now (too many attempts, a server error). Control+C
-or SIGTERM stops it. It ends with exit status 3, and tells the program
-that started it through the socket why, when starting it again would not
-help: it has no login, the login is no longer good (it is then
-forgotten), the server turned the account away (disabled, or waiting for
-approval), or another Heimdall already runs.
-
-`crates/heimdall-cli/systemd` has a systemd user service and socket for
-it; the Arch packages install them. Otherwise copy both to
-`~/.config/systemd/user/`. Then:
-
-```
-systemctl --user daemon-reload
-systemctl --user enable --now heimdall.socket
-```
-
-Heimdall then starts the first time anything uses the socket. Enable
-`heimdall.service` as well to start it when you log in. The service is
-not restarted after exit status 3: log in with `heimdall-cli login`, and
-the next use of the socket starts it again. To stop Heimdall and keep it
-stopped, stop the socket too, or the next program to use the socket starts
-it again:
-
-```
-systemctl --user stop heimdall.socket heimdall.service
-```
- To keep it running
-while you are not logged in, turn on lingering for your user yourself
-with `loginctl enable-linger`. If `heimdall-cli` is not in `/usr/bin` or
-`/usr/local/bin`, change `ExecStart` in `heimdall.service` to its full
-path.
-
-## Terminal UI
-
-`heimdall-tui` is a full-screen terminal app for Linux, for a console, a
-terminal, a Raspberry Pi or SSH; it needs no desktop. Build it with
-`cargo build --release -p heimdall-tui`.
-
-```
-heimdall-tui kim@example.org
-heimdall-tui --server 127.0.0.1:7373 --address kim@heimdall.test
-heimdall-tui --plain
-```
-
-Started without an address while another Heimdall program already runs
-on this computer (the desktop app, the line client, `heimdall-cli
-daemon`), it works that one through the control socket and skips logging
-in; that program keeps the login. Otherwise, or given an address, it shows
-a login screen (address and password, or the saved login), runs Heimdall
-itself and, once logged in, serves the control socket for other programs
-(until it logs out). If the session ends, it says why; `account login`
-connects again. A saved login that cannot get through (the server cannot
-be reached, too many attempts) is tried again by itself, waiting longer
-each time; Enter on the address tries it at once.
-
-On the login screen:
-
-- A Heimdall link may be pasted at the address. A login link names its
-  account and server, and Enter logs in with it (Escape leaves it); an
-  invitation link opens the sign-up with the invitation filled in; a
-  channel link is kept, and the channel added once you are logged in. A
-  login link or invitation at the address shows as stars.
-- **F2** signs up for a new account: the address (a bare name will do
-  with an invitation link), the password twice, an invitation's code or
-  link if you have one, and a note for the server's admins. Enter goes on
-  line by line and signs up on the last. The passwords and the invitation
-  show as stars. If the account must wait for an admin's approval, it
-  says so and goes back to logging in. F2 again or Escape goes back.
-- **F3** logs in with your browser instead of the password, as the
-  address typed: it shows a web address and a short code. Open the
-  address on this or any other device (with a desktop, `DISPLAY` or
-  `WAYLAND_DISPLAY` set, the browser opens too), log in there with your
-  password or a passkey, and type the code; the app logs in once you
-  approve it. A server whose web pages are off says so. Escape gives up.
-- An account with a second factor asks for a code after the password, on
-  the command line (not shown): the authenticator app's code or a backup
-  code. Escape gives up the login.
-
-In the command line, `account password` and `account paste` ask on the
-command line itself, which shows stars until they are answered (Escape
-leaves them); a login link or invitation typed or pasted there shows as
-stars too, and is never brought back by Up.
-
-The screen, top to bottom, one full-width pane above another and no
-borders: a status line (connected or not, your status, talking or not,
-invitations and missed turns waiting), the conversation list, the chosen
-conversation's history, the activity log (everything said, newest last)
-and the command line, which takes the same commands as `heimdall-cli`. The
-terminal's cursor sits on the focused row, so screen readers follow it, and
-the selected row starts with `> ` as well as being shown in reverse.
-`--plain` leaves out reverse and bold text. The screen is only redrawn when
-a key or an event comes.
-
-- **Tab** and **Shift+Tab** move between the list, the history, the
-  activity log and the command line; arrows, Home, End, Page Up and Page
-  Down move in a list.
-- **Enter** on a conversation chooses it; on a voice turn in the history
-  plays it; on a message starts a reply.
-- **F1** or **Control+T** starts talking to the chosen conversation, and
-  stops on the next press (terminals do not report a key being let go).
-- **F2** goes to the command line, **Escape** stops playback, **F12** (or
-  `help`) shows the keys and commands in a pane to scroll through, and
-  **F10**, **Control+Q** or **Control+C** quits.
-- `--audio-driver pipewire|pulse|alsa|oss` chooses the sound system.
+The [installation guide](docs/install.md) has the details, including the
+tools Windows builds need.
 
 ## Using it
 
@@ -460,7 +126,31 @@ an admin to approve it, and the app says so; or the server says why not
 (sign-ups closed, the name taken, the password too short, the invitation
 used up), and the dialog opens again at the box concerned.
 
-Once logged in, the File menu also has:
+Once logged in, File, Account holds what goes with your account to every
+device, in a dialog laid out like NVDA's settings: a list of categories on
+the left, the chosen one's controls on the right, then OK, Cancel and
+Apply.
+
+- Profile: your display name and status message, which people see instead
+  of your address, sealed so the server cannot read them (only your
+  contacts and the members of your conversations get the key); and your
+  status, including Invisible: shown offline to your contacts, though the
+  server still knows you are connected and the members of your
+  conversations still see you in them.
+- Invitations: join invitations from verified contacts at once, the
+  invitations waiting, and inviting someone to this server.
+- Security: change password, login security, your account page.
+- Keys and devices: devices, linking a device, a new recovery key,
+  changing keys, starting over.
+
+File, Settings (Ctrl+comma) holds what this computer does, laid out the
+same way: the talk key and whether to say who can hear when you talk;
+speaking announcements and reading messages out; sounds; how much history
+this computer keeps (10,000 messages and 1,000 turns per conversation,
+200 MB in all, unless you change it) and clearing it; letting scripts
+control Heimdall; and the diagnostic log.
+
+What the Account dialog opens:
 
 - Change password: the current one, then the new one twice, all hidden.
   This device stays logged in (its saved login is replaced); your other
@@ -497,7 +187,7 @@ said.
 
 - Hold the backtick key (`` ` ``, left of 1) to talk to the selected
   conversation; let go to stop. Ctrl+T starts and stops talking instead.
-  Options, Talk key picks another key: press it in the dialog. Keys the
+  Settings, Talking, Talk key picks another key: press it in the dialog. Keys the
   screen reader or moving around needs (Insert, Caps Lock, Tab, Enter,
   Space, the arrows, Home, End, Page Up, Page Down, letters and digits, F1,
   F10) are turned down. Talking stops by itself, and says so, when the
@@ -506,12 +196,28 @@ said.
 - Ctrl+E selects Echo. Ctrl+N new channel (public or invite-only),
   Ctrl+Shift+A add a channel, Ctrl+K add a contact, Ctrl+D remove, Ctrl+W
   who is online. Ctrl+Shift+I invites a contact to the selected channel.
+- The conversation list reads "Testers: channel, 4 can hear, 2 online":
+  can hear counts everyone with a device in the conversation's encrypted
+  group, online or not, visible or not, worked out on this computer;
+  online is who said they are there. Ctrl+Shift+W lists them, each with
+  their display name, address, devices and whether you verified them.
+  Joins and leaves are said as the group changes ("Sam joined Testers"),
+  and, unless you turn it off in Settings, starting to talk says "To
+  Testers, 4 can hear". Before you talk in an invite-only conversation
+  that someone unverified joined since you last spoke there, a message box
+  says who; talking again goes ahead. In a contact's conversation, anyone
+  besides the two of you is named in a warning.
+- Ctrl+Shift+U mutes the selected conversation: its messages and nudges
+  make no sound and are not read out. Conversations, Mute and read aloud
+  also chooses whether its messages are read out, whatever the app's
+  setting. Both go to every device of your account. The Applications key
+  or Shift+F10 on the conversation list opens the conversation's menu.
 - Ctrl+Shift+V shows the safety words for the selected contact, to verify
   them: two rows of twelve words, one for each of you, which you both see
   in the same order. Ctrl+Shift+L links a new device with the code it shows.
   Ctrl+Shift+K opens the Heimdall link on the clipboard.
-- Ctrl+1, Ctrl+2 and Ctrl+3 set your status to available, away or busy;
-  Ctrl+Shift+M sets a status message.
+- Ctrl+1, Ctrl+2, Ctrl+3 and Ctrl+4 set your status to available, away,
+  busy or invisible; Ctrl+Shift+M sets a status message.
 - Ctrl+Shift+S turns spoken announcements on or off. They go through your
   screen reader (NVDA, JAWS and others, via Tolk) and are on by default when
   one is running. Everything announced also lands in the activity log.
@@ -519,8 +225,9 @@ said.
   heard, and only its messages are read out.
 - Ctrl+M writes a message to the selected conversation. Incoming messages
   play a sound and are read out ("Kim in General: on my way"); the
-  conversation list counts unread messages and missed turns. Options, Read
-  messages out turns reading off; Ctrl+Shift+R reads the newest.
+  conversation list counts unread messages and missed turns. Settings,
+  Speech, Read messages out turns reading off; Ctrl+Shift+R reads the
+  newest.
 - Ctrl+G nudges the selected contact, or the selected channel for its
   admins.
 - The history list, below the conversations, shows what this computer
@@ -537,8 +244,8 @@ said.
 - Conversations, How long the server keeps history sets it for a contact
   (the shorter of your two choices counts); Clear history deletes what this
   computer kept.
-- Options, Sounds chooses a sound pack, plays every sound in turn, or makes
-  a new pack from the built-in sounds (see Sounds below).
+- Settings, Sounds chooses a sound pack, plays every sound in turn, or makes
+  a new pack from the built-in sounds (see [sounds](docs/sounds.md)).
 - The Channel menu: Ctrl+I says a channel's admins and rules. Its admins
   can set the longest turn, kick, ban, make others admins, choose which
   servers' accounts may join, how long its history is kept, and its
@@ -553,131 +260,33 @@ said.
   key either way. Banning someone from an invite-only channel moves it to
   a new key too, so the old key and old links stop working.
 - Invitations never add a channel by themselves: they wait in Lists,
-  Invitations (Ctrl+Shift+J) to be joined or declined. Options, "Join
-  invitations from verified contacts at once" skips that for contacts you
-  verified.
+  Invitations (Ctrl+Shift+J) to be joined or declined. Account,
+  Invitations, "Join invitations from verified contacts at once" skips
+  that for contacts you verified.
 - Welcome messages are sealed for members in every channel; you hear one
   when you first join, and Channel info reads it again.
 - F1 lists the keys. Ctrl+L logs out, Ctrl+Q quits.
 
 Your address, and the server if you gave one, are remembered for next time.
 
-## Sounds
+## Documentation
 
-Every sound the apps play can be changed. A sound pack is a folder in the
-`sounds` folder of the app's data folder (`%APPDATA%\Heimdall\sounds` on
-Windows, `~/.local/share/heimdall/sounds` on Linux, `data\sounds` in a
-portable copy), with one file per sound, named after it. WAV, OGG Vorbis,
-FLAC and MP3 work; up to three seconds of each is played. A sound the pack
-has no file for plays the built-in one, so a pack can change only a few.
+Start at the [documentation index](docs/index.md). In it:
 
-The easiest start is Options, Sounds, "Make a new pack from the built-in
-sounds" (in the terminal client: `sounds new NAME`): it writes the built-in
-sounds out as WAV files, with a README listing them, and opens the folder.
-Replace the files you want, then choose the pack again to reload it. To
-share a pack, zip its folder; to install one, unzip it into `sounds`.
+- [Installing and building](docs/install.md)
+- [Logging in](docs/logging-in.md)
+- [Keys and devices](docs/keys-and-devices.md)
+- [The terminal client](docs/terminal-client.md)
+- [The terminal UI](docs/tui.md)
+- [Scripting and the control socket](docs/scripting.md)
+- [Sounds and sound packs](docs/sounds.md)
+- [Troubleshooting](docs/troubleshooting.md)
 
-| File | Plays when |
-|------|------------|
-| `granted` | You can talk |
-| `own_end` | You stop talking |
-| `busy` | You cannot talk: someone else is, or it was refused |
-| `cut_off` | Your turn is ended for you: time limit, admin or room |
-| `time_warning` | Five seconds of your turn are left |
-| `incoming_start` | Someone starts talking |
-| `incoming_end` | Someone stops talking |
-| `connected` | Logged in |
-| `connection_lost` | The connection is lost or the session ends |
-| `contact_online` | A contact comes online |
-| `contact_offline` | A contact goes offline |
-| `invitation` | Someone adds you as a contact or makes you an admin |
-| `keys_changed` | A contact's keys changed |
-
-## Scripting and the control socket
-
-While you are logged in, the app serves a control socket: a local
-connection that scripts and other programs of yours use to work it. They
-can press and release talk, send messages and follow everything the app
-hears, such as a foot pedal script or a status light. Only your own user
-account can open it.
-
-- On Windows it is the named pipe `\\.\pipe\heimdall-control-SID`,
-  where SID is your account's security id, such as `S-1-5-21-...`
-  (`whoami /user` shows it). Only your account can open it, and Heimdall
-  checks that whoever serves it runs as you before sending anything.
-  There is no background service on Windows: the socket is there only
-  while the desktop app runs and is logged in.
-- On Linux it is `$XDG_RUNTIME_DIR/heimdall/control.sock`, readable and
-  writable by you only.
-- `HEIMDALL_SOCKET` set to another pipe name or path moves it.
-
-Each line is one JSON value: a command from your program, or an event
-from Heimdall. As soon as you connect, Heimdall sends the current state
-(who you are, your lists, your status, waiting invitations, whether you
-are talking), then every event as it happens, such as
-`{"Talking":{"on":true,"to":{"kind":"channel","name":"Lobby"},"scripted":true}}`
-or `{"Say":"kim@example.org talking in Lobby."}`. In `Talking`, `to` is
-the conversation of the turn and `scripted` says a program connected to the
-socket asked for it rather than the app. The commands are the ones the app
-itself sends:
-
-```
-{"TalkStart":{"kind":"channel","name":"Lobby"}}
-{"TalkStart":{"kind":"contact","name":"kim@example.org"}}
-"TalkStop"
-{"SendMessage":{"to":{"kind":"channel","name":"Lobby"},"text":"Back in five."}}
-```
-
-Everyday commands are taken: talking, messages, nudges, history and
-playing, status, lists, invitations, links, solo, moderation and server
-administration. Linking a device, new keys, recovery and logging out are
-not: they are done in the program running Heimdall, which alone shows the
-codes and recovery words they involve. A refused command gets
-`{"Say":"That can only be done in the program running Heimdall."}` back.
-
-A turn a script starts shows in the app too, and the app says so; Ctrl+T
-stops it, and so does turning scripting off. This PowerShell script talks
-in Lobby for three seconds, then lets go:
-
-```powershell
-$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$name = "heimdall-control-$sid"
-$pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', $name, 'InOut')
-$pipe.Connect(2000)   # fails if Heimdall is not running
-$writer = New-Object System.IO.StreamWriter($pipe)
-$writer.NewLine = "`n"
-$writer.AutoFlush = $true
-try {
-    $writer.WriteLine('{"TalkStart":{"kind":"channel","name":"Lobby"}}')
-    Start-Sleep -Seconds 3
-} finally {
-    # Runs on Ctrl+C too, so the microphone is never left on.
-    $writer.WriteLine('"TalkStop"')
-    $pipe.WaitForPipeDrain()
-    $pipe.Dispose()
-}
-```
-
-On Linux, `heimdall-cli talk Lobby` and `heimdall-cli stop` do the same
-from a shell, through whichever Heimdall serves the socket: the desktop
-app, the terminal UI, the line client or `heimdall-cli daemon`.
-
-Options, "Let scripts and other programs control Heimdall" turns the
-socket off (it is on unless you turn it off). Only one program serves it
-at a time: if another Heimdall already does, this app says so once and
-scripts reach that one.
-
-## Tests
-
-```
-scripts/test.sh        (or scripts\test.ps1 on Windows)
-```
-
-The engine tests run the client engine against a real server with a fake
-microphone and speaker; they check, among other things, that what crosses
-the wire is not the audio. They start the server program from the
-heimdall-server repository, so the script builds it there first; clone it
-next to this one, or set `HEIMDALL_SERVER` to a server program.
+The desktop app's guide is still to come; until then it is described in
+[Using it](#using-it) above. How the encryption works and what the server
+can see are in the protocol repository:
+[encryption](protocol/docs/encryption.md) and
+[privacy](protocol/docs/privacy.md).
 
 ## How Heimdall is made
 

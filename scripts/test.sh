@@ -10,7 +10,7 @@ if [ -z "${HEIMDALL_SERVER:-}" ]; then
         echo "Clone heimdall-server next to this repository, or set HEIMDALL_SERVER." >&2
         exit 1
     fi
-    (cd "$server" && cargo build --locked -p heimdall-server)
+    (cd "$server" && cargo build --locked -p heimdall-server-bin)
     target=${CARGO_TARGET_DIR:-$server/target}
     export HEIMDALL_SERVER="$(cd "$target/debug" && pwd)/heimdall-server"
 fi

@@ -1,0 +1,116 @@
+# Settings, profiles and who can hear
+
+Heimdall keeps two kinds of settings:
+
+- **Your account's**, which go to every device you use through your
+  sealed vault: your display name, status and status message, joining
+  invitations at once, and each conversation's mute and read-aloud
+  switches. The server keeps the vault but cannot open it.
+- **This computer's**: the talk key, speech, sounds, how much history this
+  computer keeps, scripting and the diagnostic log.
+
+## In the desktop app
+
+File, Account and File, Settings (Ctrl+comma) are laid out like NVDA's
+own settings: a list of categories on the left, the chosen category's
+controls on the right, then OK, Cancel and Apply. Tab moves from the list
+to the controls and on to the buttons; each control has its label just
+before it.
+
+Account:
+
+| Category | What is in it |
+|----------|---------------|
+| Profile | Display name, status (available, away, busy or invisible) and status message. |
+| Invitations | Join invitations from verified contacts at once; the invitations waiting; inviting someone to this server. |
+| Security | Change password; authenticator app, backup codes and passkeys; your account page. |
+| Keys and devices | Devices; linking a device; a new recovery key; changing keys; starting over. |
+
+Settings:
+
+| Category | What is in it |
+|----------|---------------|
+| Talking | The talk key; say who can hear when you start talking (on by default). |
+| Speech | Speak announcements (also Ctrl+Shift+S); read messages out as they come. |
+| Sounds | The sound pack (see [sounds](sounds.md)). |
+| History | Most messages and voice turns kept per conversation, and most space in all (10,000, 1,000 and 200 MB unless you change them); clear all history. |
+| Scripting | Let scripts and other programs control Heimdall (see [scripting](scripting.md)). |
+| Diagnostics | The diagnostic log (off, normal or detailed) and its folder. |
+
+The Status menu (Ctrl+1 to Ctrl+4, Ctrl+Shift+M) and the Conversations
+menu's Mute (Ctrl+Shift+U) and Mute and read aloud are shortcuts to the
+same settings.
+
+## In the terminal clients
+
+`settings list` shows every setting, its value, whose it is and what it
+takes. `settings get NAME` shows one; `settings set NAME VALUE` changes it.
+In `heimdall-tui`, F9 (or `settings` on its own) shows them in a pane:
+Enter on one puts `settings set NAME ` on the command line.
+
+| Name | Whose | Takes |
+|------|-------|-------|
+| `display-name` | account | a name of up to 64 characters, or `none` |
+| `status` | account | `available`, `away`, `busy` or `invisible` |
+| `status-message` | account | up to 100 characters, or `none` |
+| `auto-join` | account | `on` or `off` |
+| `say-listeners` | this computer | `on` or `off` |
+| `sounds` | this computer | a pack's name, or `built-in` |
+| `history-messages` | this computer | a number |
+| `history-turns` | this computer | a number |
+| `history-megabytes` | this computer | a number |
+| `log` | this computer | `off`, `normal` or `detailed` |
+
+A conversation's own switches are under its group: `channel mute`,
+`channel unmute`, `channel read on`, `off` or `default` (and the same
+under `contact`), for the chosen conversation or one named after it.
+
+## Your profile
+
+Your display name and status message are your **profile**. It is sealed
+with a key of your account's that only your contacts and the members of
+your conversations get, so the server knows only your address. People see
+"Sam Jones (sam@example.org)" where they saw the address before, and the
+app falls back to the address for anyone whose profile it has not got.
+When you remove a contact, your account moves to a new profile key, so
+they cannot read your profile from then on. See
+[privacy](../protocol/docs/privacy.md#profiles) for the details.
+
+## Being invisible
+
+Invisible shows you as offline to your contacts, with no status message,
+and leaves you out of the online counts. Talking or writing still shows
+you for that moment. It does not hide everything: the server still knows
+you are connected, and the members of your conversations still see that
+you are in them and count you among those who can hear.
+
+## Who can hear
+
+Each conversation in the list reads like "Testers: channel, 4 can hear, 2
+online". **Can hear** counts every other account with a device in the
+conversation's encrypted group, worked out on your computer: they get the
+keys to what is said there, online or not, visible or not. **Online** is
+who said they are there now.
+
+- Who can hear (Ctrl+Shift+W; `channel hear`, `contact hear`) lists them
+  with their display name, address, how many devices and whether you
+  verified them.
+- When the group changes, the app says so: "Sam joined Testers", "Sam left
+  Testers".
+- Starting to talk says "To Testers, 4 can hear", unless you turn
+  `say-listeners` off.
+- Before you talk in an invite-only conversation that someone you have
+  not verified joined since you last spoke there, the app warns you first
+  (a message box in the desktop app); talking again goes ahead.
+- In a contact's conversation, anyone besides the two of you is named in a
+  warning straight away. Such a device fails the checks every member
+  makes, and is taken out.
+
+## Mute and read aloud
+
+Muting a conversation makes its messages and nudges silent: no sound,
+nothing spoken, though they are still kept in its history. Read aloud can
+be on, off, or follow the app's own setting (Settings, Speech, "Read
+messages out", on by default). The terminal clients do not print a muted
+or not-read-aloud conversation's messages as they come; `history` shows
+them.
