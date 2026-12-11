@@ -1,7 +1,10 @@
 //! What the user types in a terminal client, turned into what to do: the
 //! line client, its one-shot commands and the terminal UI share it.
 
-use crate::engine::{Command, Event, InvitationInfo, Moderate, TalkMode, describe_status};
+use crate::engine::{
+    Command, ContactRequestInfo, Event, InvitationInfo, Moderate, TalkMode, describe_status,
+    volume_words,
+};
 use heimdall_proto::{
     AdminRequest, ChannelInfo, ClientMessage, ContactInfo, DeviceInfo, InviteInfo, InviteRequest,
     Retention, SecurityEvent, SecurityRequest, SignupMode, Status, Target, is_echo,
@@ -40,9 +43,10 @@ impl Item {
                 };
                 let muted = if c.muted { ", muted" } else { "" };
                 format!(
-                    "{}: {kind}, {}{muted}",
+                    "{}: {kind}, {}{muted}{}",
                     c.name,
-                    crate::engine::describe_audience(c.can_hear, c.online)
+                    crate::engine::describe_audience(c.can_hear, c.online),
+                    volume_words(c.volume)
                 )
             }
             Item::Contact(c) if is_echo(&c.name) => {
@@ -65,11 +69,19 @@ impl Item {
                 } else {
                     ", someone else is in this conversation"
                 };
-                let name = match &c.display_name {
-                    Some(shown) => format!("{shown} ({})", c.name),
-                    None => c.name.clone(),
+                let address = if c.address.is_empty() {
+                    &c.name
+                } else {
+                    &c.address
                 };
-                format!("{name}: contact, {state}{verified}{muted}{strangers}")
+                let name = match &c.display_name {
+                    Some(shown) => format!("{shown} ({address})"),
+                    None => address.clone(),
+                };
+                format!(
+                    "{name}: contact, {state}{verified}{muted}{}{strangers}",
+                    volume_words(c.volume)
+                )
             }
         }
     }
@@ -99,6 +111,8 @@ pub enum Input {
     Sounds(String),
     /// The invitations command, with what followed it.
     Invitations(String),
+    /// The contact requests command, with what followed it.
+    ContactRequests(String),
     /// The settings command (`settings list`, `get NAME`, `set NAME VALUE`).
     Settings(crate::settings::Ask),
     /// Answer an item of the history last shown (`history reply N TEXT`).
@@ -398,9 +412,9 @@ Everyday: list (or l) numbers the conversations; go NAME or go NUMBER chooses on
 Commands come in groups: channel, contact, history, account, server, sounds, settings. Each acts on the chosen conversation unless you name one.
 Channels: channel create NAME, or channel create private NAME for an invite-only one. channel join NAME or LINK. channel leave [CHANNEL].
   channel who, channel hear (who can hear, from the encryption, verified or not), channel info, channel share (a link to give out), channel invite NAME. End with in CHANNEL for another than the chosen one, as in channel who in Lobby. ch is short for channel.
-  channel mute and channel unmute; channel read on, off or default reads its messages aloud or not, whatever the app's setting.
+  channel mute and channel unmute; channel read on, off or default reads its messages aloud or not, whatever the app's setting. channel volume PERCENT sets how loud it plays, 0 to 200, or default; a contact's own volume counts too.
   channel invitations lists invitations waiting; channel invitations join N or decline N answers one; channel invitations auto on joins those from verified contacts at once, auto off has them wait.
-Contacts: contact add ADDRESS, contact remove [NAME], contact words [NAME] shows the safety words, contact verify [NAME], contact unverify [NAME], contact accept [NAME] takes their new keys. contact hear [NAME] says who can hear your conversation. contact mute [NAME], contact unmute [NAME], contact read on, off or default [NAME].
+Contacts: contact add ADDRESS, contact remove [NAME], contact words [NAME] shows the safety words, contact verify [NAME], contact unverify [NAME], contact accept [NAME] takes their new keys. contact requests lists who added you; contact requests accept N or decline N answers one. contact hear [NAME] says who can hear your conversation. contact mute [NAME], contact unmute [NAME], contact read on, off or default [NAME]. contact volume PERCENT [NAME] sets how loud they play, everywhere, channels too: 0 to 200, or default.
 History: history [NAME] shows what this device kept, each item with a number. history reply N TEXT answers item N of the history last shown, and history reply last TEXT the newest message from someone else in it; the answer says which message it answers, sealed with it. history original N shows the message that item N answers. history clear [NAME], or history clear all, deletes it from this device. history keep [NAME] DAYS HOURS sets how long the server keeps a conversation's messages and voice; history keep [NAME] off keeps none.
 Account: account devices lists the devices that stay logged in as you; account forget-device N logs out number N. account password changes your password and logs out your other devices. account paste asks for a Heimdall link (not shown) and opens it. account link CODE links a new device. account recovery makes a new recovery key. account recover WORDS restores keys on an unlinked device. account startover makes new keys on an unlinked device. account changekeys shuts out every other device. account login after a disconnect. account logout forgets this computer's login and keys, after asking.
   account security shows your second factors. account totp on sets up an authenticator app; account totp confirm CODE finishes; account totp off CODE turns it off. account backup-codes CODE makes new backup codes. account passkeys lists passkeys; account passkey remove N removes one. account code CODE answers a login that asks for a code. account approve CODE logs in a browser that shows that code.
@@ -474,8 +488,11 @@ pub fn parse(line: &str, ctx: &Context) -> Input {
         (
             "contact",
             "add" | "remove" | "words" | "verify" | "unverify" | "accept" | "hear" | "mute"
-            | "unmute" | "read",
+            | "unmute" | "read" | "volume",
         ) => sub.as_str(),
+        ("contact", "requests" | "request" | "req") => {
+            return Input::ContactRequests(args.to_string());
+        }
         ("history", "show") => "history",
         ("history", "clear" | "keep") => sub.as_str(),
         (
@@ -590,6 +607,14 @@ fn command(group: &str, word: &str, rest: &str, ctx: &Context) -> Input {
             Ok(target) => Input::Engine(Command::SetMuted(target, word == "mute")),
             Err(e) => Input::Say(e),
         },
+        "volume" => {
+            let (level, name) = split_word(rest);
+            match (volume(&level), chosen(name, ctx)) {
+                (Some(level), Ok(target)) => Input::Engine(Command::SetVolume(target, level)),
+                (None, _) => need(VOLUME_NEEDED),
+                (_, Err(e)) => Input::Say(e),
+            }
+        }
         "read" => {
             let (how, name) = split_word(rest);
             match (read_aloud(&how), chosen(name, ctx)) {
@@ -1019,6 +1044,10 @@ fn channel_command(rest: &str, ctx: &Context) -> Input {
                 "mute" | "unmute" => {
                     Input::Engine(Command::SetMuted(Target::Channel(channel), sub == "mute"))
                 }
+                "volume" => match volume(args) {
+                    Some(level) => Input::Engine(Command::SetVolume(Target::Channel(channel), level)),
+                    None => need(VOLUME_NEEDED),
+                },
                 "read" => match read_aloud(&args.to_lowercase()) {
                     Some(read) => {
                         Input::Engine(Command::SetReadAloud(Target::Channel(channel), read))
@@ -1261,10 +1290,112 @@ pub fn invitations(
     }
 }
 
+const VOLUME_NEEDED: &str = "a volume in percent, 0 to 200, or default";
+
+/// A volume as typed: 150, 150%, or default (100).
+fn volume(word: &str) -> Option<u16> {
+    let word = word.trim().to_lowercase();
+    if matches!(word.as_str(), "default" | "normal" | "reset") {
+        return Some(100);
+    }
+    word.trim_end_matches('%')
+        .parse::<u16>()
+        .ok()
+        .filter(|v| *v <= heimdall_proto::MAX_VOLUME)
+}
+
+/// The contact requests command: lists those who added you, or accepts
+/// (adds back) or declines the one numbered.
+pub fn contact_requests(arg: &str, waiting: &[ContactRequestInfo]) -> Result<Command, String> {
+    let words: Vec<&str> = arg.split_whitespace().collect();
+    let pick = |n: Option<&&str>| -> Result<String, String> {
+        n.and_then(|n| n.parse::<usize>().ok())
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|n| waiting.get(n))
+            .map(|r| r.address.clone())
+            .ok_or_else(|| "Give the request's number from contact requests.".to_string())
+    };
+    match words.first().map(|w| w.to_lowercase()).as_deref() {
+        None | Some("list") => {
+            let mut lines: Vec<String> = waiting
+                .iter()
+                .enumerate()
+                .map(|(n, r)| format!("{}: {} wants to add you as a contact.", n + 1, r.who()))
+                .collect();
+            if lines.is_empty() {
+                lines.push("No contact requests waiting.".into());
+            } else {
+                lines.push(
+                    "Accept with contact requests accept N, or decline with contact requests decline N. Declining does not tell them.".into(),
+                );
+            }
+            Err(lines.join("\n"))
+        }
+        Some("accept" | "add" | "yes") => Ok(Command::AddContact(pick(words.get(1))?)),
+        Some("decline" | "reject" | "no") => Ok(Command::DeclineContact(pick(words.get(1))?)),
+        _ => Err("Type contact requests, then accept N or decline N.".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use heimdall_proto::Availability;
+
+    #[test]
+    fn volumes_are_set_for_contacts_and_channels() {
+        let current = Target::Channel("Lobby".into());
+        let set = |line| match run(line, Some(&current)) {
+            Input::Engine(Command::SetVolume(t, v)) => Some((t, v)),
+            _ => None,
+        };
+        assert_eq!(set("channel volume 50"), Some((current.clone(), 50)));
+        assert_eq!(set("channel volume 150%"), Some((current.clone(), 150)));
+        assert_eq!(set("channel volume default"), Some((current.clone(), 100)));
+        assert_eq!(set("channel volume 250"), None);
+        assert_eq!(
+            set("contact volume 120 Sam"),
+            Some((Target::Contact("Sam@example.org".into()), 120))
+        );
+    }
+
+    #[test]
+    fn contact_requests_are_listed_and_answered() {
+        let waiting = vec![
+            ContactRequestInfo {
+                name: "kim".into(),
+                address: "kim@example.org".into(),
+                display_name: None,
+                since: 1,
+            },
+            ContactRequestInfo {
+                name: "lee@example.net".into(),
+                address: "lee@example.net".into(),
+                display_name: Some("Lee Park".into()),
+                since: 2,
+            },
+        ];
+        let list = contact_requests("", &waiting).unwrap_err();
+        assert!(list.contains("1: kim@example.org wants to add you as a contact."));
+        assert!(list.contains("2: Lee Park (lee@example.net) wants"));
+        assert_eq!(
+            contact_requests("accept 2", &waiting),
+            Ok(Command::AddContact("lee@example.net".into()))
+        );
+        assert_eq!(
+            contact_requests("decline 1", &waiting),
+            Ok(Command::DeclineContact("kim@example.org".into()))
+        );
+        assert!(contact_requests("accept 3", &waiting).is_err());
+        assert_eq!(
+            contact_requests("", &[]).unwrap_err(),
+            "No contact requests waiting."
+        );
+        assert!(matches!(
+            run("contact requests accept 1", None),
+            Input::ContactRequests(a) if a == "accept 1"
+        ));
+    }
 
     #[test]
     fn help_shows_admin_commands_only_to_admins() {

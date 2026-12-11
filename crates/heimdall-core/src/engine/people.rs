@@ -47,6 +47,9 @@ pub(super) struct ConversationPrefs {
     /// Read its messages aloud, or not, whatever the app's own setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) read_aloud: Option<bool>,
+    /// How loud its voices play, in percent; `None` is 100.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) volume: Option<u16>,
 }
 
 impl ConversationPrefs {
@@ -586,6 +589,23 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             .unwrap_or_default()
     }
 
+    /// How loud a turn plays, as a gain: the conversation's volume, and in
+    /// a channel also the talker's own, if they are a contact.
+    pub(super) fn gain_for(&self, heard: Option<&Target>, talker: Option<&str>) -> f32 {
+        let percent = |prefs: ConversationPrefs| f32::from(prefs.volume.unwrap_or(100)) / 100.0;
+        let mut gain = heard.map_or(1.0, |t| percent(self.prefs(t)));
+        if let (Some(Target::Channel(_)), Some(address)) = (heard, talker)
+            && let Some(c) = self
+                .vault
+                .contacts
+                .iter()
+                .find(|c| c.added && self.contact_address(&c.name) == address)
+        {
+            gain *= percent(self.prefs(&Target::Contact(c.name.clone())));
+        }
+        gain
+    }
+
     /// Whether a room is muted.
     pub(super) fn muted(&self, id: &str) -> bool {
         self.rooms
@@ -608,13 +628,14 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         change(&mut now);
         let name = target_name(&target).to_string();
         self.say(format!(
-            "{name}: {}; messages {}.",
+            "{name}: {}; messages {}; volume {}%.",
             if now.muted { "muted" } else { "not muted" },
             match now.read_aloud {
                 Some(true) => "read aloud",
                 Some(false) => "not read aloud",
                 None => "read aloud as the app's setting says",
-            }
+            },
+            now.volume.unwrap_or(100)
         ));
         self.edit(move |v| {
             let prefs = v.conversations.entry(key.clone()).or_default();

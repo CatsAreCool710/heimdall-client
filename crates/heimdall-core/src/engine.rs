@@ -375,6 +375,10 @@ pub enum Command {
     /// Join invitations from verified contacts at once, or have every
     /// invitation wait.
     SetAutoJoin(bool),
+    /// Turn down someone who added you as a contact (by name or address,
+    /// from [`Event::ContactRequests`]). They are not told. To accept,
+    /// add them back: [`Command::AddContact`].
+    DeclineContact(String),
     /// Add a channel from a link someone shared.
     JoinLink(String),
     /// Make a link to a channel, to share: [`Event::ChannelLink`].
@@ -401,6 +405,10 @@ pub enum Command {
     /// Read a conversation's messages aloud, or not; `None` follows the
     /// app's own setting.
     SetReadAloud(Target, Option<bool>),
+    /// How loud a conversation's voices play, in percent (0 to
+    /// [`heimdall_proto::MAX_VOLUME`], 100 as they come). A contact's is
+    /// their voice everywhere, channels included.
+    SetVolume(Target, u16),
     /// A channel admin's command, or [`Moderate::Show`] for anyone.
     Moderate {
         channel: String,
@@ -526,6 +534,32 @@ pub struct InvitationInfo {
     pub verified: bool,
 }
 
+/// Someone who added you as a contact, waiting for you to accept (add
+/// them back) or decline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactRequestInfo {
+    /// What commands name them by.
+    pub name: String,
+    /// Their full address, name@domain, as shown to people.
+    pub address: String,
+    /// The name they chose to be shown by, once they shared it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// When they added you (Unix time).
+    pub since: u64,
+}
+
+impl ContactRequestInfo {
+    /// How it reads in a list: "Jill Ticket (jill@example.org)", or the
+    /// address alone.
+    pub fn who(&self) -> String {
+        match &self.display_name {
+            Some(shown) => format!("{shown} ({})", self.address),
+            None => self.address.clone(),
+        }
+    }
+}
+
 /// From the engine to the UI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Event {
@@ -595,6 +629,8 @@ pub enum Event {
         waiting: Vec<InvitationInfo>,
         auto_join: bool,
     },
+    /// People who added you as a contact and wait for an answer.
+    ContactRequests { waiting: Vec<ContactRequestInfo> },
     /// A link to a channel, to copy or show. For an invite-only channel it
     /// lets whoever holds it join, until the channel moves to a new key.
     ChannelLink {
@@ -812,6 +848,25 @@ pub trait Speaker {
     fn voice_frame(&mut self, stream: u32, seq: u32, payload: &[u8]);
     fn voice_ended(&mut self, stream: u32);
     fn tone(&mut self, tone: Tone);
+    /// How loud to play an incoming turn, from its start: 1.0 as it
+    /// comes. Speakers that cannot change it ignore it.
+    fn voice_gain(&mut self, _stream: u32, _gain: f32) {}
+}
+
+/// How a list row gives a volume set: ", volume 150%", or nothing as
+/// it comes.
+pub fn volume_words(volume: Option<u16>) -> String {
+    match volume {
+        Some(v) if v != 100 => format!(", volume {v}%"),
+        _ => String::new(),
+    }
+}
+
+/// What is said when someone adds you as a contact.
+pub fn contact_request_text(address: &str) -> String {
+    format!(
+        "{address} wants to add you as a contact. Answer it under Invitations, or with contact requests."
+    )
 }
 
 /// What is said when the server plans a restart: "The server restarts in 5
@@ -2824,6 +2879,49 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         (self.events)(event);
     }
 
+    /// Those who added us and wait for an answer, oldest first.
+    fn contact_requests(&self) -> Vec<ContactRequestInfo> {
+        let mut waiting: Vec<ContactRequestInfo> = self
+            .vault
+            .contacts
+            .iter()
+            .filter(|c| !c.added)
+            .map(|c| {
+                let address = self.full_address(&c.name);
+                ContactRequestInfo {
+                    name: c.name.clone(),
+                    display_name: self.display_name_of(&self.contact_address(&c.name)),
+                    address,
+                    since: c.since,
+                }
+            })
+            .collect();
+        waiting.sort_by_key(|r| r.since);
+        waiting
+    }
+
+    /// Turns down a contact request: they stay out of the list, and are
+    /// not told. Kept as a removed contact, so their keys are still
+    /// checked if they come back.
+    fn decline_contact(&mut self, who: &str) -> Vec<Out> {
+        let address = self.contact_address(who.trim());
+        let Some(name) = self
+            .vault
+            .contacts
+            .iter()
+            .find(|c| !c.added && self.contact_address(&c.name) == address)
+            .map(|c| c.name.clone())
+        else {
+            self.say(format!("No contact request from {address}."));
+            return Vec::new();
+        };
+        let shown = self.full_address(&address);
+        self.say(format!(
+            "Declined {shown}. They are not told, and stay out of your contacts."
+        ));
+        self.edit(move |v| v.remove_contact(&name))
+    }
+
     fn contact(&self, name: &str) -> Option<&SavedContact> {
         self.vault
             .contacts
@@ -2836,8 +2934,28 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         address_key(local, domain.unwrap_or(&self.domain))
     }
 
+    /// Someone's full address as shown to people, name@domain, with the
+    /// name spelled as the contact list or the directory has it.
+    fn full_address(&self, address: &str) -> String {
+        let address = self.contact_address(address);
+        let spelled = self
+            .vault
+            .contacts
+            .iter()
+            .find(|c| self.contact_address(&c.name) == address)
+            .map(|c| c.name.clone())
+            .or_else(|| self.directory.get(&address).map(|l| l.name.clone()));
+        match (spelled, heimdall_proto::split_address(&address).1) {
+            (Some(spelled), Some(domain)) => {
+                format!("{}@{domain}", heimdall_proto::split_address(&spelled).0)
+            }
+            _ => address,
+        }
+    }
+
     /// How to call someone: the display name they shared, their contact
     /// name, the directory's spelling, or the start of their address.
+    /// Short, as it is said often; lists and requests show the full address.
     fn display(&self, address: &str) -> String {
         let address = self.contact_address(address);
         if let Some(name) = self.display_name_of(&address) {
@@ -2887,11 +3005,13 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 private: self.is_private(&name),
                 muted: prefs.muted,
                 read_aloud: prefs.read_aloud,
+                volume: prefs.volume,
                 name,
             });
         }
         let mut contacts = vec![ContactInfo {
             name: ECHO.into(),
+            address: ECHO.into(),
             display_name: None,
             online: true,
             mutual: true,
@@ -2901,6 +3021,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             strangers: Vec::new(),
             muted: false,
             read_aloud: None,
+            volume: None,
         }];
         for c in self.vault.contacts.clone().into_iter().filter(|c| c.added) {
             let address = self.contact_address(&c.name);
@@ -2909,6 +3030,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             let prefs = self.prefs(&Target::Contact(c.name.clone()));
             contacts.push(ContactInfo {
                 name: c.name.clone(),
+                address: self.full_address(&address),
                 display_name: self.display_name_of(&address),
                 online,
                 mutual: self.mutual(&c),
@@ -2929,6 +3051,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 strangers: self.strangers(&id),
                 muted: prefs.muted,
                 read_aloud: prefs.read_aloud,
+                volume: prefs.volume,
             });
         }
         self.emit(Event::Lists { channels, contacts });
@@ -2936,6 +3059,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             waiting: self.invitations(),
             auto_join: self.vault.auto_join,
         });
+        let requests = self.contact_requests();
+        self.emit(Event::ContactRequests { waiting: requests });
     }
 
     /// Says when contacts come online or go.
@@ -4303,7 +4428,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             && !c.added
             && (c.keys().contains(&identity.identity_key) || c.new_key.as_ref() == Some(&key))
         {
-            self.say(format!("Added {name}. You can talk to each other now."));
+            let shown = self.full_address(address);
+            self.say(format!("Added {shown}. You can talk to each other now."));
             return self.edit(move |v| {
                 if let Some(c) = v
                     .contacts
@@ -4333,7 +4459,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             }
         };
         self.say(format!(
-            "Added {name}. You can talk once {name} adds you back."
+            "Added {}. You can talk once they add you back.",
+            self.full_address(address)
         ));
         let (key, verified, new_key) = self.trust_for(&name, &key);
         let saved = SavedContact {
@@ -4422,9 +4549,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         match self.contact(&name).cloned() {
             None => {
                 self.speaker.tone(Tone::Invitation);
-                self.say(format!(
-                    "{name} added you as a contact. Add {name} back to talk to each other."
-                ));
+                {
+                    let shown = self.full_address(&address);
+                    self.say(contact_request_text(&shown));
+                }
                 // Someone removed before, back with other keys: the server
                 // alone may be behind it.
                 let (key, verified, new_key) = self.trust_for(&name, &key);
@@ -4473,9 +4601,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     out.push(room(RoomRequest::Close { room: mine }));
                 } else {
                     self.speaker.tone(Tone::Invitation);
-                    self.say(format!(
-                        "{name} added you as a contact. Add {name} back to talk to each other."
-                    ));
+                    {
+                        let shown = self.full_address(&address);
+                        self.say(contact_request_text(&shown));
+                    }
                 }
                 out.extend(self.edit(move |v| {
                     if let Some(c) = v
@@ -5046,6 +5175,21 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         );
         tracing::debug!(stream, held, "incoming turn");
         self.speaker.voice_started(stream);
+        let gain = {
+            let incoming = &self.streams[&stream];
+            let heard = match &incoming.source {
+                Source::Echo => None,
+                Source::Room(id) => self.rooms.get(id).map(|r| r.conversation.clone()),
+            };
+            let talker = incoming
+                .talker
+                .as_ref()
+                .map(|(address, _)| address.as_str());
+            self.gain_for(heard.as_ref(), talker)
+        };
+        if gain != 1.0 {
+            self.speaker.voice_gain(stream, gain);
+        }
         self.speaker.tone(Tone::IncomingStart);
         let early = std::mem::take(&mut self.early);
         for (at, bytes) in early {
@@ -5508,6 +5652,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             Command::CreatePrivateChannel(name) => self.create_private_channel(name),
             Command::InviteToChannel { channel, who } => self.invite_to_channel(&channel, &who),
             Command::AcceptInvitation(id) => self.answer_invitation(&id, true),
+            Command::DeclineContact(who) => self.decline_contact(&who),
             Command::DeclineInvitation(id) => self.answer_invitation(&id, false),
             Command::SetAutoJoin(on) => self.set_auto_join(on),
             Command::JoinLink(text) => self.join_link(&text),
@@ -5677,6 +5822,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             }
             Command::SetMuted(to, muted) => self.set_prefs(to, move |p| p.muted = muted),
             Command::SetReadAloud(to, read) => self.set_prefs(to, move |p| p.read_aloud = read),
+            Command::SetVolume(to, percent) => {
+                let percent = percent.min(heimdall_proto::MAX_VOLUME);
+                self.set_prefs(to, move |p| p.volume = (percent != 100).then_some(percent))
+            }
             Command::SafetyWords(name) => {
                 let Some(c) = self.contact(&name).cloned() else {
                     return Ok(Vec::new());
@@ -6678,6 +6827,11 @@ impl<T: Speaker> Speaker for Option<T> {
     fn tone(&mut self, tone: Tone) {
         if let Some(s) = self {
             s.tone(tone);
+        }
+    }
+    fn voice_gain(&mut self, stream: u32, gain: f32) {
+        if let Some(s) = self {
+            s.voice_gain(stream, gain);
         }
     }
 }

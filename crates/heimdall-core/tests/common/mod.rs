@@ -307,6 +307,9 @@ impl Speaker for FakeSpeaker {
     fn tone(&mut self, tone: Tone) {
         self.0.lock().unwrap().push(format!("tone {tone:?}"));
     }
+    fn voice_gain(&mut self, _stream: u32, gain: f32) {
+        self.0.lock().unwrap().push(format!("gain {gain}"));
+    }
 }
 
 /// A local port for one test's server, which no other test gets.
@@ -559,7 +562,8 @@ pub async fn share_channel(kim: &mut Client, sam: &mut Client, channel: &str) ->
 /// encryption set up.
 pub async fn befriend(kim: &mut Client, sam: &mut Client) {
     kim.send(Command::AddContact("Sam@example.org".into()));
-    sam.wait_say("Kim added you as a contact").await;
+    sam.wait_say("kim@example.org wants to add you as a contact")
+        .await;
     sam.send(Command::AddContact("Kim".into()));
     // Mutual, and each sees the other there: a device says it is there
     // only once everyone in the room's group checks out, which is also

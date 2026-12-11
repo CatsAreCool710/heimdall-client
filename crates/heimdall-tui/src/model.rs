@@ -10,7 +10,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use heimdall_core::commands::{self, Context, Input, Item};
 use heimdall_core::control;
 use heimdall_core::engine::{
-    self, Command, Event, InvitationInfo, LoginLink, Refusal, TalkMode, describe_status, printable,
+    self, Command, ContactRequestInfo, Event, InvitationInfo, LoginLink, Refusal, TalkMode,
+    describe_status, printable,
 };
 use heimdall_core::history::{HistoryItem, ItemKind};
 use heimdall_core::links::{self, HeimdallLink};
@@ -522,6 +523,8 @@ pub struct Model {
     pub own_status: Option<Status>,
     pub admin: bool,
     pub invitations: Vec<InvitationInfo>,
+    /// People who added us, waiting for an answer.
+    pub contact_requests: Vec<ContactRequestInfo>,
     pub auto_join: bool,
     /// The login was turned down.
     pub refused: bool,
@@ -579,6 +582,7 @@ impl Model {
             own_status: None,
             admin: false,
             invitations: Vec::new(),
+            contact_requests: Vec::new(),
             auto_join: false,
             refused: false,
             quitting: false,
@@ -805,6 +809,11 @@ impl Model {
             0 => {}
             1 => parts.push("1 invitation waiting".to_string()),
             n => parts.push(format!("{n} invitations waiting")),
+        }
+        match self.contact_requests.len() {
+            0 => {}
+            1 => parts.push("1 contact request".to_string()),
+            n => parts.push(format!("{n} contact requests")),
         }
         let missed: u32 = self.missed.iter().map(|(_, n)| n).sum();
         match missed {
@@ -1714,6 +1723,12 @@ impl Model {
                     Err(text) => self.say(text),
                 }
             }
+            Input::ContactRequests(arg) => {
+                match commands::contact_requests(&arg, &self.contact_requests) {
+                    Ok(command) => return self.engine_command(command),
+                    Err(text) => self.say(text),
+                }
+            }
             Input::Say(text) => self.say(text),
             Input::Missed => {
                 if self.missed.is_empty() {
@@ -1941,6 +1956,7 @@ impl Model {
                 self.auto_join = auto_join;
                 self.settings.auto_join = auto_join;
             }
+            Event::ContactRequests { waiting } => self.contact_requests = waiting,
             Event::ChannelLink {
                 channel,
                 link,
@@ -2446,6 +2462,38 @@ mod tests {
         ));
         assert!(matches!(&m.key(key(KeyCode::F(10)))[..], [Action::Quit]));
         assert!(matches!(&m.key(ctrl('q'))[..], [Action::Quit]));
+    }
+
+    #[test]
+    fn contact_requests_show_and_are_answered() {
+        let mut m = connected();
+        m.event(Event::ContactRequests {
+            waiting: vec![ContactRequestInfo {
+                name: "Sam".into(),
+                address: "Sam@example.org".into(),
+                display_name: None,
+                since: 1,
+            }],
+        });
+        assert!(m.status_line().contains("1 contact request"));
+        m.focus = Focus::Command;
+        type_text(&mut m, "contact requests");
+        assert!(m.key(key(KeyCode::Enter)).is_empty());
+        assert!(
+            m.log
+                .iter()
+                .any(|l| l == "1: Sam@example.org wants to add you as a contact.")
+        );
+        type_text(&mut m, "contact requests accept 1");
+        let a = m.key(key(KeyCode::Enter));
+        assert!(
+            matches!(&a[..], [Action::Engine(Command::AddContact(who))] if who == "Sam@example.org")
+        );
+        type_text(&mut m, "ct requests decline 1");
+        let a = m.key(key(KeyCode::Enter));
+        assert!(
+            matches!(&a[..], [Action::Engine(Command::DeclineContact(who))] if who == "Sam@example.org")
+        );
     }
 
     #[test]

@@ -111,7 +111,7 @@ with it.
 
 The Applications key, Shift+F10 or a right-click opens the selected
 conversation's menu: Talk, Write a message, Play missed turns, Who can
-hear, Mute or Unmute, Mute and read aloud, Verify (a contact) and Remove.
+hear, Mute or Unmute, Mute, volume and read aloud, Verify (a contact) and Remove.
 A right-click acts on the row that is selected, so select the row first.
 
 ### Talking
@@ -237,7 +237,7 @@ from any other message.
 - **Ctrl+G** (Talk, Nudge) gets the selected contact's attention with a
   sound and "Kim nudged you". In a channel, only its admins can nudge.
 - File, Settings, Speech, "Read messages out as they come" turns reading
-  off for all conversations; Conversations, Mute and read aloud sets it
+  off for all conversations; Conversations, Mute, volume and read aloud sets it
   for one.
 
 ### Missed voice
@@ -292,7 +292,7 @@ lists them.
 | New channel... | Ctrl+N | Asks for a name, then who can join: public (anyone on the server can find it by name; the server can see who is in it) or invite only (only people its members invite; the server does not know its name). |
 | Add channel... | Ctrl+Shift+A | Adds an existing channel by its name, or by a link to it. |
 | Add contact... | Ctrl+K | Adds a person by name or address, as in `kim` or `kim@example.org`. You can talk once they add you back. |
-| Invitations... | Ctrl+Shift+J | Lists the invitations to channels that wait for you, to join or decline. |
+| Invitations... | Ctrl+Shift+J | Lists the people who added you as a contact and the invitations to channels that wait for you. Accept or decline a contact request, join or decline an invitation. Declining a contact request does not tell them. |
 | Remove selected... | Ctrl+D | Removes the selected conversation, after asking. Removing a contact closes the conversation for both of you. |
 | Verify contact... | Ctrl+Shift+V | Shows the safety words to compare with the selected contact. See [verifying](#verifying-a-contact). |
 | How long the server keeps history... | | For the selected contact: how long the server keeps messages and voice for whoever was away. The shorter of your two choices counts. |
@@ -300,10 +300,10 @@ lists them.
 | Who is online | Ctrl+W | Says who is in the selected channel now. |
 | Who can hear | Ctrl+Shift+W | Lists everyone who can hear the selected conversation, from its encryption: display name, address, devices and whether you verified them. |
 | Mute | Ctrl+Shift+U | A tick box: the selected conversation's messages and nudges make no sound and are not spoken. They are still kept. |
-| Mute and read aloud... | | Mute, and whether its messages are read aloud: on, off, or as the app's setting says. |
+| Mute, volume and read aloud... | | Mute; the volume, 0% to 200%; and whether its messages are read aloud: on, off, or as the app's setting says. A contact's volume is their voice everywhere, channels included; in a channel, its volume and the talker's multiply. |
 | Clear activity log | | Empties the activity box. |
 
-Mute and read aloud go to every device of your account.
+Mute, volume and read aloud go to every device of your account.
 
 ### Channel
 

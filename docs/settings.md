@@ -39,7 +39,7 @@ Settings:
 | Window | Whether closing, minimising or starting puts Heimdall in the notification area (all off at first). |
 
 The Status menu (Ctrl+1 to Ctrl+4, Ctrl+Shift+M) and the Conversations
-menu's Mute (Ctrl+Shift+U) and Mute and read aloud are shortcuts to the
+menu's Mute (Ctrl+Shift+U) and Mute, volume and read aloud are shortcuts to the
 same settings.
 
 ## In the terminal clients
@@ -115,7 +115,7 @@ comes back once the check is done, usually within a few seconds.
   warning straight away. Such a device fails the checks every member
   makes, and is taken out.
 
-## Mute and read aloud
+## Mute, volume and read aloud
 
 Muting a conversation makes its messages and nudges silent: no sound,
 nothing spoken, though they are still kept in its history. Read aloud can
@@ -123,3 +123,9 @@ be on, off, or follow the app's own setting (Settings, Speech, "Read
 messages out", on by default). The terminal clients do not print a muted
 or not-read-aloud conversation's messages as they come; `history` shows
 them.
+
+Volume is how loud a conversation's voices play, from 0% to 200%; 100% is
+as they come. A contact's volume is their voice wherever you hear it, in
+channels too. A channel's volume is everyone in it, and multiplies with
+each contact's own: a channel at 50% and Kim at 150% plays Kim at 75%
+there. Muting does not lower the volume; a volume of 0% does.

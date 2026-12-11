@@ -15,8 +15,8 @@ use std::time::Instant;
 
 use heimdall_core::control;
 use heimdall_core::engine::{
-    self, Command, Event, Handle, InvitationInfo, Login, LoginLink, Moderate, Secret,
-    describe_status,
+    self, Command, ContactRequestInfo, Event, Handle, InvitationInfo, Login, LoginLink, Moderate,
+    Secret, describe_status, volume_words,
 };
 use heimdall_core::history::{HistoryItem, ItemKind, Original, Placed};
 use heimdall_core::links;
@@ -146,8 +146,8 @@ const QUIT_ARGUMENT: &str = "--quit";
 /// The keys help, after the line about the talk key.
 const KEYS_HELP: &str = "Ctrl+T starts talking, and Ctrl+T again stops, from anywhere in the window.\n\
 Ctrl+E selects Echo, the test contact that plays back what you say.\n\
-Ctrl+N makes a new channel, public or invite-only. Ctrl+Shift+A adds an existing channel. Ctrl+K adds a contact. Ctrl+Shift+I invites a contact to the selected channel. Ctrl+Shift+J shows invitations waiting.\n\
-Ctrl+D removes the selected conversation. Ctrl+W says who is online in the selected channel. Ctrl+Shift+W lists who can hear the selected conversation, from its encryption, and whether each is verified. Ctrl+Shift+U mutes or unmutes it; Conversations, Mute and read aloud also sets whether its messages are read out. The Applications key or Shift+F10 on the conversation list opens its menu. Channels and contacts are on two tabs; Ctrl+Tab and Ctrl+Shift+Tab move between them, and the selected row of the tab shown is the one you talk to.\n\
+Ctrl+N makes a new channel, public or invite-only. Ctrl+Shift+A adds an existing channel. Ctrl+K adds a contact. Ctrl+Shift+I invites a contact to the selected channel. Ctrl+Shift+J shows contact requests and invitations waiting.\n\
+Ctrl+D removes the selected conversation. Ctrl+W says who is online in the selected channel. Ctrl+Shift+W lists who can hear the selected conversation, from its encryption, and whether each is verified. Ctrl+Shift+U mutes or unmutes it; Conversations, Mute, volume and read aloud also sets how loud it plays and whether its messages are read out. The Applications key or Shift+F10 on the conversation list opens its menu. Channels and contacts are on two tabs; Ctrl+Tab and Ctrl+Shift+Tab move between them, and the selected row of the tab shown is the one you talk to.\n\
 Ctrl+Shift+V shows the safety words to compare with the selected contact, to verify them.\n\
 Ctrl+M writes a message to the selected conversation. Ctrl+G nudges the selected contact, or the selected channel for its admins.\n\
 Ctrl+P plays the missed turns of the selected conversation; Ctrl+Shift+P plays the last one again; Ctrl+Shift+X stops playing. Ctrl+Shift+R reads the newest unread message.\n\
@@ -306,9 +306,10 @@ impl Item {
                 };
                 let muted = if c.muted { ", muted" } else { "" };
                 format!(
-                    "{}: {kind}, {}{muted}",
+                    "{}: {kind}, {}{muted}{}",
                     c.name,
-                    engine::describe_audience(c.can_hear, c.online)
+                    engine::describe_audience(c.can_hear, c.online),
+                    volume_words(c.volume)
                 )
             }
             Item::Contact(c) if is_echo(&c.name) => {
@@ -331,11 +332,19 @@ impl Item {
                 } else {
                     ", someone else is in this conversation"
                 };
-                let name = match &c.display_name {
-                    Some(shown) => format!("{shown} ({})", c.name),
-                    None => c.name.clone(),
+                let address = if c.address.is_empty() {
+                    &c.name
+                } else {
+                    &c.address
                 };
-                format!("{name}: contact, {state}{verified}{muted}{strangers}")
+                let name = match &c.display_name {
+                    Some(shown) => format!("{shown} ({address})"),
+                    None => address.clone(),
+                };
+                format!(
+                    "{name}: contact, {state}{verified}{muted}{}{strangers}",
+                    volume_words(c.volume)
+                )
             }
         }
     }
@@ -417,6 +426,8 @@ struct App {
     channel_private: bool,
     /// Invitations to channels waiting for an answer.
     invitations: Vec<InvitationInfo>,
+    /// People who added us, waiting for an answer.
+    contact_requests: Vec<ContactRequestInfo>,
     /// Invitations from verified contacts join at once.
     auto_join: bool,
     status: Status,
@@ -1409,6 +1420,7 @@ impl App {
                 self.invitations = waiting;
                 self.auto_join = auto_join;
             }
+            Event::ContactRequests { waiting } => self.contact_requests = waiting,
             Event::ChannelLink {
                 channel,
                 link,
@@ -2197,31 +2209,54 @@ fn action(app: &Shared, id: i32) {
             }
         }
         ID_INVITATIONS => {
-            let waiting = app.borrow().invitations.clone();
-            if waiting.is_empty() {
-                app.borrow_mut().say("No invitations waiting.");
+            let (requests, waiting) = {
+                let app = app.borrow();
+                (app.contact_requests.clone(), app.invitations.clone())
+            };
+            if requests.is_empty() && waiting.is_empty() {
+                app.borrow_mut()
+                    .say("No invitations or contact requests waiting.");
                 return;
             }
-            let labels: Vec<String> = waiting
+            let mut labels: Vec<String> = requests
                 .iter()
-                .map(|i| {
-                    let kind = if i.private {
-                        "the invite-only channel "
-                    } else {
-                        ""
-                    };
-                    let stranger = if i.contact {
-                        ""
-                    } else {
-                        ", not in your contacts"
-                    };
-                    format!("{}{stranger}: {kind}{}", i.from, i.channel)
-                })
+                .map(|r| format!("{}: wants to add you as a contact", r.who()))
                 .collect();
-            let Some(n) = choose(&frame, "Invitations waiting:", "Invitations", &labels, 0) else {
+            labels.extend(waiting.iter().map(|i| {
+                let kind = if i.private {
+                    "the invite-only channel "
+                } else {
+                    ""
+                };
+                let stranger = if i.contact {
+                    ""
+                } else {
+                    ", not in your contacts"
+                };
+                format!("{}{stranger}: {kind}{}", i.from, i.channel)
+            }));
+            let Some(n) = choose(&frame, "Waiting for an answer:", "Invitations", &labels, 0)
+            else {
                 return;
             };
-            let Some(invitation) = waiting.get(n) else {
+            if let Some(request) = requests.get(n) {
+                let answers = ["Accept".to_string(), "Decline".to_string()];
+                let question = format!(
+                    "Add {} as a contact? Declining does not tell them.",
+                    request.address
+                );
+                match choose(&frame, &question, "Contact request", &answers, 0) {
+                    Some(0) => app
+                        .borrow()
+                        .send(Command::AddContact(request.address.clone())),
+                    Some(_) => app
+                        .borrow()
+                        .send(Command::DeclineContact(request.address.clone())),
+                    None => {}
+                }
+                return;
+            }
+            let Some(invitation) = waiting.get(n - requests.len()) else {
                 return;
             };
             let answers = ["Join".to_string(), "Decline".to_string()];
@@ -2820,12 +2855,16 @@ fn conversation_menu(app: &Shared) {
             } else {
                 "Mut&e\tCtrl+Shift+U"
             },
-            "Its messages and nudges make no sound and are not spoken",
+            if matches!(item, Item::Contact(_)) {
+                "Their messages and nudges make no sound and are not spoken"
+            } else {
+                "Its messages and nudges make no sound and are not spoken"
+            },
         )
         .append_item(
             ID_CONVERSATION_SWITCHES,
-            "M&ute and read aloud...",
-            "Whether it is muted, and whether its messages are read out",
+            "M&ute, volume and read aloud...",
+            "Whether it is muted, how loud it plays, and whether its messages are read out",
         );
     if let Item::Contact(c) = &item
         && !is_echo(&c.name)
@@ -3704,7 +3743,7 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
         .append_item(
             ID_INVITATIONS,
             "&Invitations...\tCtrl+Shift+J",
-            "Join or decline invitations to channels",
+            "Answer contact requests and invitations to channels",
         )
         .append_item(
             ID_REMOVE,
@@ -3744,8 +3783,8 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
         )
         .append_item(
             ID_CONVERSATION_SWITCHES,
-            "M&ute and read aloud...",
-            "Whether the selected conversation is muted, and whether its messages are read out",
+            "M&ute, volume and read aloud...",
+            "Whether the selected conversation is muted, how loud it plays, and whether its messages are read out",
         )
         .append_item(ID_CLEAR, "C&lear activity log", "Empty the activity log")
         .build();
@@ -4426,6 +4465,7 @@ fn main() {
             channel_admin: false,
             channel_private: false,
             invitations: Vec::new(),
+            contact_requests: Vec::new(),
             auto_join: false,
             status: Status::default(),
             new_token: None,

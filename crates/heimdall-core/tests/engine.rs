@@ -809,6 +809,43 @@ async fn admins_changing_the_rules_at_once_both_count() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn volumes_of_channels_and_people_multiply() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    befriend(&mut kim, &mut sam).await;
+    let general = share_channel(&mut kim, &mut sam, "General").await;
+
+    sam.send(Command::SetVolume(general.clone(), 50));
+    sam.wait_say("General: not muted").await;
+    sam.send(Command::SetVolume(Target::Contact("Kim".into()), 150));
+    sam.wait_say("volume 150%").await;
+
+    // In the channel, the two multiply.
+    kim.send(Command::TalkStart(general));
+    sam.wait_say("Kim talking in General").await;
+    kim.send(Command::TalkStop);
+    sam.wait_say("Kim done").await;
+    assert!(
+        sam.played().iter().any(|p| p == "gain 0.75"),
+        "{:?}",
+        sam.played()
+    );
+
+    // Talking to Sam directly, only Kim's own counts.
+    kim.send(Command::TalkStart(Target::Contact("Sam".into())));
+    kim.wait(is_talking).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    kim.send(Command::TalkStop);
+    sam.wait_say("Kim done").await;
+    assert!(
+        sam.played().iter().any(|p| p == "gain 1.5"),
+        "{:?}",
+        sam.played()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn channel_talk_and_busy() {
     let server = start_server().await;
     let mut kim = Client::logged_in(&server, "Kim").await;
@@ -845,7 +882,8 @@ async fn contacts_become_mutual_and_presence_is_announced() {
 
     // Before Sam adds Kim back, there is no talking to him.
     kim.send(Command::AddContact("Sam@example.org".into()));
-    sam.wait_say("Kim added you as a contact").await;
+    sam.wait_say("kim@example.org wants to add you as a contact")
+        .await;
     kim.wait(|e| matches!(e, Event::Lists { contacts, .. } if contacts.iter().any(|c| c.name == "Sam" && !c.mutual)))
         .await;
     kim.send(Command::TalkStart(Target::Contact("Sam".into())));
@@ -858,6 +896,42 @@ async fn contacts_become_mutual_and_presence_is_announced() {
 
     sam.send(Command::Quit);
     kim.wait_say("Sam is offline").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn contact_requests_are_accepted_or_declined() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let bo = Client::logged_in(&server, "Bo").await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+
+    // Kim's request waits, named by full address.
+    kim.send(Command::AddContact("Sam".into()));
+    let waiting = sam
+        .wait(|e| matches!(e, Event::ContactRequests { waiting } if waiting.len() == 1))
+        .await;
+    let Event::ContactRequests { waiting } = waiting else {
+        unreachable!()
+    };
+    assert!(waiting[0].address.eq_ignore_ascii_case("kim@example.org"));
+
+    // Accepting adds Kim back.
+    sam.send(Command::AddContact(waiting[0].address.clone()));
+    sam.wait(|e| matches!(e, Event::ContactRequests { waiting } if waiting.is_empty()))
+        .await;
+    kim.wait(|e| matches!(e, Event::Lists { contacts, .. } if contacts.iter().any(|c| c.name == "Sam" && c.mutual && c.address.eq_ignore_ascii_case("sam@example.org"))))
+        .await;
+
+    // Declining drops Bo's quietly.
+    bo.send(Command::AddContact("Sam".into()));
+    sam.wait(|e| matches!(e, Event::ContactRequests { waiting } if waiting.len() == 1))
+        .await;
+    sam.send(Command::DeclineContact("bo@example.org".into()));
+    sam.wait_say("Declined bo@example.org").await;
+    sam.wait(|e| matches!(e, Event::Lists { contacts, .. } if !contacts.iter().any(|c| c.name.eq_ignore_ascii_case("bo"))))
+        .await;
+    sam.wait(|e| matches!(e, Event::ContactRequests { waiting } if waiting.is_empty()))
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -14,8 +14,8 @@ use clap::{Parser, Subcommand};
 use heimdall_core::commands::{self, Context, Input, Item};
 use heimdall_core::control::{self, Hub};
 use heimdall_core::engine::{
-    self, Command, CommandSender, Event, Handle, InvitationInfo, Login, LoginLink, Refusal, Secret,
-    describe_status, printable,
+    self, Command, CommandSender, ContactRequestInfo, Event, Handle, InvitationInfo, Login,
+    LoginLink, Refusal, Secret, describe_status, printable,
 };
 use heimdall_core::links::HeimdallLink;
 use heimdall_core::terminal::Saved;
@@ -209,6 +209,8 @@ pub(crate) struct State {
     pub(crate) lists_seen: bool,
     /// Invitations to channels waiting for an answer.
     pub(crate) invitations: Vec<InvitationInfo>,
+    /// People who added us, waiting for an answer.
+    pub(crate) contact_requests: Vec<ContactRequestInfo>,
     pub(crate) auto_join: bool,
     /// The user is leaving, or the program says what to do next itself:
     /// no hint to log in again.
@@ -1482,6 +1484,13 @@ fn input_loop(
                     Err(text) => out!("{}", printable(&text)),
                 }
             }
+            Input::ContactRequests(arg) => {
+                let s = state.lock();
+                match commands::contact_requests(&arg, &s.contact_requests) {
+                    Ok(command) => send(&engine, command),
+                    Err(text) => out!("{}", printable(&text)),
+                }
+            }
             Input::Say(text) => out!("{}", printable(&text)),
             Input::Missed => missed(&state.lock()),
             Input::Engine(command) | Input::Confirm(command, _)
@@ -2123,6 +2132,7 @@ pub(crate) fn on_event(
             s.invitations = waiting;
             s.auto_join = auto_join;
         }
+        Event::ContactRequests { waiting } => state.lock().contact_requests = waiting,
         Event::ChannelLink {
             channel,
             link,

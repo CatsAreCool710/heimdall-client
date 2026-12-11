@@ -282,6 +282,16 @@ pub(crate) fn one_shot(args: &Args) -> ExitCode {
             out!("{}", printable(&sounds::command(&arg)));
             out!("Heimdall uses the new sounds once it starts again.");
         }
+        Input::ContactRequests(arg) => {
+            let waiting = state.lock().contact_requests.clone();
+            match commands::contact_requests(&arg, &waiting) {
+                Ok(command) => {
+                    remote.send(command);
+                    wait = true;
+                }
+                Err(text) => out!("{}", printable(&text)),
+            }
+        }
         Input::Invitations(arg) => {
             let (waiting, auto_join) = {
                 let s = state.lock();

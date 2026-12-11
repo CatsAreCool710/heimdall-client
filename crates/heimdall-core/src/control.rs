@@ -82,6 +82,7 @@ pub fn allowed(command: &Command) -> bool {
             | Command::InviteToChannel { .. }
             | Command::AcceptInvitation(_)
             | Command::DeclineInvitation(_)
+            | Command::DeclineContact(_)
             | Command::SetAutoJoin(_)
             | Command::JoinLink(_)
             | Command::ChannelLink(_)

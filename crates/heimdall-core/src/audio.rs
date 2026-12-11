@@ -623,6 +623,8 @@ struct VoiceStream {
     buffering: bool,
     /// The turn is over; drop the stream once it has played out.
     ended: bool,
+    /// How loud its voice plays: 1.0 as it comes.
+    gain: f32,
 }
 
 #[derive(Default)]
@@ -728,6 +730,7 @@ impl Playback {
                 samples: VecDeque::new(),
                 buffering: true,
                 ended: false,
+                gain: 1.0,
             },
         );
     }
@@ -737,11 +740,20 @@ impl Playback {
         let Some(v) = p.voices.get_mut(&stream) else {
             return;
         };
-        v.samples.extend(samples);
+        let gain = v.gain;
+        v.samples.extend(samples.iter().map(|s| s * gain));
         // Cap at a few seconds so a stalled speaker cannot grow without bound.
         let cap = self.rate as usize * 5;
         while v.samples.len() > cap {
             v.samples.pop_front();
+        }
+    }
+
+    /// How loud the turn's voice plays from now on; its tones stay as
+    /// they are.
+    pub fn set_gain(&self, stream: u32, gain: f32) {
+        if let Some(v) = self.shared.lock().voices.get_mut(&stream) {
+            v.gain = gain.max(0.0);
         }
     }
 
@@ -808,6 +820,10 @@ impl crate::engine::Speaker for Speakers {
 
     fn tone(&mut self, tone: Tone) {
         self.playback.tone(tone);
+    }
+
+    fn voice_gain(&mut self, stream: u32, gain: f32) {
+        self.playback.set_gain(stream, gain);
     }
 }
 
@@ -1098,6 +1114,7 @@ mod tests {
             samples: samples.iter().copied().collect(),
             buffering: true,
             ended: false,
+            gain: 1.0,
         };
         p.voices.insert(1, voice(&[0.1, 0.1]));
         // Only two of three samples so far: still buffering, silent.

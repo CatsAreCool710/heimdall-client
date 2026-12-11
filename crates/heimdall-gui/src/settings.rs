@@ -552,22 +552,62 @@ pub(crate) fn conversation_dialog(app: &Shared) {
         app.borrow_mut().say("Select a conversation first.");
         return;
     };
-    let (muted, read_aloud) = match &item {
-        Item::Channel(c) => (c.muted, c.read_aloud),
-        Item::Contact(c) => (c.muted, c.read_aloud),
+    let (muted, read_aloud, volume) = match &item {
+        Item::Channel(c) => (c.muted, c.read_aloud, c.volume.unwrap_or(100)),
+        Item::Contact(c) => (c.muted, c.read_aloud, c.volume.unwrap_or(100)),
+    };
+    // A contact is a person: "their", not "its".
+    let (its, voices) = match &item {
+        Item::Channel(_) => (
+            "its",
+            "everyone in it, as well as each contact's own volume",
+        ),
+        Item::Contact(_) => ("their", "their voice, here and in channels"),
     };
     let target = item.target();
     let name = engine::target_name(&target).to_string();
-    let dialog = Dialog::builder(&frame, &format!("{name}: mute and read aloud")).build();
+    let dialog = Dialog::builder(&frame, &format!("{name}: mute, volume and read aloud")).build();
     let gap = dialog.from_dip_int(GAP);
     let sizer = BoxSizer::builder(Orientation::Vertical).build();
     let mute = CheckBox::builder(&dialog)
-        .with_label("&Mute: its messages and nudges make no sound and are not spoken")
+        .with_label(&format!(
+            "&Mute: {its} messages and nudges make no sound and are not spoken"
+        ))
         .build();
     mute.set_value(muted);
     sizer.add(&mute, 0, SizerFlag::All, gap);
+    let volume_label = StaticText::builder(&dialog)
+        .with_label(&format!("&Volume of {voices}"))
+        .build();
+    sizer.add(
+        &volume_label,
+        0,
+        SizerFlag::Left | SizerFlag::Right | SizerFlag::Top,
+        gap,
+    );
+    // Steps of 10%, and the volume set now if it is between them.
+    let mut levels: Vec<u16> = (0..=heimdall_proto::MAX_VOLUME).step_by(10).collect();
+    if !levels.contains(&volume) {
+        levels.push(volume);
+        levels.sort_unstable();
+    }
+    let level_names: Vec<String> = levels
+        .iter()
+        .map(|v| {
+            if *v == 100 {
+                "100% (as it comes)".to_string()
+            } else {
+                format!("{v}%")
+            }
+        })
+        .collect();
+    let volume_choice = Choice::builder(&dialog)
+        .with_choices(level_names)
+        .with_selection(levels.iter().position(|v| *v == volume).map(|n| n as u32))
+        .build();
+    sizer.add(&volume_choice, 0, SizerFlag::Expand | SizerFlag::All, gap);
     let label = StaticText::builder(&dialog)
-        .with_label("&Read its messages aloud")
+        .with_label(&format!("&Read {its} messages aloud"))
         .build();
     sizer.add(
         &label,
@@ -623,7 +663,14 @@ pub(crate) fn conversation_dialog(app: &Shared) {
             _ => None,
         };
         if wanted != read_aloud {
-            a.send(Command::SetReadAloud(target, wanted));
+            a.send(Command::SetReadAloud(target.clone(), wanted));
+        }
+        if let Some(chosen) = volume_choice
+            .get_selection()
+            .and_then(|n| levels.get(n as usize))
+            && *chosen != volume
+        {
+            a.send(Command::SetVolume(target, *chosen));
         }
     }
     dialog.destroy();
