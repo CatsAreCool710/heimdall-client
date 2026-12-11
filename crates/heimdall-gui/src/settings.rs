@@ -1365,7 +1365,7 @@ fn sounds_page(paged: &Paged, i: usize, app: &Shared) {
     folder.on_click(move |_| {
         if let Some(dir) = sounds::sounds_dir() {
             let _ = heimdall_core::links::create_private_dir(&dir);
-            if webbrowser::open(&dir.to_string_lossy()).is_err() {
+            if !wxdragon::utils::launch_default_application(&dir.to_string_lossy()) {
                 say(format!("Sound packs are in {}.", dir.display()));
             }
         }

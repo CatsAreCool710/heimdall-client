@@ -2614,7 +2614,7 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
         ID_LOG_FOLDER => match logs::dir() {
             Some(dir) => {
                 let _ = std::fs::create_dir_all(&dir);
-                if webbrowser::open(&dir.to_string_lossy()).is_err() {
+                if !wxdragon::utils::launch_default_application(&dir.to_string_lossy()) {
                     app.borrow_mut()
                         .say(&format!("The logs are in {}.", dir.display()));
                 }
