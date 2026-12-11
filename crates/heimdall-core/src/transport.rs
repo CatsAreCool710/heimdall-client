@@ -99,12 +99,42 @@ pub(crate) async fn connect(websocket: &str, quic: Option<&QuicDoc>) -> anyhow::
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_FRAME + 1))
         .max_frame_size(Some(MAX_FRAME + 1));
-    let (ws, _) = tokio_tungstenite::connect_async_with_config(websocket, Some(config), false)
-        .await
-        .with_context(|| format!("Could not connect to {websocket}"))?;
+    // On Android the system checks the certificate (see `platform_tls`);
+    // elsewhere native-tls does.
+    #[cfg(target_os = "android")]
+    let connector = Some(tokio_tungstenite::Connector::Rustls(Arc::new(
+        platform_tls()?,
+    )));
+    #[cfg(not(target_os = "android"))]
+    let connector = None;
+    let (ws, _) =
+        tokio_tungstenite::connect_async_tls_with_config(websocket, Some(config), false, connector)
+            .await
+            .with_context(|| format!("Could not connect to {websocket}"))?;
     tracing::info!("connected over the WebSocket");
     let (tx, rx) = ws.split();
     Ok(Link::Ws { tx, rx })
+}
+
+/// TLS checked by the system's own certificate checks, through
+/// rustls-platform-verifier: on Android, where OpenSSL has no trust store.
+#[cfg(target_os = "android")]
+fn platform_tls() -> anyhow::Result<rustls::ClientConfig> {
+    use rustls_platform_verifier::BuilderVerifierExt;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    Ok(rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_platform_verifier()?
+        .with_no_client_auth())
+}
+
+/// An HTTP client builder; on Android its TLS is rustls with the system's
+/// certificate checks, as for the WebSocket.
+pub(crate) fn http_client() -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder();
+    #[cfg(target_os = "android")]
+    let builder = builder.tls_backend_rustls();
+    builder
 }
 
 fn codec() -> LengthDelimitedCodec {

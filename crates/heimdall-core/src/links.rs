@@ -13,12 +13,18 @@
 //! the login token, which is then a file there rather than in the
 //! credential store. It writes nothing to the registry, so login links do
 //! not open it.
+//!
+//! On Android there is no credential store Rust can reach: the app hands
+//! one in ([`use_key_safe`]), with the folder the system gives it
+//! ([`use_data_dir`]).
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crate::secret::Hidden;
 
+// The name of the system credential store's entries (none on Android).
+#[cfg_attr(target_os = "android", allow(dead_code))]
 const SERVICE: &str = "Heimdall";
 
 /// The folder beside the program that makes a copy portable, and holds
@@ -40,6 +46,119 @@ pub fn portable_dir() -> Option<&'static Path> {
         portable_data_in(exe.parent()?)
     })
     .as_deref()
+}
+
+/// A credential store an app provides itself, used in place of the
+/// system's: on Android, secrets sealed with a key in the Android Keystore.
+/// Entries are named as in the system's store, without the service name.
+pub trait KeySafe: Send + Sync {
+    /// The entry's value, or `None` if there is no such entry.
+    fn get(&self, name: &str) -> Result<Option<String>, String>;
+    fn set(&self, name: &str, value: &str) -> Result<(), String>;
+    /// Deleting an entry that is not there is not an error.
+    fn delete(&self, name: &str) -> Result<(), String>;
+}
+
+static KEY_SAFE: OnceLock<Arc<dyn KeySafe>> = OnceLock::new();
+
+/// Keeps login tokens and key store keys in `safe` from now on, instead of
+/// the system's credential store. Once per process, before any login;
+/// later calls are ignored.
+pub fn use_key_safe(safe: Arc<dyn KeySafe>) {
+    let _ = KEY_SAFE.set(safe);
+}
+
+static APP_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Uses `dir` as the app's data folder, for systems that give each app its
+/// own (Android). Once per process, before anything is kept; later calls
+/// are ignored. A portable copy's folder still comes first.
+pub fn use_data_dir(dir: PathBuf) {
+    let _ = APP_DATA_DIR.set(dir);
+}
+
+/// Why the credential store gave nothing.
+#[derive(Debug)]
+enum StoreError {
+    /// It works, and has no such entry.
+    NoEntry,
+    /// There is no store to use, or it is out of reach.
+    NoStore(String),
+    /// There is an entry, but it would not open.
+    Broken(String),
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StoreError::NoEntry => f.write_str("no such entry"),
+            StoreError::NoStore(e) | StoreError::Broken(e) => f.write_str(e),
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+impl From<keyring::Error> for StoreError {
+    fn from(e: keyring::Error) -> Self {
+        match e {
+            keyring::Error::NoEntry => StoreError::NoEntry,
+            keyring::Error::NoDefaultStore
+            | keyring::Error::PlatformFailure(_)
+            | keyring::Error::NoStorageAccess(_) => StoreError::NoStore(e.to_string()),
+            e => StoreError::Broken(e.to_string()),
+        }
+    }
+}
+
+/// Reads an entry of the credential store.
+fn store_get(name: &str) -> Result<String, StoreError> {
+    if let Some(safe) = KEY_SAFE.get() {
+        return safe
+            .get(name)
+            .map_err(StoreError::Broken)?
+            .ok_or(StoreError::NoEntry);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Ok(keyring::Entry::new(SERVICE, name).and_then(|e| e.get_password())?)
+    }
+    #[cfg(target_os = "android")]
+    {
+        Err(StoreError::NoStore("no credential store".into()))
+    }
+}
+
+/// Writes an entry. An error from the system's store means there is none
+/// to use, so the caller keeps the value in a file; an app's own store
+/// ([`use_key_safe`]) is the only place it keeps secrets.
+fn store_set(name: &str, value: &str) -> Result<(), StoreError> {
+    if let Some(safe) = KEY_SAFE.get() {
+        return safe.set(name, value).map_err(StoreError::Broken);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        keyring::Entry::new(SERVICE, name)
+            .and_then(|e| e.set_password(value))
+            .map_err(|e| StoreError::NoStore(e.to_string()))
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = value;
+        Err(StoreError::NoStore("no credential store".into()))
+    }
+}
+
+fn store_delete(name: &str) {
+    if let Some(safe) = KEY_SAFE.get() {
+        if let Err(e) = safe.delete(name) {
+            tracing::warn!("could not delete a saved secret: {e}");
+        }
+        return;
+    }
+    #[cfg(not(target_os = "android"))]
+    if let Ok(entry) = keyring::Entry::new(SERVICE, name) {
+        let _ = entry.delete_credential();
+    }
 }
 
 /// The characters an address keeps in a file name: letters, digits and
@@ -128,9 +247,7 @@ fn saved_token_text(address: &str) -> Option<String> {
     if let Some(data) = portable_dir() {
         return read_token(data, address);
     }
-    let stored =
-        keyring::Entry::new(SERVICE, &address.to_lowercase()).and_then(|e| e.get_password());
-    match stored {
+    match store_get(&address.to_lowercase()) {
         Ok(token) => {
             // A file left from when the credential store did not work is
             // out of date now.
@@ -149,14 +266,8 @@ fn saved_token_text(address: &str) -> Option<String> {
 
 /// Whether, after the credential store answered `e`, a token file may be
 /// the login: when the store has no entry, or there is no store to use.
-fn file_fallback(e: &keyring::Error) -> bool {
-    matches!(
-        e,
-        keyring::Error::NoEntry
-            | keyring::Error::NoDefaultStore
-            | keyring::Error::PlatformFailure(_)
-            | keyring::Error::NoStorageAccess(_)
-    )
+fn file_fallback(e: &StoreError) -> bool {
+    matches!(e, StoreError::NoEntry | StoreError::NoStore(_))
 }
 
 /// Deletes an address's token file outside a portable copy, if any.
@@ -174,15 +285,16 @@ fn remove_token_file(address: &str) {
 pub fn save_token(address: &str, token: &Hidden) -> Result<(), String> {
     let token = token.expose();
     if portable_dir().is_none() {
-        let stored = keyring::Entry::new(SERVICE, &address.to_lowercase())
-            .and_then(|e| e.set_password(token));
-        match stored {
+        match store_set(&address.to_lowercase(), token) {
             Ok(()) => {
                 // Only the credential store keeps it from now on.
                 remove_token_file(address);
                 return Ok(());
             }
-            Err(e) => tracing::info!("no credential store ({e}); keeping the login in a file"),
+            Err(StoreError::NoStore(e)) => {
+                tracing::info!("no credential store ({e}); keeping the login in a file")
+            }
+            Err(e) => return Err(format!("could not keep the login: {e}")),
         }
     }
     let data = token_folder().ok_or("no data folder")?;
@@ -234,9 +346,7 @@ pub fn forget_token(address: &str) {
     if portable_dir().is_some() {
         return;
     }
-    if let Ok(entry) = keyring::Entry::new(SERVICE, &address.to_lowercase()) {
-        let _ = entry.delete_credential();
-    }
+    store_delete(&address.to_lowercase());
 }
 
 /// Where this computer keeps an account's encryption keys: a small
@@ -273,9 +383,9 @@ pub fn store_key(key_store: &Path) -> Result<zeroize::Zeroizing<[u8; 32]>, Strin
     let file = store_key_file(key_store);
     let mut entry = store_key_entry(key_store);
     if let Some(name) = &entry {
-        match keyring::Entry::new(SERVICE, name).and_then(|e| e.get_password()) {
+        match store_get(name) {
             Ok(text) => return read(&text),
-            Err(keyring::Error::NoEntry) => {}
+            Err(StoreError::NoEntry) => {}
             Err(e) if file_fallback(&e) => entry = None,
             // There is a key, but it would not open: a new one would not
             // open the key store either.
@@ -292,11 +402,12 @@ pub fn store_key(key_store: &Path) -> Result<zeroize::Zeroizing<[u8; 32]>, Strin
     let key = zeroize::Zeroizing::new(heimdall_e2ee::RoomKey::random().to_bytes());
     let text = zeroize::Zeroizing::new(heimdall_proto::to_b64(&*key));
     if let Some(name) = &entry {
-        match keyring::Entry::new(SERVICE, name).and_then(|e| e.set_password(&text)) {
+        match store_set(name, &text) {
             Ok(()) => return Ok(key),
-            Err(e) => {
+            Err(StoreError::NoStore(e)) => {
                 tracing::info!("no credential store ({e}); keeping the key store's key in a file")
             }
+            Err(e) => return Err(format!("could not keep the key store's key: {e}")),
         }
     }
     write_private(&file, &text).map_err(|e| format!("could not keep the key store's key: {e}"))?;
@@ -306,10 +417,8 @@ pub fn store_key(key_store: &Path) -> Result<zeroize::Zeroizing<[u8; 32]>, Strin
 /// Forgets a key store's key, as logging out for good does.
 pub fn forget_store_key(key_store: &Path) {
     let _ = std::fs::remove_file(store_key_file(key_store));
-    if let Some(name) = store_key_entry(key_store)
-        && let Ok(entry) = keyring::Entry::new(SERVICE, &name)
-    {
-        let _ = entry.delete_credential();
+    if let Some(name) = store_key_entry(key_store) {
+        store_delete(&name);
     }
 }
 
@@ -351,6 +460,9 @@ const KEY_STORE_FILES: &[&str] = &[
 pub fn data_dir() -> Option<PathBuf> {
     if let Some(dir) = portable_dir() {
         return Some(dir.to_path_buf());
+    }
+    if let Some(dir) = APP_DATA_DIR.get() {
+        return Some(dir.clone());
     }
     if cfg!(windows) {
         // As the app has always found it, even if %APPDATA% was moved.

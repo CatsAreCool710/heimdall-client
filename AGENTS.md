@@ -12,6 +12,10 @@ end-to-end encrypted push-to-talk system, and very experimental.
   Windows and Linux.
 - `crates/heimdall-cli` and `crates/heimdall-tui`: the line client and
   the full-screen terminal UI, Linux only.
+- `crates/heimdall-mobile`: the engine for heimdall-android through
+  UniFFI (Apache-2.0). Commands and events cross as the control socket's
+  JSON; voice as Opus frames through Kotlin's Mic and Speaker. Built with
+  cargo-ndk; on Windows its OpenSSL needs MSYS2's perl and make.
 - `protocol/`: the heimdall-protocol repository as a submodule, pinned to
   one commit. Change the protocol there first, then move the pin here.
 - `docs/`: user docs, including `desktop-app.md` (every menu and key).

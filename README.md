@@ -25,6 +25,8 @@ private or to reach anyone when it matters. It's written with AI help; see
 - `crates/heimdall-cli`: the terminal client for Linux, `heimdall-cli`.
 - `crates/heimdall-tui`: the full-screen terminal app for Linux,
   `heimdall-tui`.
+- `crates/heimdall-mobile`: the engine for the Android app
+  (heimdall-android), made callable from Kotlin with UniFFI.
 - `scripts/`: building and packaging on Windows and Linux, installing
   build dependencies, running the tests.
 - `packaging/`: the Windows installer, the Arch packages and the Linux
@@ -116,7 +118,8 @@ the GNU Affero General Public License, version 3 only
 changed version, or let people use a changed one over a network, you
 must offer them its source code under the same licence.
 
-The engine, `crates/heimdall-core`, and the protocol crates are under
+The engine, `crates/heimdall-core` and `crates/heimdall-mobile`, and the
+protocol crates are under
 the Apache License, version 2.0
 ([crates/heimdall-core/LICENSE](crates/heimdall-core/LICENSE)), so
 anyone may build their own app on them, keeping the copyright and

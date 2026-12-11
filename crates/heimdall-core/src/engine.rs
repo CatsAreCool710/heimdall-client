@@ -209,7 +209,7 @@ pub async fn discover(domain: &str) -> anyhow::Result<Discovery> {
 
 /// Reads a discovery document from `url`.
 pub async fn discover_at(url: &str) -> anyhow::Result<Discovery> {
-    let client = reqwest::Client::builder()
+    let client = crate::transport::http_client()
         .timeout(std::time::Duration::from_secs(10))
         .build()?;
     let response = client.get(url).send().await?.error_for_status()?;

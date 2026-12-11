@@ -372,52 +372,99 @@ fn new_encoder() -> Encoder {
     enc
 }
 
+/// Turns microphone samples into the Opus frames a turn sends: resampled
+/// to 48 kHz, cut into 20 ms frames, constant bitrate. For the desktop's
+/// own capture, and for apps that capture the microphone themselves
+/// (Android, through heimdall-mobile).
+pub struct MicEncoder {
+    encoder: Encoder,
+    input_rate: u32,
+    resampler: Resampler,
+    pending: Vec<f32>,
+}
+
+impl MicEncoder {
+    /// For samples at `input_rate` Hz, mono.
+    pub fn new(input_rate: u32) -> Self {
+        MicEncoder {
+            encoder: new_encoder(),
+            input_rate,
+            resampler: Resampler::new(input_rate, SAMPLE_RATE),
+            pending: Vec::with_capacity(FRAME_SAMPLES * 4),
+        }
+    }
+
+    /// Takes samples; returns the frames now complete, in order.
+    pub fn push(&mut self, samples: &[f32]) -> Vec<Vec<u8>> {
+        self.resampler.process(samples, &mut self.pending);
+        let mut frames = Vec::new();
+        while self.pending.len() >= FRAME_SAMPLES {
+            frames.extend(self.encode());
+            self.pending.drain(..FRAME_SAMPLES);
+        }
+        frames
+    }
+
+    /// Ends a turn: what is left, padded with silence to a whole frame.
+    pub fn flush(&mut self) -> Option<Vec<u8>> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        self.pending.resize(FRAME_SAMPLES, 0.0);
+        let frame = self.encode();
+        self.pending.clear();
+        frame
+    }
+
+    /// Starts afresh for a new turn.
+    pub fn reset(&mut self) {
+        self.pending.clear();
+        self.resampler = Resampler::new(self.input_rate, SAMPLE_RATE);
+        let _ = self.encoder.reset();
+    }
+
+    fn encode(&mut self) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(1275);
+        match self
+            .encoder
+            .encode_float_to_vec(&self.pending[..FRAME_SAMPLES], &mut out)
+        {
+            Ok(_) => Some(out),
+            Err(e) => {
+                tracing::warn!("opus encode error: {e:?}");
+                None
+            }
+        }
+    }
+}
+
 fn encoder_thread(
     device_rate: u32,
     chunks: std_mpsc::Receiver<Chunk>,
     packets: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
 ) {
-    let mut encoder = new_encoder();
-    let mut resampler = Resampler::new(device_rate, SAMPLE_RATE);
-    let mut pending: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES * 4);
+    let mut encoder = MicEncoder::new(device_rate);
     let mut turn = 0;
-
-    let encode = |frame: &[f32], encoder: &mut Encoder| -> bool {
-        let mut out = Vec::with_capacity(1275);
-        match encoder.encode_float_to_vec(frame, &mut out) {
-            Ok(_) => packets.send(out).is_ok(),
-            Err(e) => {
-                tracing::warn!("opus encode error: {e:?}");
-                true
-            }
-        }
-    };
 
     while let Ok(chunk) = chunks.recv() {
         match chunk {
             Chunk::Reset(new) => {
                 turn = new;
-                pending.clear();
-                resampler = Resampler::new(device_rate, SAMPLE_RATE);
-                let _ = encoder.reset();
+                encoder.reset();
             }
             Chunk::Samples(samples) => {
-                resampler.process(&samples, &mut pending);
-                while pending.len() >= FRAME_SAMPLES {
-                    if !encode(&pending[..FRAME_SAMPLES], &mut encoder) {
+                for frame in encoder.push(&samples) {
+                    if packets.send(frame).is_err() {
                         return;
                     }
-                    pending.drain(..FRAME_SAMPLES);
                 }
             }
             Chunk::Flush(ended) if ended != turn => {}
             Chunk::Flush(_) => {
-                if !pending.is_empty() {
-                    pending.resize(FRAME_SAMPLES, 0.0);
-                    if !encode(&pending, &mut encoder) {
-                        return;
-                    }
-                    pending.clear();
+                if let Some(frame) = encoder.flush()
+                    && packets.send(frame).is_err()
+                {
+                    return;
                 }
                 if packets.send(Vec::new()).is_err() {
                     return;
@@ -995,6 +1042,26 @@ fn device_label(device: &cpal::Device) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mic_encoder_makes_whole_constant_bitrate_frames() {
+        // 50 ms at 16 kHz: two whole 20 ms frames, and 10 ms left over.
+        let mut encoder = MicEncoder::new(16_000);
+        let tone: Vec<f32> = (0..800).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
+        let mut frames = encoder.push(&tone);
+        let rest = encoder.flush();
+        assert!(!frames.is_empty(), "at least one whole frame");
+        frames.extend(rest);
+        // Constant bitrate: every frame the same size, so packet sizes say
+        // nothing about the words.
+        assert!(frames.windows(2).all(|w| w[0].len() == w[1].len()));
+        let mut decoder = StreamDecoder::new(SAMPLE_RATE);
+        for (seq, frame) in frames.iter().enumerate() {
+            assert_eq!(decoder.decode(seq as u32, frame).len(), FRAME_SAMPLES);
+        }
+        encoder.reset();
+        assert!(encoder.flush().is_none(), "a reset turn has nothing left");
+    }
 
     #[test]
     fn a_late_end_never_stops_the_next_turn() {

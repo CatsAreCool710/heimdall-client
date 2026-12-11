@@ -1,0 +1,5 @@
+# Kotlin bindings for Android: with `android`, UniFFI cleans up engine objects
+# with JNA's cleaner below API 34, and the system one from 34.
+[bindings.kotlin]
+android = true
+android_cleaner = true

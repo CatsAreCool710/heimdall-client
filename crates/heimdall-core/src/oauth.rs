@@ -83,7 +83,7 @@ impl Registration {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let http = reqwest::Client::builder()
+        let http = crate::transport::http_client()
             .timeout(Duration::from_secs(20))
             // The token request must not follow redirects (RFC 6749, 3.2).
             .redirect(reqwest::redirect::Policy::none())

@@ -38,7 +38,8 @@ program and copies it in, keeping the data folder.
 ## Licence
 
 Contributions are under the licence of what they change: the Apache
-License, version 2.0, in `crates/heimdall-core`, and the GNU Affero
+License, version 2.0, in `crates/heimdall-core` and
+`crates/heimdall-mobile`, and the GNU Affero
 General Public License, version 3 only, everywhere else. See the README.
 
 ## Branches
