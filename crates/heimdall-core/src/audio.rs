@@ -2457,6 +2457,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_tone_is_listed_once_with_a_name_of_its_own() {
+        let every = [
+            Tone::Granted,
+            Tone::OwnEnd,
+            Tone::Busy,
+            Tone::CutOff,
+            Tone::TimeWarning,
+            Tone::Deafened,
+            Tone::Undeafened,
+            Tone::ChannelChanged,
+            Tone::IncomingStart,
+            Tone::IncomingEnd,
+            Tone::Connected,
+            Tone::ConnectionLost,
+            Tone::ContactOnline,
+            Tone::ContactOffline,
+            Tone::Invitation,
+            Tone::ContactRequest,
+            Tone::KeysChanged,
+            Tone::Message,
+            Tone::Reply,
+            Tone::Reaction,
+            Tone::MessageSent,
+            Tone::Nudge,
+            Tone::Missed,
+            Tone::Announcement,
+        ];
+        for tone in every {
+            // Every one is here, or this does not build.
+            match tone {
+                Tone::IncomingStart
+                | Tone::IncomingEnd
+                | Tone::Granted
+                | Tone::OwnEnd
+                | Tone::Busy
+                | Tone::Connected
+                | Tone::ConnectionLost
+                | Tone::ContactOnline
+                | Tone::ContactOffline
+                | Tone::CutOff
+                | Tone::TimeWarning
+                | Tone::Invitation
+                | Tone::ContactRequest
+                | Tone::KeysChanged
+                | Tone::Message
+                | Tone::Reply
+                | Tone::Reaction
+                | Tone::MessageSent
+                | Tone::Nudge
+                | Tone::Missed
+                | Tone::Announcement
+                | Tone::Deafened
+                | Tone::Undeafened
+                | Tone::ChannelChanged => {}
+            }
+        }
+        assert_eq!(Tone::ALL, every);
+        let names: std::collections::HashSet<&str> = every.iter().map(|t| t.name()).collect();
+        assert_eq!(names.len(), every.len(), "two tones share a name");
+    }
+
+    #[test]
     fn mic_encoder_makes_whole_constant_bitrate_frames() {
         // 50 ms at 16 kHz: two whole 20 ms frames, and 10 ms left over.
         let mut encoder = MicEncoder::with_quality(16_000, Quality::Standard);

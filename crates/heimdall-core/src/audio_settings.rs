@@ -694,6 +694,35 @@ impl AudioSettings {
 
 #[cfg(test)]
 mod tests {
+    /// Every variant of `$t`, named here: a new one does not build until
+    /// it is listed. `ALL` must be the same list in the same order, and
+    /// each must read back from its word, in any case, and through serde.
+    macro_rules! reads_back {
+        ($t:ident: $($v:ident),+ $(,)?) => {{
+            let every = [$($t::$v),+];
+            for x in every {
+                match x {
+                    $($t::$v)|+ => {}
+                }
+                assert_eq!($t::named(x.name()), Some(x), "{}", x.name());
+                assert_eq!($t::named(&x.name().to_uppercase()), Some(x));
+                let json = serde_json::to_string(&x).unwrap();
+                assert_eq!(serde_json::from_str::<$t>(&json).unwrap(), x);
+            }
+            assert_eq!($t::ALL, every);
+        }};
+    }
+
+    #[test]
+    fn every_choice_is_listed_and_reads_back_from_its_word() {
+        reads_back!(NoiseSuppression: Off, Low, Medium, High);
+        reads_back!(QualityChoice: Auto, UltraLow, VeryLow, Low, Medium, Standard, High);
+        reads_back!(WhenTooSlow: TurnOff, Warn, Nothing);
+        reads_back!(VoxSensitivity: Lowest, VeryLow, Low, Medium, High, VeryHigh);
+        reads_back!(Duplex: Full, Half);
+        reads_back!(WhileTalking: Play, Quieter, Silent);
+    }
+
     #[test]
     fn choices_out_of_bounds_go_back_to_where_they_start() {
         let read: AudioSettings = serde_json::from_str(

@@ -235,6 +235,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_style_is_listed_and_reads_back_from_its_word() {
+        let every = [
+            SoundStyle::Dispatch,
+            SoundStyle::Handheld,
+            SoundStyle::Digital,
+            SoundStyle::Soft,
+            SoundStyle::Classic,
+        ];
+        for style in every {
+            // Every one is here, or this does not build.
+            match style {
+                SoundStyle::Dispatch
+                | SoundStyle::Handheld
+                | SoundStyle::Digital
+                | SoundStyle::Soft
+                | SoundStyle::Classic => {}
+            }
+            assert_eq!(
+                SoundStyle::named(style.name()),
+                Some(style),
+                "{}",
+                style.name()
+            );
+        }
+        assert_eq!(SoundStyle::ALL, every);
+    }
+
+    #[test]
     fn every_sound_of_every_style_plays_and_is_felt() {
         for style in SoundStyle::ALL {
             for tone in Tone::ALL {

@@ -227,6 +227,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_level_reads_back_from_its_name() {
+        for level in [
+            Level::Off,
+            Level::Normal,
+            Level::Detailed,
+            Level::Everything,
+        ] {
+            // Every one is here, or this does not build.
+            match level {
+                Level::Off | Level::Normal | Level::Detailed | Level::Everything => {}
+            }
+            assert_eq!(Level::from_name(level.name()), level);
+        }
+    }
+
+    #[test]
     fn everything_is_for_one_session() {
         assert_eq!(Level::from_name("everything"), Level::Everything);
         assert_eq!(

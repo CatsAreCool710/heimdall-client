@@ -1157,7 +1157,12 @@ pub fn server_url(server: &str) -> String {
     if url.path() == "/" {
         url.set_path("/ws");
     }
-    if url.scheme() == "ws" && url.port().is_none() {
+    // The parser leaves out a port that is the scheme's own (80 for
+    // ws), so whether one was typed is read from the text.
+    let typed_port = url
+        .host_str()
+        .is_some_and(|host| server.to_ascii_lowercase().contains(&format!("{host}:")));
+    if url.scheme() == "ws" && url.port().is_none() && !typed_port {
         let _ = url.set_port(Some(DEFAULT_PORT));
     }
     url.to_string()
@@ -8223,6 +8228,10 @@ mod tests {
         assert_eq!(server_url("ptt.localhost"), "ws://ptt.localhost:7373/ws");
         assert_eq!(server_url("192.168.1.20"), "ws://192.168.1.20:7373/ws");
         assert_eq!(server_url("10.0.0.5:8000"), "ws://10.0.0.5:8000/ws");
+        // Port 80 typed is kept, not taken for none.
+        assert_eq!(server_url("localhost:80"), "ws://localhost/ws");
+        assert_eq!(server_url("ws://heimdall.test:80"), "ws://heimdall.test/ws");
+        assert_eq!(server_url("ws://[::1]:80/ws"), "ws://[::1]/ws");
         // Anywhere else, TLS, on the standard port unless one is given.
         assert_eq!(server_url("example.org"), "wss://example.org/ws");
         assert_eq!(server_url("example.org:9000"), "wss://example.org:9000/ws");
