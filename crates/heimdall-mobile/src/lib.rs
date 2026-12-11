@@ -331,8 +331,13 @@ pub trait AudioRouting: Send + Sync {
     /// The speakers are about to play (`true`): take audio focus and route
     /// the sound; or they have stopped (`false`): let them go.
     fn output_active(&self, active: bool);
-    /// The microphone is about to open, or has closed.
+    /// The microphone is about to open, or has closed: including while
+    /// VOX only listens. For the foreground service's microphone type.
     fn input_active(&self, active: bool);
+    /// Your voice starts going out (`true`: a turn began, by the talk key
+    /// or VOX) or stops. Take audio focus and the call audio mode only
+    /// for this, not for listening alone.
+    fn input_sending(&self, sending: bool);
     /// Where to play, asked as the speakers open.
     fn output_route(&self) -> OutputRoute;
     /// The microphone stream's audio session, once open, for Android's own
@@ -577,6 +582,9 @@ impl heimdall_core::audio::AndroidAudio for RoutingBridge {
     }
     fn input_active(&self, active: bool) {
         self.0.input_active(active);
+    }
+    fn input_sending(&self, sending: bool) {
+        self.0.input_sending(sending);
     }
     fn input_session(&self, session_id: i32) {
         self.0.input_session(session_id);

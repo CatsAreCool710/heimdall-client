@@ -69,6 +69,11 @@ pub trait AndroidAudio: Send + Sync {
     fn output_active(&self, active: bool);
     /// The microphone is about to open, or has closed.
     fn input_active(&self, active: bool);
+    /// Your voice starts going out (`true`: a turn began, by the talk
+    /// key or VOX) or stops. Listening alone, as VOX does while it
+    /// waits, needs the microphone ([`AndroidAudio::input_active`]) but
+    /// not audio focus or the call audio mode: take those only now.
+    fn input_sending(&self, _sending: bool) {}
     /// Where to play, asked as the speakers open.
     fn output_route(&self) -> OutputRoute;
     /// The microphone stream's audio session, once open, so the app can
@@ -78,6 +83,13 @@ pub trait AndroidAudio: Send + Sync {
     /// A sound is played, by [`super::Tone::name`], or would be if it were
     /// on: called for every one, so the app can vibrate for it.
     fn tone_played(&self, _name: &str) {}
+}
+
+/// Tells the app your voice started or stopped going out.
+pub(super) fn input_sending(sending: bool) {
+    if let Some(app) = app() {
+        app.input_sending(sending);
+    }
 }
 
 /// Tells the app of a sound, for its vibration.

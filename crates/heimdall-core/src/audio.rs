@@ -663,12 +663,8 @@ pub struct MicEncoder {
     frame: usize,
     quality: Quality,
     input_rate: u32,
-    resampler: Resampler,
-    /// Echo cancellation and automatic gain, when either is on; read
-    /// again at each turn's start.
-    processor: Option<Processor>,
-    /// Takes out noise, when it is on; read again at each turn's start.
-    denoiser: Option<Denoiser>,
+    /// What the microphone's sound goes through before it is encoded.
+    chain: MicChain,
     pending: Vec<f32>,
 }
 
@@ -699,9 +695,7 @@ impl MicEncoder {
             frame: packet_samples(quality),
             quality,
             input_rate,
-            resampler: Resampler::new(input_rate, SAMPLE_RATE),
-            processor: Processor::new(&crate::audio_settings::get()),
-            denoiser: Denoiser::new(crate::audio_settings::get().noise_suppression),
+            chain: MicChain::new(input_rate, ChainConfig::now(false)),
             pending: Vec::with_capacity(FRAME_SAMPLES * 4),
         }
     }
@@ -713,19 +707,14 @@ impl MicEncoder {
 
     /// Takes samples; returns the packets now complete, in order.
     pub fn push(&mut self, samples: &[f32]) -> Vec<Vec<u8>> {
-        // At 48 kHz; then echo and gain; then noise.
-        let mut fresh = Vec::with_capacity(samples.len() * 3);
-        self.resampler.process(samples, &mut fresh);
-        if let Some(p) = &mut self.processor {
-            fresh = p.run(&fresh);
-        }
-        match &mut self.denoiser {
-            Some(d) => {
-                d.raw.extend_from_slice(&fresh);
-                d.run(&mut self.pending);
-            }
-            None => self.pending.extend_from_slice(&fresh),
-        }
+        let mut clean = Vec::with_capacity(samples.len() * 3);
+        self.chain.push(samples, &mut clean, &mut Vec::new());
+        self.encode(&clean)
+    }
+
+    /// Encodes sound already through the chain, at 48 kHz.
+    fn encode(&mut self, clean: &[f32]) -> Vec<Vec<u8>> {
+        self.pending.extend_from_slice(clean);
         let mut packets = Vec::new();
         while self.pending.len() >= self.frame {
             self.encoder
@@ -738,9 +727,7 @@ impl MicEncoder {
     /// Ends a turn: what is left, padded with silence to whole packets.
     /// Usually one packet or none; two when the denoiser held some back.
     pub fn flush(&mut self) -> Vec<Vec<u8>> {
-        if let Some(d) = &mut self.denoiser {
-            d.drain(&mut self.pending);
-        }
+        self.chain.drain(&mut self.pending);
         let mut packets = Vec::new();
         while !self.pending.is_empty() {
             if self.pending.len() < self.frame {
@@ -754,29 +741,155 @@ impl MicEncoder {
         packets
     }
 
-    /// Starts afresh for a new turn at `quality`, with the noise
-    /// suppression the settings say now.
+    /// Starts afresh for a new turn at `quality`. The chain carries on,
+    /// so echo cancellation stays settled, unless the settings changed or
+    /// it was lightened for the turn before.
     pub fn reset(&mut self, quality: Quality) {
-        *self = MicEncoder::with_quality(self.input_rate, quality);
+        let quality = if quality == Quality::High && self.input_rate < 44_100 {
+            Quality::Standard
+        } else {
+            quality
+        };
+        self.encoder = VoiceEncoder::new(quality);
+        self.frame = packet_samples(quality);
+        self.quality = quality;
+        self.pending.clear();
+        let wanted = ChainConfig::now(self.chain.config.vox);
+        if self.chain.lightened || self.chain.config != wanted {
+            self.chain = MicChain::new(self.input_rate, wanted);
+        }
+    }
+
+    /// Builds the chain again if the settings or VOX changed: between
+    /// turns only.
+    fn follow_settings(&mut self, vox: bool) {
+        let wanted = ChainConfig::now(vox);
+        if self.chain.config != wanted {
+            self.chain = MicChain::new(self.input_rate, wanted);
+        }
     }
 
     /// Whether any of the microphone's own processing is on.
     fn processing(&self) -> bool {
-        self.processor.is_some() || self.denoiser.is_some()
+        self.chain.processing()
     }
 
     /// Drops the microphone's own processing for the rest of the turn,
-    /// on a device that cannot keep up with it. Whether there was any.
-    fn lighten(&mut self) -> bool {
-        let had = self.processor.is_some() || self.denoiser.is_some();
-        if let Some(mut d) = self.denoiser.take() {
-            // What it held back is not lost.
-            let mut out = Vec::new();
-            d.drain(&mut out);
-            self.pending.extend(out);
+    /// on a device that cannot keep up with it.
+    fn lighten(&mut self) {
+        self.chain.lighten(&mut self.pending);
+    }
+}
+
+/// Which parts of the chain are on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChainConfig {
+    echo: bool,
+    noise: crate::audio_settings::NoiseSuppression,
+    gain: bool,
+    /// VOX listens: RNNoise runs for its reckoning of speech even with
+    /// noise suppression off.
+    vox: bool,
+}
+
+impl ChainConfig {
+    fn now(vox: bool) -> Self {
+        let s = crate::audio_settings::get();
+        ChainConfig {
+            echo: s.echo_cancellation,
+            noise: s.noise_suppression,
+            gain: s.auto_gain,
+            vox,
         }
-        self.processor = None;
-        had
+    }
+}
+
+/// What the microphone goes through, in order: to 48 kHz, echo taken
+/// out, then noise (RNNoise, whose reckoning of speech VOX uses, so it
+/// judges the cleaned sound, not the speakers or the room), then gain,
+/// which comes last so it does not lift the noise for the rest to fight.
+struct MicChain {
+    config: ChainConfig,
+    resampler: Resampler,
+    echo: Option<Processor>,
+    denoiser: Option<Denoiser>,
+    gain: Option<Processor>,
+    /// Its processing was dropped for a turn on a device too slow for it.
+    lightened: bool,
+}
+
+impl MicChain {
+    fn new(input_rate: u32, config: ChainConfig) -> Self {
+        use crate::audio_settings::NoiseSuppression;
+        let denoiser = if config.noise != NoiseSuppression::Off {
+            Denoiser::new(config.noise)
+        } else if config.vox {
+            Some(Denoiser::measuring())
+        } else {
+            None
+        };
+        MicChain {
+            config,
+            resampler: Resampler::new(input_rate, SAMPLE_RATE),
+            echo: Processor::with(config.echo, false),
+            denoiser,
+            gain: Processor::with(false, config.gain),
+            lightened: false,
+        }
+    }
+
+    /// The microphone's samples through the chain into `out`, and how
+    /// likely each 10 ms was speech into `speech` (when RNNoise runs).
+    fn push(&mut self, samples: &[f32], out: &mut Vec<f32>, speech: &mut Vec<f32>) {
+        let mut fresh = Vec::with_capacity(samples.len() * 3);
+        self.resampler.process(samples, &mut fresh);
+        if let Some(p) = &mut self.echo {
+            fresh = p.run(&fresh);
+        }
+        if let Some(d) = &mut self.denoiser {
+            d.raw.extend_from_slice(&fresh);
+            fresh.clear();
+            d.run(&mut fresh);
+            speech.append(&mut d.heard);
+        }
+        match &mut self.gain {
+            Some(p) => out.extend(p.run(&fresh)),
+            None => out.extend_from_slice(&fresh),
+        }
+    }
+
+    /// What the denoiser held back, at a turn's end, into `out`.
+    fn drain(&mut self, out: &mut Vec<f32>) {
+        if let Some(d) = &mut self.denoiser {
+            let mut held = Vec::new();
+            d.drain(&mut held);
+            d.heard.clear();
+            match &mut self.gain {
+                Some(p) => out.extend(p.run(&held)),
+                None => out.extend(held),
+            }
+        }
+    }
+
+    fn processing(&self) -> bool {
+        use crate::audio_settings::NoiseSuppression;
+        self.echo.is_some()
+            || self.gain.is_some()
+            || self
+                .denoiser
+                .as_ref()
+                .is_some_and(|d| d.level != NoiseSuppression::Off)
+    }
+
+    /// Drops echo cancellation, noise suppression and gain until the next
+    /// turn; VOX keeps its reckoning of speech. What the denoiser held
+    /// back goes into `out`.
+    fn lighten(&mut self, out: &mut Vec<f32>) {
+        self.drain(out);
+        self.echo = None;
+        self.gain = None;
+        self.denoiser = self.config.vox.then(Denoiser::measuring);
+        self.lightened = true;
     }
 }
 
@@ -845,9 +958,14 @@ struct Processor {
 impl Processor {
     const FRAME: usize = SAMPLE_RATE as usize / 100;
 
+    #[cfg(test)]
     fn new(settings: &crate::audio_settings::AudioSettings) -> Option<Self> {
+        Self::with(settings.echo_cancellation, settings.auto_gain)
+    }
+
+    /// Echo cancellation, automatic gain, both or (`None`) neither.
+    fn with(echo: bool, gain: bool) -> Option<Self> {
         use sonora::config::{EchoCanceller, GainController2};
-        let (echo, gain) = (settings.echo_cancellation, settings.auto_gain);
         if !echo && !gain {
             return None;
         }
@@ -943,58 +1061,6 @@ impl Drop for Processor {
 /// turn, in ms.
 const VOX_PREROLL_MS: usize = 300;
 
-/// VOX: whether you are speaking, from RNNoise's reckoning of each 10 ms
-/// (the noise suppressor's own model).
-struct VoxDetector {
-    resampler: Resampler,
-    state: Box<nnnoiseless::DenoiseState<'static>>,
-    raw: Vec<f32>,
-    gate: VoxGate,
-    config: (crate::audio_settings::VoxSensitivity, u16),
-}
-
-impl VoxDetector {
-    fn new(
-        device_rate: u32,
-        sensitivity: crate::audio_settings::VoxSensitivity,
-        hang_ms: u16,
-    ) -> Self {
-        VoxDetector {
-            resampler: Resampler::new(device_rate, SAMPLE_RATE),
-            state: nnnoiseless::DenoiseState::new(),
-            raw: Vec::new(),
-            gate: VoxGate::new(sensitivity.speech(), sensitivity.start_ms(), hang_ms),
-            config: (sensitivity, hang_ms),
-        }
-    }
-
-    fn config(&self) -> (crate::audio_settings::VoxSensitivity, u16) {
-        self.config
-    }
-
-    fn speaking(&self) -> bool {
-        self.gate.speaking
-    }
-
-    /// Takes the microphone's samples; says when you start (true) or
-    /// stop (false) speaking.
-    fn push(&mut self, samples: &[f32]) -> Vec<bool> {
-        const N: usize = nnnoiseless::DenoiseState::FRAME_SIZE;
-        self.resampler.process(samples, &mut self.raw);
-        let mut heard = Vec::new();
-        let mut input = [0.0f32; N];
-        let mut output = [0.0f32; N];
-        while self.raw.len() >= N {
-            for (i, s) in input.iter_mut().zip(self.raw.drain(..N)) {
-                *i = s * PCM_SCALE;
-            }
-            let speech = self.state.process_frame(&mut output, &input);
-            heard.extend(self.gate.frame(speech));
-        }
-        heard
-    }
-}
-
 /// When VOX opens and closes, from how likely each 10 ms is speech: open
 /// after a few likely frames in a row, closed once it has been quiet for
 /// the hang time.
@@ -1007,11 +1073,21 @@ struct VoxGate {
     likely: u32,
     quiet: u32,
     speaking: bool,
+    /// The settings it was made with: sensitivity and hang.
+    config: (crate::audio_settings::VoxSensitivity, u16),
 }
 
 impl VoxGate {
+    fn from_settings(sensitivity: crate::audio_settings::VoxSensitivity, hang_ms: u16) -> Self {
+        VoxGate {
+            config: (sensitivity, hang_ms),
+            ..Self::new(sensitivity.speech(), sensitivity.start_ms(), hang_ms)
+        }
+    }
+
     fn new(threshold: f32, start_ms: u16, hang_ms: u16) -> Self {
         VoxGate {
+            config: Default::default(),
             threshold,
             start_frames: (u32::from(start_ms) / 10).max(1),
             hang_frames: (u32::from(hang_ms) / 10).max(1),
@@ -1063,6 +1139,9 @@ struct Denoiser {
     quiet_frames: u32,
     /// Whether any sound came in: if none did, there is nothing held back.
     fed: bool,
+    /// How likely each frame run was speech, by RNNoise's reckoning, for
+    /// VOX: taken by the chain.
+    heard: Vec<f32>,
 }
 
 impl Denoiser {
@@ -1087,7 +1166,23 @@ impl Denoiser {
             open: 0.0,
             quiet_frames: Self::HANG_FRAMES,
             fed: false,
+            heard: Vec::new(),
         })
+    }
+
+    /// Only RNNoise's reckoning of speech, for VOX: the sound passes
+    /// through as it came, one frame late like the rest.
+    fn measuring() -> Self {
+        Denoiser {
+            level: crate::audio_settings::NoiseSuppression::Off,
+            state: nnnoiseless::DenoiseState::new(),
+            raw: Vec::with_capacity(nnnoiseless::DenoiseState::FRAME_SIZE * 4),
+            dry: vec![0.0; nnnoiseless::DenoiseState::FRAME_SIZE],
+            open: 0.0,
+            quiet_frames: Self::HANG_FRAMES,
+            fed: false,
+            heard: Vec::new(),
+        }
     }
 
     /// Denoises every whole frame in `raw` into `out`.
@@ -1102,8 +1197,13 @@ impl Denoiser {
                 *i = s * PCM_SCALE;
             }
             let speech = self.state.process_frame(&mut output, &input);
+            self.heard.push(speech);
             let start = out.len();
-            out.extend(output.iter().map(|s| s / PCM_SCALE));
+            if self.level == NoiseSuppression::Off {
+                out.extend_from_slice(&self.dry);
+            } else {
+                out.extend(output.iter().map(|s| s / PCM_SCALE));
+            }
             match self.level {
                 NoiseSuppression::Low => {
                     for (o, d) in out[start..].iter_mut().zip(&self.dry) {
@@ -1155,6 +1255,8 @@ impl Denoiser {
         // padding.
         let padding = if rest > 0 { N - rest } else { 0 };
         out.truncate(out.len() - padding);
+        // Nothing is held back now, until more comes.
+        self.fed = false;
     }
 }
 
@@ -1168,11 +1270,12 @@ fn encoder_thread(
     let mut turn = 0;
     // Whether a turn's sound is being encoded.
     let mut sending = false;
-    let mut vox: Option<VoxDetector> = None;
+    let mut vox: Option<VoxGate> = None;
     let mut vox_checked: Option<std::time::Instant> = None;
-    // The moment before VOX heard you, sent at the start of its turn so
-    // the first word is whole. Never sent for a turn VOX did not start.
-    let preroll_most = device_rate as usize * VOX_PREROLL_MS / 1000;
+    // The moment before VOX heard you, through the chain at 48 kHz, sent
+    // at the start of its turn so the first word is whole. Never sent for
+    // a turn VOX did not start.
+    let preroll_most = SAMPLE_RATE as usize * VOX_PREROLL_MS / 1000;
     let mut preroll: std::collections::VecDeque<f32> = std::collections::VecDeque::new();
     let tell = |news: MicNews| {
         if let Some(heard) = &*voice.lock() {
@@ -1182,19 +1285,22 @@ fn encoder_thread(
     let mut pace = Pace::default();
     // Lightened this turn already.
     let mut lightened = false;
+    let mut clean = Vec::new();
+    let mut speech = Vec::new();
 
     while let Ok(chunk) = chunks.recv() {
         match chunk {
             Chunk::Reset(new, quality) => {
                 turn = new;
                 sending = true;
+                sending_changed(true);
                 encoder.reset(quality);
                 pace = Pace::default();
                 lightened = false;
-                let heard = vox.as_ref().is_some_and(VoxDetector::speaking);
+                let heard = vox.as_ref().is_some_and(|v| v.speaking);
                 let early: Vec<f32> = preroll.drain(..).collect();
                 if heard {
-                    for frame in encoder.push(&early) {
+                    for frame in encoder.encode(&early) {
                         if packets.send(frame).is_err() {
                             return;
                         }
@@ -1202,35 +1308,46 @@ fn encoder_thread(
                 }
             }
             Chunk::Samples(samples) => {
-                // VOX's settings are looked at about once a second.
+                // VOX's settings are looked at about once a second; the
+                // chain's too, between turns.
                 if vox_checked.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1)) {
                     vox_checked = Some(std::time::Instant::now());
                     let settings = crate::audio_settings::get();
                     let wanted = settings
                         .vox
                         .then_some((settings.vox_sensitivity, settings.vox_hang_ms));
-                    if vox.as_ref().map(VoxDetector::config) != wanted {
-                        if vox.take().is_some_and(|v| v.speaking()) {
+                    if vox.as_ref().map(|v| v.config) != wanted {
+                        if vox.take().is_some_and(|v| v.speaking) {
                             tell(MicNews::Speaking(false));
                         }
-                        vox = wanted.map(|(s, h)| VoxDetector::new(device_rate, s, h));
+                        vox = wanted.map(|(s, h)| VoxGate::from_settings(s, h));
+                    }
+                    if !sending {
+                        encoder.follow_settings(vox.is_some());
                     }
                 }
-                if let Some(v) = &mut vox {
-                    for heard in v.push(&samples) {
-                        tell(MicNews::Speaking(heard));
-                    }
-                }
-                if !sending {
-                    if vox.is_some() {
-                        preroll.extend(&samples);
-                        let over = preroll.len().saturating_sub(preroll_most);
-                        preroll.drain(..over);
-                    }
+                // Not talking and not listening: nothing to do.
+                if !sending && vox.is_none() {
                     continue;
                 }
                 let started = std::time::Instant::now();
-                let frames = encoder.push(&samples);
+                clean.clear();
+                speech.clear();
+                encoder.chain.push(&samples, &mut clean, &mut speech);
+                if let Some(v) = &mut vox {
+                    for &p in &speech {
+                        if let Some(heard) = v.frame(p) {
+                            tell(MicNews::Speaking(heard));
+                        }
+                    }
+                }
+                if !sending {
+                    preroll.extend(&clean);
+                    let over = preroll.len().saturating_sub(preroll_most);
+                    preroll.drain(..over);
+                    continue;
+                }
+                let frames = encoder.encode(&clean);
                 let audio = std::time::Duration::from_secs_f64(
                     samples.len() as f64 / f64::from(device_rate),
                 );
@@ -1267,6 +1384,7 @@ fn encoder_thread(
             Chunk::Flush(ended) if ended != turn => {}
             Chunk::Flush(_) => {
                 sending = false;
+                sending_changed(false);
                 for frame in encoder.flush() {
                     if packets.send(frame).is_err() {
                         return;
@@ -1278,6 +1396,19 @@ fn encoder_thread(
             }
         }
     }
+    if sending {
+        sending_changed(false);
+    }
+}
+
+/// Tells the app your voice started or stopped going out: on Android,
+/// for audio focus and the call audio mode, which listening alone (VOX
+/// waiting) does not need.
+fn sending_changed(sending: bool) {
+    #[cfg(target_os = "android")]
+    aaudio::input_sending(sending);
+    #[cfg(not(target_os = "android"))]
+    let _ = sending;
 }
 
 // ---------------------------------------------------------------------------
@@ -2703,10 +2834,11 @@ mod tests {
             ..Default::default()
         };
         let mut enc = MicEncoder::with_quality(SAMPLE_RATE, Quality::Standard);
-        enc.denoiser = Denoiser::new(settings.noise_suppression);
+        enc.chain.denoiser = Denoiser::new(settings.noise_suppression);
         enc.push(&vec![0.1; 700]);
-        assert!(enc.lighten());
-        assert!(!enc.lighten());
+        assert!(enc.processing());
+        enc.lighten();
+        assert!(!enc.processing());
         assert!(enc.pending.len() >= 700 - nnnoiseless::DenoiseState::FRAME_SIZE);
     }
 
@@ -2876,12 +3008,52 @@ mod tests {
     }
 
     #[test]
+    fn vox_judges_the_chains_sound_and_listening_alone_changes_nothing() {
+        use crate::audio_settings::NoiseSuppression;
+        const N: usize = nnnoiseless::DenoiseState::FRAME_SIZE;
+        let config = ChainConfig {
+            echo: false,
+            noise: NoiseSuppression::Off,
+            gain: false,
+            vox: true,
+        };
+        let mut chain = MicChain::new(SAMPLE_RATE, config);
+        assert!(!chain.processing(), "listening is not processing");
+        let tone: Vec<f32> = (0..4_800).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
+        let (mut out, mut speech) = (Vec::new(), Vec::new());
+        for piece in tone.chunks(333) {
+            chain.push(piece, &mut out, &mut speech);
+        }
+        // A reckoning each 10 ms, and the sound as it came, a frame late.
+        assert_eq!(speech.len(), tone.len() / N);
+        assert_eq!(&out[N..], &tone[..out.len() - N]);
+        chain.drain(&mut out);
+        assert_eq!(out.len(), tone.len() + N);
+        // Lightened, VOX still hears.
+        chain.lighten(&mut out);
+        speech.clear();
+        chain.push(&tone, &mut out, &mut speech);
+        assert_eq!(speech.len(), tone.len() / N);
+        // Without VOX or noise suppression, RNNoise does not run.
+        let mut plain = MicChain::new(
+            SAMPLE_RATE,
+            ChainConfig {
+                vox: false,
+                ..config
+            },
+        );
+        speech.clear();
+        plain.push(&tone, &mut out, &mut speech);
+        assert!(speech.is_empty());
+    }
+
+    #[test]
     fn a_denoised_turn_sends_every_sample() {
         use crate::audio_settings::NoiseSuppression;
         // 50 ms at 48 kHz, and the 10 ms RNNoise holds back: 60 ms, so
         // three 20 ms frames.
         let mut encoder = MicEncoder::with_quality(SAMPLE_RATE, Quality::Standard);
-        encoder.denoiser = Denoiser::new(NoiseSuppression::Medium);
+        encoder.chain.denoiser = Denoiser::new(NoiseSuppression::Medium);
         let tone: Vec<f32> = (0..2_400).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
         let mut frames = encoder.push(&tone);
         frames.extend(encoder.flush());
