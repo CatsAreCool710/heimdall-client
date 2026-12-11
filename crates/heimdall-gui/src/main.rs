@@ -13,11 +13,11 @@ use std::rc::{Rc, Weak};
 use std::sync::mpsc;
 use std::time::Instant;
 
-use heimdall_core::commands;
+use heimdall_core::commands::{self, Item};
 use heimdall_core::control;
 use heimdall_core::engine::{
     self, Command, ContactRequestInfo, Event, Handle, InvitationInfo, Login, LoginLink, Moderate,
-    Secret, describe_status, volume_words,
+    Secret, describe_status,
 };
 use heimdall_core::history::{HistoryItem, ItemKind, Placed};
 use heimdall_core::links;
@@ -304,86 +304,6 @@ pub(crate) struct TraySettings {
 /// The conversation tabs, in order.
 const CHANNELS: usize = 0;
 const CONTACTS: usize = 1;
-
-/// One row of the conversation list.
-#[derive(Clone, PartialEq)]
-enum Item {
-    Channel(ChannelInfo),
-    Contact(ContactInfo),
-}
-
-impl Item {
-    fn target(&self) -> Target {
-        match self {
-            Item::Channel(c) => Target::Channel(c.name.clone()),
-            Item::Contact(c) => Target::Contact(c.name.clone()),
-        }
-    }
-
-    fn name(&self) -> &str {
-        match self {
-            Item::Channel(c) => &c.name,
-            Item::Contact(c) => &c.name,
-        }
-    }
-
-    /// What the list shows and the screen reader reads.
-    fn label(&self) -> String {
-        match self {
-            Item::Channel(c) => {
-                let kind = if c.private {
-                    "invite-only channel"
-                } else {
-                    "channel"
-                };
-                let muted = if c.muted { ", muted" } else { "" };
-                format!(
-                    "{}: {kind}, {}{muted}{}{}",
-                    c.name,
-                    engine::describe_audience(c.can_hear, c.online),
-                    if c.voice_muted { ", voices muted" } else { "" },
-                    volume_words(c.volume, c.local_volume)
-                ) + commands::pin_words(c.pinned, c.local_pinned)
-            }
-            Item::Contact(c) if is_echo(&c.name) => {
-                format!("{}: test contact, plays back what you say", c.name)
-            }
-            Item::Contact(c) => {
-                let state = if !c.mutual {
-                    "has not added you back".to_string()
-                } else if !c.online {
-                    "offline".to_string()
-                } else if c.status == Status::default() {
-                    "online".to_string()
-                } else {
-                    format!("online, {}", describe_status(&c.status))
-                };
-                let verified = if c.verified { ", verified" } else { "" };
-                let muted = if c.muted { ", muted" } else { "" };
-                let strangers = if c.strangers.is_empty() {
-                    ""
-                } else {
-                    ", someone else is in this conversation"
-                };
-                let address = if c.address.is_empty() {
-                    &c.name
-                } else {
-                    &c.address
-                };
-                let name = match &c.display_name {
-                    Some(shown) => format!("{shown} ({address})"),
-                    None => address.clone(),
-                };
-                let name = if c.bot { format!("{name}, bot") } else { name };
-                format!(
-                    "{name}: contact, {state}{verified}{muted}{}{}{strangers}",
-                    if c.voice_muted { ", voice muted" } else { "" },
-                    volume_words(c.volume, c.local_volume)
-                ) + commands::pin_words(c.pinned, c.local_pinned)
-            }
-        }
-    }
-}
 
 /// What admins see of the server.
 #[derive(Default)]

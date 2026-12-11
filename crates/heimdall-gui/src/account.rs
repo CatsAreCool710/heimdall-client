@@ -99,12 +99,6 @@ pub(crate) fn address_on(typed: &str, domain: &str) -> String {
     }
 }
 
-/// Whether `address` is a whole one, name@domain.
-fn whole_address(address: &str) -> bool {
-    matches!(address.trim().split_once('@'),
-        Some((name, domain)) if !name.trim().is_empty() && !domain.trim().is_empty() && !domain.contains('@'))
-}
-
 /// Why a new password will not do, before asking the server: none typed,
 /// or the two typings differ.
 pub(crate) fn new_password_problem(new: &str, again: &str) -> Option<(bool, &'static str)> {
@@ -133,7 +127,7 @@ pub(crate) fn check_signup(form: &SignupForm) -> Result<Signup, (SignupField, &'
         Some(domain) if !form.address.contains('@') => address_on(&form.address, domain),
         _ => form.address.trim().to_string(),
     };
-    if !whole_address(&address) {
+    if !heimdall_core::commands::is_address(address.trim()) {
         return Err((
             SignupField::Address,
             "Type the address you want, such as kim@example.org.",
@@ -712,7 +706,7 @@ pub(crate) fn browser_login(app: &Shared) {
             a.answer("Already logging in through the browser.", false);
             return;
         }
-        if !whole_address(&address) {
+        if !heimdall_core::commands::is_address(address.trim()) {
             a.w.username.set_focus();
             a.status_line("Type your full address first, such as name@example.org, then choose Log in with your browser.");
             a.speech.focus_moved();

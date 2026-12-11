@@ -4,7 +4,6 @@
 
 use std::io;
 
-use heimdall_core::engine::target_name;
 use heimdall_proto::Target;
 
 /// What to do with the control socket now.
@@ -42,14 +41,10 @@ pub fn control_problem(e: &io::Error) -> String {
 /// `was_on`. A turn a script starts or ends through the control socket is
 /// announced; this app's own turns are not, as the user pressed talk.
 pub fn talking_news(was_on: bool, on: bool, to: Option<&Target>, scripted: bool) -> Option<String> {
-    if !scripted || was_on == on {
+    if !scripted {
         return None;
     }
-    Some(match (on, to) {
-        (true, Some(to)) => format!("A script started talking to {}.", target_name(to)),
-        (true, None) => "A script started talking.".into(),
-        (false, _) => "Stopped talking.".into(),
-    })
+    heimdall_core::commands::talking_said(was_on, on, false, true, to)
 }
 
 #[cfg(test)]
