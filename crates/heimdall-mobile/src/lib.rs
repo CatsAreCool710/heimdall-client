@@ -331,6 +331,69 @@ pub trait AudioRouting: Send + Sync {
     fn input_active(&self, active: bool);
     /// Where to play, asked as the speakers open.
     fn output_route(&self) -> OutputRoute;
+    /// The microphone stream's audio session, once open, for Android's own
+    /// effects on it (noise suppressor, echo canceller, automatic gain).
+    fn input_session(&self, session_id: i32);
+    /// One of the engine's sounds is played, by name ([`sounds`]), or would
+    /// be if it were on: for its vibration.
+    fn tone_played(&self, name: String);
+}
+
+/// This device's audio settings (the engine's audio.json) as JSON: noise
+/// suppression, what other conversations do while you talk, hearing
+/// yourself, sounds and their volume, away minutes.
+#[uniffi::export]
+pub fn audio_settings() -> String {
+    serde_json::to_string(&heimdall_core::audio_settings::get()).unwrap_or_default()
+}
+
+/// Changes some of the audio settings: [`audio_settings`]'s keys given in
+/// `patch`, a JSON object, take its values; the rest stay. Kept for next
+/// time. Returns what went wrong, or `None`.
+#[uniffi::export]
+pub fn update_audio_settings(patch: String) -> Option<String> {
+    let mut problem = None;
+    let result = heimdall_core::audio_settings::update(|now| match patched(now, &patch) {
+        Ok(next) => *now = next,
+        Err(e) => problem = Some(e),
+    });
+    problem.or_else(|| result.err().map(|e| format!("{e:#}")))
+}
+
+/// One of the engine's sounds: its name, as the audio settings' `sounds_off`
+/// and the haptics know it, and what it means.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SoundInfo {
+    pub name: String,
+    pub about: String,
+}
+
+/// Every sound, in the order they are listed to the user.
+#[uniffi::export]
+pub fn sounds() -> Vec<SoundInfo> {
+    heimdall_core::audio::Tone::ALL
+        .iter()
+        .map(|t| SoundInfo {
+            name: t.name().into(),
+            about: t.describe().into(),
+        })
+        .collect()
+}
+
+/// `now` with `patch`'s keys put in, or what is wrong with it.
+fn patched(
+    now: &heimdall_core::audio_settings::AudioSettings,
+    patch: &str,
+) -> Result<heimdall_core::audio_settings::AudioSettings, String> {
+    let mut value = serde_json::to_value(now).map_err(|e| e.to_string())?;
+    let changes = match serde_json::from_str(patch).map_err(|e| e.to_string())? {
+        serde_json::Value::Object(changes) => changes,
+        _ => return Err("the change is not a JSON object".into()),
+    };
+    if let serde_json::Value::Object(fields) = &mut value {
+        fields.extend(changes);
+    }
+    serde_json::from_value(value).map_err(|e| e.to_string())
 }
 
 /// Gives the engine the app's side of sound. Once, before the first
@@ -353,6 +416,12 @@ impl heimdall_core::audio::AndroidAudio for RoutingBridge {
     }
     fn input_active(&self, active: bool) {
         self.0.input_active(active);
+    }
+    fn input_session(&self, session_id: i32) {
+        self.0.input_session(session_id);
+    }
+    fn tone_played(&self, name: &str) {
+        self.0.tone_played(name.to_string());
     }
     fn output_route(&self) -> heimdall_core::audio::OutputRoute {
         let r = self.0.output_route();
@@ -593,6 +662,30 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_settings_change_only_the_keys_given() {
+        let now = heimdall_core::audio_settings::AudioSettings {
+            hear_yourself: true,
+            ..Default::default()
+        };
+        let next = patched(
+            &now,
+            r#"{"noise_suppression":"medium","while_talking":"silent"}"#,
+        )
+        .unwrap();
+        assert!(next.hear_yourself);
+        assert_eq!(
+            next.noise_suppression,
+            heimdall_core::audio_settings::NoiseSuppression::Medium
+        );
+        assert_eq!(
+            next.while_talking,
+            heimdall_core::audio_settings::WhileTalking::Silent
+        );
+        assert!(patched(&now, "[1]").is_err());
+        assert!(patched(&now, r#"{"noise_suppression":"loud"}"#).is_err());
+    }
     use parking_lot::Mutex;
 
     #[derive(Default)]

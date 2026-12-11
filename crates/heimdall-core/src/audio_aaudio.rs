@@ -23,7 +23,7 @@ use heimdall_proto::SAMPLE_RATE;
 use ndk::audio::{
     AudioCallbackResult, AudioContentType, AudioDirection, AudioError, AudioFormat,
     AudioInputPreset, AudioPerformanceMode, AudioSharingMode, AudioStream, AudioStreamBuilder,
-    AudioUsage,
+    AudioUsage, SessionId,
 };
 use parking_lot::Mutex;
 
@@ -71,6 +71,20 @@ pub trait AndroidAudio: Send + Sync {
     fn input_active(&self, active: bool);
     /// Where to play, asked as the speakers open.
     fn output_route(&self) -> OutputRoute;
+    /// The microphone stream's audio session, once open, so the app can
+    /// turn Android's own effects (noise suppressor, echo canceller,
+    /// automatic gain) on or off for it.
+    fn input_session(&self, _session_id: i32) {}
+    /// A sound is played, by [`super::Tone::name`], or would be if it were
+    /// on: called for every one, so the app can vibrate for it.
+    fn tone_played(&self, _name: &str) {}
+}
+
+/// Tells the app of a sound, for its vibration.
+pub(super) fn tone_played(tone: super::Tone) {
+    if let Some(app) = app() {
+        app.tone_played(tone.name());
+    }
 }
 
 static APP: OnceLock<Arc<dyn AndroidAudio>> = OnceLock::new();
@@ -244,6 +258,9 @@ fn open_output(
         .map_err(|e| anyhow!("{e:?}"))?;
     let burst = stream.frames_per_burst();
     let _ = stream.set_buffer_size_in_frames(burst * 2);
+    if let (SessionId::Allocated(id), Some(app)) = (stream.session_id(), app()) {
+        app.input_session(id.get());
+    }
     stream.request_start().map_err(|e| anyhow!("{e:?}"))?;
     Ok(stream)
 }
@@ -305,6 +322,8 @@ fn open_input(
     let stream = builder(AudioDirection::Input)
         .map_err(|e| anyhow!("{e:?}"))?
         .input_preset(AudioInputPreset::VoiceCommunication)
+        // An audio session of its own, for the app's effects on it.
+        .session_id(None)
         .data_callback(Box::new(move |_, data: *mut c_void, frames: i32| {
             // SAFETY: AAudio hands `frames` mono float samples, valid for
             // this call.

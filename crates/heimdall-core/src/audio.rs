@@ -226,6 +226,15 @@ mod aaudio;
 #[cfg(target_os = "android")]
 pub use aaudio::{AndroidAudio, OutputRoute, VoiceUsage, use_android_audio};
 
+/// Tells the app a sound is played, or would be if it were on, so a phone
+/// can vibrate for it.
+fn told(tone: Tone) {
+    #[cfg(target_os = "android")]
+    aaudio::tone_played(tone);
+    #[cfg(not(target_os = "android"))]
+    let _ = tone;
+}
+
 /// What keeps sound going: a cpal stream, on Linux an OpenAL thread, or on
 /// Android an AAudio one.
 enum Running {
@@ -1161,6 +1170,7 @@ impl Playback {
 
     /// The incoming talk turn ended: play what is left, then the end tone.
     pub fn voice_ended(&self, stream: u32) {
+        told(Tone::IncomingEnd);
         let settings = crate::audio_settings::get();
         let tone = if settings.sound_on(Tone::IncomingEnd) {
             let gain = settings.sounds_gain();
@@ -1181,6 +1191,7 @@ impl Playback {
     /// Plays a tone right away, mixed over any voice; nothing if it is
     /// turned off.
     pub fn tone(&self, tone: Tone) {
+        told(tone);
         if crate::audio_settings::get().sound_on(tone) {
             self.play(crate::sounds::samples(tone, self.rate));
         }
