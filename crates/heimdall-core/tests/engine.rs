@@ -421,6 +421,36 @@ async fn logging_in_through_the_web_page() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_login_link_for_a_phone_logs_it_in_once() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    kim.send(Command::Send(ClientMessage::LoginLink));
+    let Event::LoginLink { link, seconds } =
+        kim.wait(|e| matches!(e, Event::LoginLink { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(seconds, 600);
+    let read = engine::parse_login_link(link.expose()).expect("a login link");
+    assert_eq!(read.address, "Kim@example.org");
+    // The WebSocket address this app is connected to.
+    assert_eq!(read.server, format!("ws://{server}/ws"));
+
+    // The phone logs in with it, as Kim.
+    let dir = tempfile::tempdir().unwrap();
+    let mut phone = Client::start_with(Login {
+        server: read.server,
+        username: String::new(),
+        secret: Secret::Token(read.token),
+        remember_as: None,
+        key_store: Some(dir.path().join("phone.db")),
+        keep_trying: false,
+    });
+    let connected = phone.wait(|e| matches!(e, Event::Connected { .. })).await;
+    assert!(matches!(&connected, Event::Connected { name, .. } if name == "Kim"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn admins_get_the_admin_state_and_status_is_echoed() {
     let server = start_server().await;
     let mut root = Client::start(&server, "Root", PASSWORD);

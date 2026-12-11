@@ -1823,6 +1823,83 @@ pub(crate) fn invite_dialog(app: &Shared) {
     dialog.destroy();
 }
 
+// ---------------------------------------------------------------------
+// Logging in on a phone.
+
+/// File, Log in on a phone: asks the server for a one-time login link,
+/// shown as a QR code when it comes ([`phone_login_dialog`]).
+pub(crate) fn phone_login(app: &Shared) {
+    if !app.borrow().logged_in() {
+        tell(app, "Log in here first.", false);
+        return;
+    }
+    app.borrow_mut().phone_login_asked = true;
+    app.borrow().send_msg(ClientMessage::LoginLink);
+    tell(app, "Asking the server for a login link.", false);
+}
+
+/// A QR code of `text`, as a bitmap, for a phone's camera.
+fn qr_bitmap(text: &str) -> Option<Bitmap> {
+    let code = qrcode::QrCode::new(text.as_bytes()).ok()?;
+    let image = code
+        .render::<image::Rgba<u8>>()
+        .min_dimensions(280, 280)
+        .build();
+    Bitmap::from_rgba(image.as_raw(), image.width(), image.height())
+}
+
+/// Shows a one-time login link as a QR code for a phone to scan, with the
+/// link to copy. The link is never logged or said aloud.
+pub(crate) fn phone_login_dialog(app: &Shared, link: Hidden, seconds: u32) {
+    let frame = app.borrow().w.frame;
+    let address = app.borrow().address.clone();
+    let minutes = seconds.div_ceil(60);
+    let dialog = Dialog::builder(&frame, "Log in on a phone").build();
+    let sizer = BoxSizer::builder(Orientation::Vertical).build();
+    text(
+        &dialog,
+        &sizer,
+        &format!(
+            "Scan this QR code with Heimdall on your phone, from its login page, to log in there as {address}. It works once, for the next {minutes} minutes. Anyone who has it can log in as you: do not show it to anyone else. Then give the phone your keys from File, Link a device, with the code it shows."
+        ),
+    );
+    match qr_bitmap(link.expose()) {
+        Some(bitmap) => {
+            let picture = StaticBitmap::builder(&dialog)
+                .with_bitmap(Some(bitmap))
+                .build();
+            picture.set_name("QR code of the login link");
+            sizer.add(
+                &picture,
+                0,
+                SizerFlag::AlignCenterHorizontal | SizerFlag::All,
+                dialog.from_dip_int(crate::GAP),
+            );
+        }
+        None => {
+            text(
+                &dialog,
+                &sizer,
+                "The QR code could not be made; copy the link instead.",
+            );
+        }
+    }
+    let (boxed, copy) = copy_field(
+        &dialog,
+        &sizer,
+        "The &link, to send to your phone yourself",
+        "&Copy link",
+    );
+    boxed.change_value(link.expose());
+    copy_on_click(app, boxed, copy, "login link");
+    let row = button_row(&dialog, &sizer);
+    cancel_button(&dialog, &row, "Close");
+    finish(&dialog, sizer);
+    copy.set_focus();
+    dialog.show_modal();
+    dialog.destroy();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -304,6 +304,7 @@ lists them.
 | Settings... | Ctrl+, | What this computer does. See [the Settings dialog](#the-settings-dialog). |
 | Speak announcements | Ctrl+Shift+S | A tick box: whether announcements are spoken: through your screen reader on Windows, through Speech Dispatcher on Linux. On at first when a screen reader is running (on Linux, Orca). |
 | Paste a link | Ctrl+Shift+K | Opens the Heimdall link on the clipboard: a channel link adds the channel, a login link logs in after asking, an invitation is for a new account. |
+| Log in on a phone... | | Shows a QR code that Heimdall on your phone scans to log in as you, and the link itself to copy. It works once, for ten minutes; anyone who has it can log in as you. Then link the phone with Link a device. |
 | Link a device... | Ctrl+Shift+L | Gives a new device your account's keys, with the code it shows. See [keys and devices](keys-and-devices.md). |
 | Log out | Ctrl+L | Logs out. If this computer stays logged in, it asks first: logging out then also deletes this computer's encryption keys and history for the account, so using the account here again needs another of your devices or your recovery key. |
 | Quit | Ctrl+Q | Closes Heimdall. Closing the window does the same; both keep a saved login. |

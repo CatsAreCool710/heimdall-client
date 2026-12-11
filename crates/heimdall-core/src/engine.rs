@@ -128,6 +128,17 @@ pub struct LoginLink {
     pub token: Hidden,
 }
 
+/// Makes a login link, as the account page does: what
+/// [`parse_login_link`] reads.
+pub fn make_login_link(address: &str, server: &str, token: &str) -> String {
+    let mut url = reqwest::Url::parse("heimdall://login").expect("a valid URL");
+    url.query_pairs_mut()
+        .append_pair("address", address)
+        .append_pair("server", server)
+        .append_pair("token", token);
+    url.into()
+}
+
 /// Reads a login link, such as the app is started with when one is opened.
 pub fn parse_login_link(link: &str) -> Option<LoginLink> {
     let url = reqwest::Url::parse(link.trim()).ok()?;
@@ -790,6 +801,11 @@ pub enum Event {
     /// A new recovery key, to show the user once so they write it down:
     /// its words, with a space between.
     RecoveryKey { words: Hidden },
+    /// A login link for another device, as asked for with
+    /// `Command::Send(ClientMessage::LoginLink)`: to show as a QR code for
+    /// a phone to scan. It works once, within `seconds`; anyone who has it
+    /// can log in as this account.
+    LoginLink { link: Hidden, seconds: u32 },
     /// A new device of the account waits to be linked: ask for its code.
     LinkRequested,
     /// The words to compare with a contact, by voice or in person: two
@@ -6910,6 +6926,13 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 self.emit(Event::PasswordChanged);
                 self.say("Password changed. Your other devices and browsers are logged out; log in on them with the new password.");
             }
+            ServerMessage::LoginToken { token, seconds } => {
+                let link = make_login_link(&self.kept.address, &self.url, &token);
+                self.emit(Event::LoginLink {
+                    link: link.into(),
+                    seconds,
+                });
+            }
             ServerMessage::DeviceList { devices } => {
                 let devices = devices
                     .into_iter()
@@ -7640,6 +7663,16 @@ mod tests {
         policy.rules = None;
         policy.contact = Some("ana@example.org".into());
         assert!(!policy.belongs(&sam));
+    }
+
+    #[test]
+    fn a_login_link_made_is_read_back() {
+        use crate::engine::{make_login_link, parse_login_link};
+        let link = make_login_link("Kim@example.org", "wss://ptt.example.org/ws", "a&b=c");
+        let read = parse_login_link(&link).expect("read back");
+        assert_eq!(read.address, "Kim@example.org");
+        assert_eq!(read.server, "wss://ptt.example.org/ws");
+        assert_eq!(read.token, "a&b=c");
     }
 
     #[test]

@@ -411,12 +411,13 @@ impl State {
     }
 }
 
-/// What of an engine event goes out on the socket. The login token, the
-/// code for linking this device and a new recovery key stay with the
-/// program running Heimdall, which shows them.
+/// What of an engine event goes out on the socket. The login token, a
+/// login link for another device, the code for linking this device and a
+/// new recovery key stay with the program running Heimdall, which shows
+/// them.
 fn for_socket(event: &Event) -> Option<Event> {
     match event {
-        Event::DeviceToken(_) | Event::RecoveryKey { .. } => None,
+        Event::DeviceToken(_) | Event::RecoveryKey { .. } | Event::LoginLink { .. } => None,
         Event::NeedsLink { .. } => Some(Event::Say(LINK_WHERE_RUNNING.into())),
         other => Some(other.clone()),
     }

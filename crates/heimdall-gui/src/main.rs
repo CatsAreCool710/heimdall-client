@@ -135,6 +135,7 @@ const ID_H_REACT: i32 = 1093;
 const ID_AWAY_WHEN_IDLE: i32 = 1094;
 const ID_ADMIN_TURN: i32 = 1095;
 const ID_ADMIN_ADMINS: i32 = 1096;
+const ID_PHONE_LOGIN: i32 = 1097;
 
 /// How often the computer is asked how long it has been idle.
 const IDLE_CHECK_MS: i32 = 15_000;
@@ -459,6 +460,8 @@ struct App {
     admin: Option<AdminView>,
     /// One of the server's owners: the Admin menu's Server items.
     owner: bool,
+    /// A login link for a phone was asked for from the File menu.
+    phone_login_asked: bool,
     /// The Channel menu has its admin commands.
     channel_admin: bool,
     /// The selected channel is invite-only: its admins can make it public.
@@ -1661,6 +1664,12 @@ impl App {
             Event::Security(event) => account::soon(move |app| account::security_came(app, event)),
             Event::Devices(devices) => self.devices_came(devices),
             Event::InviteCreated { invite, code, link } => self.invite_created(invite, code, link),
+            // Shown only when asked for here, not when a script asked.
+            Event::LoginLink { link, seconds } => {
+                if std::mem::take(&mut self.phone_login_asked) {
+                    account::soon(move |app| account::phone_login_dialog(app, link, seconds));
+                }
+            }
             Event::Invites(invites) => self.invites_came(invites),
             Event::Closed(reason) => {
                 let failed_signup = self.signup.take();
@@ -2726,6 +2735,7 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
         }
         ID_CHANGE_PASSWORD => account::change_password_dialog(app),
         ID_DEVICES => account::devices_dialog(app),
+        ID_PHONE_LOGIN => account::phone_login(app),
         ID_SECURITY => account::security_dialog(app),
         ID_SERVER_INVITE => account::invite_dialog(app),
         ID_PASTE_LINK => account::paste_link(app),
@@ -3914,6 +3924,11 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
             "Open the Heimdall link on the clipboard: a channel, a login or an invitation",
         )
         .append_item(
+            ID_PHONE_LOGIN,
+            "Log in on a p&hone...",
+            "A QR code your phone scans to log in as you",
+        )
+        .append_item(
             ID_LINK_DEVICE,
             "Link a &device...\tCtrl+Shift+L",
             "Give a new device your account's keys, with the code it shows",
@@ -4886,6 +4901,7 @@ fn main() {
             web: true,
             admin: None,
             owner: false,
+            phone_login_asked: false,
             channel_admin: false,
             channel_private: false,
             invitations: Vec::new(),

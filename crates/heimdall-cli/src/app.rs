@@ -2060,6 +2060,8 @@ pub(crate) fn on_event(
         Event::Notify { .. } => {}
         // For phones: the desktop and terminals do not use push.
         Event::PushKey(_) => {}
+        // Only the desktop and phone apps ask for one, to show as a QR code.
+        Event::LoginLink { .. } => {}
         Event::Audience {
             conversation,
             hearers,

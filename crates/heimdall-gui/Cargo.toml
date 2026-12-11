@@ -12,6 +12,9 @@ name = "heimdall"
 path = "src/main.rs"
 
 [dependencies]
+# The QR code of a login link, for a phone to scan.
+qrcode = { version = "0.15.0", default-features = false, features = ["image"] }
+image = { version = "0.25", default-features = false }
 heimdall-core = { path = "../heimdall-core" }
 heimdall-proto = { path = "../../protocol/crates/heimdall-proto" }
 # No image formats, printing or stock icons: the app uses none. (On Linux
