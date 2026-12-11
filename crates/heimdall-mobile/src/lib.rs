@@ -1392,7 +1392,7 @@ mod tests {
         assert!(
             long.problem
                 .as_deref()
-                .is_some_and(|p| p.starts_with("The longest turn"))
+                .is_some_and(|p| p.starts_with("The talk time limit"))
         );
         let less = check_server_settings(now.into(), r#"{"voice_hours":12}"#.into());
         assert!(less.problem.is_none() && less.less_history);
