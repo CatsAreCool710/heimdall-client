@@ -369,38 +369,6 @@ pub enum Pasted {
     Say(String),
 }
 
-/// The address for a new account: as typed, or a bare name on the domain
-/// of the invitation. Says what is wrong otherwise.
-pub fn complete_address(text: &str, domain: Option<&str>) -> Result<String, String> {
-    let text = text.trim();
-    let address = match domain {
-        Some(domain) if !text.is_empty() && !text.contains('@') => format!("{text}@{domain}"),
-        _ => text.to_string(),
-    };
-    let good = !address.contains(|c: char| c.is_whitespace() || c == ':' || c == '/')
-        && address.split_once('@').is_some_and(|(name, domain)| {
-            !name.is_empty() && !domain.is_empty() && !domain.contains('@')
-        });
-    if !good {
-        return Err(match domain {
-            Some(domain) => {
-                format!("Type a name for your new account, or a full address ending in @{domain}.")
-            }
-            None => "Type the address to make, such as name@example.org.".to_string(),
-        });
-    }
-    if let Some(domain) = domain
-        && address
-            .rsplit_once('@')
-            .is_some_and(|(_, d)| !d.eq_ignore_ascii_case(domain))
-    {
-        return Err(format!(
-            "The invitation is for {domain}, so the address must end in @{domain}."
-        ));
-    }
-    Ok(address)
-}
-
 pub fn pasted(text: &str) -> Pasted {
     let Some(link) = links::parse_link(text) else {
         return Pasted::Say("That is not a Heimdall link this version can read.".into());
@@ -754,18 +722,6 @@ impl Model {
             },
             Ask::Report(file) => vec![Action::Report(file)],
         }
-    }
-
-    /// Whether a live message in `conversation` is shown in the log: not
-    /// when it is muted or set not to be read aloud.
-    fn shows_live(&self, conversation: &Target) -> bool {
-        self.items
-            .iter()
-            .find(|i| &i.target() == conversation)
-            .is_none_or(|i| match i {
-                Item::Channel(c) => !c.muted && c.read_aloud != Some(false),
-                Item::Contact(c) => !c.muted && c.read_aloud != Some(false),
-            })
     }
 
     /// A row of the conversation list.
@@ -1135,7 +1091,7 @@ impl Model {
                 }
             }
         };
-        let address = match complete_address(&form.address.text, form.domain.as_deref()) {
+        let address = match commands::complete_address(&form.address.text, form.domain.as_deref()) {
             Ok(address) => address,
             Err(why) => return problem(form, LoginField::Address, &why),
         };
@@ -1662,12 +1618,10 @@ impl Model {
     /// Notes what a command sent from here will answer, so the answer is
     /// shown here.
     fn note_asked(&mut self, command: &Command) {
-        match command {
-            Command::Send(
-                ClientMessage::ListDevices | ClientMessage::ForgetDevice { device: Some(_) },
-            ) => self.show_devices = true,
-            Command::Send(ClientMessage::Invite { .. }) => self.show_invites = true,
-            _ => {}
+        match commands::asked(command) {
+            Some(commands::Asked::Devices) => self.show_devices = true,
+            Some(commands::Asked::Invites) => self.show_invites = true,
+            None => {}
         }
     }
 
@@ -1751,21 +1705,7 @@ impl Model {
             }
             Input::Say(text) => self.say(text),
             Input::Missed => {
-                if self.missed.is_empty() {
-                    self.say("No missed turns.");
-                }
-                let lines: Vec<String> = self
-                    .missed
-                    .iter()
-                    .map(|(target, n)| {
-                        format!(
-                            "{}: {n} missed turn{}.",
-                            engine::target_name(target),
-                            if *n == 1 { "" } else { "s" }
-                        )
-                    })
-                    .collect();
-                for line in lines {
+                for line in commands::missed_lines(&self.missed) {
                     self.say(line);
                 }
             }
@@ -1855,6 +1795,9 @@ impl Model {
             self.current = Some(t.clone());
             self.say(format!("Talking goes to {}.", engine::target_name(t)));
         }
+        for line in commands::event_lines(&event, self.attached) {
+            self.say(line);
+        }
         match event {
             Event::DeviceToken(_) | Event::Secured(_) | Event::Linked | Event::TalkTargets { .. } => {}
             // The connection is down; the engine has said so, and gets it
@@ -1894,7 +1837,6 @@ impl Model {
                 }
             }
             Event::OwnStatus(status) => {
-                self.say(format!("Your status: {}.", describe_status(&status)));
                 self.settings.status = status.clone();
                 self.own_status = Some(status);
             }
@@ -1908,18 +1850,17 @@ impl Model {
             Event::PushKey(_) | Event::ServerName(_) => {}
             // Only the desktop and phone apps ask for one, to show as a QR code.
             Event::LoginLink { .. } => {}
-            Event::Audience {
-                conversation,
-                hearers,
-                online,
-                strangers,
-            } => self.say(commands::audience_lines(
-                &conversation,
-                &hearers,
-                online,
-                &strangers,
-            )),
-            Event::Warning(text) => self.say(format!("Warning: {text}")),
+            // Said as event_lines has them.
+            Event::Audience { .. }
+            | Event::Warning(_)
+            | Event::Say(_)
+            | Event::ChannelLink { .. }
+            | Event::Retention { .. }
+            | Event::RecoveryKey { .. }
+            | Event::LinkRequested
+            | Event::SafetyWords { .. }
+            | Event::KeysChanged { .. }
+            | Event::Security(_) => {}
             Event::AdminChanged { admin, .. } => {
                 self.admin = admin;
                 if admin {
@@ -1933,47 +1874,19 @@ impl Model {
                 settings,
             } => {
                 let show = std::mem::take(&mut self.show_admin);
-                for p in &pending {
-                    if self.pending_seen.insert(p.name.clone()) && !show {
-                        let note = if p.note.is_empty() {
-                            String::new()
-                        } else {
-                            format!(": {}", p.note)
-                        };
-                        self.say(format!(
-                            "{} asks for an account{note}. Type server approve {} or server reject {}.",
-                            p.name, p.name, p.name
-                        ));
-                    }
-                }
-                for b in &bots {
-                    if self.pending_seen.insert(format!("bot {}", b.name)) && !show {
-                        self.say(heimdall_core::commands::bot_request_line(b));
-                    }
-                }
-                if show {
-                    for line in heimdall_core::commands::settings_lines(&settings) {
-                        self.say(line);
-                    }
-                    if pending.is_empty() {
-                        self.say("Nobody is waiting for an account.");
-                    }
-                    for p in &pending {
-                        let note = if p.note.is_empty() {
-                            String::new()
-                        } else {
-                            format!(", saying: {}", p.note)
-                        };
-                        self.say(format!("Waiting: {}{note}.", p.name));
-                    }
-                    for b in &bots {
-                        self.say(heimdall_core::commands::bot_request_line(b));
-                    }
-                    self.say(heimdall_core::commands::accounts_line(&accounts));
+                let lines = commands::admin_lines(
+                    show,
+                    &mut self.pending_seen,
+                    &pending,
+                    &accounts,
+                    &bots,
+                    &settings,
+                );
+                for line in lines {
+                    self.say(line);
                 }
             }
             Event::Lists { channels, contacts } => self.lists(channels, contacts),
-            Event::Say(text) => self.say(text),
             Event::Invitations { waiting, auto_join } => {
                 self.invitations = waiting;
                 self.auto_join = auto_join;
@@ -1986,17 +1899,6 @@ impl Model {
                 self.settings.sort = account;
                 self.settings.sort_here = here;
             }
-            Event::ChannelLink {
-                channel,
-                link,
-                private,
-            } => self.say(if private {
-                format!(
-                    "Link to {channel}: {link} Anyone with it can join, until the channel moves to a new key."
-                )
-            } else {
-                format!("Link to {channel}: {link}")
-            }),
             Event::Item {
                 conversation,
                 item,
@@ -2004,7 +1906,7 @@ impl Model {
             } => {
                 if live
                     && !item.own
-                    && self.shows_live(&conversation)
+                    && commands::shows_live(&self.items, &conversation)
                     && let Some(text) = item.announcement(engine::target_name(&conversation))
                 {
                     self.say(text);
@@ -2048,14 +1950,6 @@ impl Model {
                 }
             }
             Event::Missed(counts) => self.missed = counts,
-            Event::Retention {
-                conversation,
-                retention,
-            } => self.say(format!(
-                "The server now keeps {} of {}.",
-                engine::describe_retention(&retention),
-                engine::target_name(&conversation)
-            )),
             // The engine says these itself.
             Event::Nudged { .. } | Event::Announcement { .. } | Event::Motd(_) | Event::Keep(_) => {}
             Event::Talking { on, to, scripted } => {
@@ -2071,49 +1965,14 @@ impl Model {
                 // socket: only the one running Heimdall tells a script's
                 // turns from its own.
                 let script = scripted && !self.attached;
-                let name = to
-                    .as_ref()
-                    .map_or("a conversation", engine::target_name)
-                    .to_string();
-                self.talk_to = to.filter(|_| on);
-                match (was, on) {
-                    (false, true) if script => {
-                        self.say(format!("A script started talking to {name}."))
-                    }
-                    (false, true) => self.say(format!("Talking to {name}.")),
-                    (true, false) if by_us || script => self.say("Stopped talking."),
-                    _ => {}
+                if let Some(text) = commands::talking_said(was, on, by_us, script, to.as_ref()) {
+                    self.say(text);
                 }
+                self.talk_to = to.filter(|_| on);
             }
             Event::NeedsLink { .. } => self.say(
                 "Here, type account startover to start over with new keys, or account recover followed by your twelve recovery words.",
             ),
-            Event::RecoveryKey { words } => {
-                self.say("Your recovery key. Write these twelve words down and keep them private; they get your account back without another device:");
-                self.say(words.expose());
-            }
-            Event::LinkRequested if self.attached => self.say(
-                "A new device wants to be linked. Link it in the program running Heimdall, with the code the new device shows.",
-            ),
-            Event::LinkRequested => self.say(
-                "A new device wants to be linked. Type account link followed by the code it shows.",
-            ),
-            Event::SafetyWords { contact, words } => {
-                self.say(format!("Safety words with {contact}, in two rows."));
-                for row in &words {
-                    self.say(format!("{}.", row.line()));
-                }
-                self.say(format!(
-                    "Compare both rows with {contact}, who sees the same two rows in the same order. If they match, type contact verify {contact}."
-                ));
-            }
-            Event::KeysChanged { contact, verified } => {
-                if verified {
-                    self.say(format!(
-                        "{contact}'s audio is held until you type contact accept {contact}, best after comparing safety words again with contact words {contact}."
-                    ));
-                }
-            }
             // The engine says it, and the program keeps the new login.
             Event::PasswordChanged => {}
             Event::SecondFactorNeeded { totp, problem } => {
@@ -2128,7 +1987,6 @@ impl Model {
                 self.pending = Some(Pending::Hidden(Hidden::SecondFactor));
                 self.focus = Focus::Command;
             }
-            Event::Security(event) => self.say(commands::security_lines(&event)),
             Event::SignupPending { .. } => {
                 // The account is made: next, logging in once approved.
                 self.signup_pending = true;
@@ -2136,13 +1994,11 @@ impl Model {
                 self.login.log_in_mode();
             }
             Event::Devices(devices) => {
-                let others = devices.iter().any(|d| !d.this_device);
-                let text = commands::device_lines(&devices);
+                let lines = commands::devices_shown(&devices);
                 self.devices = devices;
                 if std::mem::take(&mut self.show_devices) {
-                    self.say(text);
-                    if others {
-                        self.say("To log one out, type account forget-device and its number.");
+                    for line in lines {
+                        self.say(line);
                     }
                 }
             }
@@ -3243,11 +3099,11 @@ mod tests {
         assert_eq!(m.login.mode, LoginMode::LogIn);
 
         assert_eq!(
-            complete_address("kim", Some("example.org")).as_deref(),
+            commands::complete_address("kim", Some("example.org")).as_deref(),
             Ok("kim@example.org")
         );
-        assert!(complete_address("kim@heimdall.test", Some("example.org")).is_err());
-        assert!(complete_address("kim", None).is_err());
+        assert!(commands::complete_address("kim@heimdall.test", Some("example.org")).is_err());
+        assert!(commands::complete_address("kim", None).is_err());
     }
 
     #[test]

@@ -15,7 +15,7 @@ use heimdall_core::commands::{self, Context, Input, Item};
 use heimdall_core::control::{self, Hub};
 use heimdall_core::engine::{
     self, Command, CommandSender, ContactRequestInfo, Event, Handle, InvitationInfo, Login,
-    LoginLink, Refusal, Secret, describe_status, printable,
+    LoginLink, Refusal, Secret, printable,
 };
 use heimdall_core::links::HeimdallLink;
 use heimdall_core::terminal::Saved;
@@ -366,25 +366,13 @@ pub(crate) fn original(s: &State, item: commands::Pick) -> String {
 
 /// Whether a live message in `conversation` is printed: not when it is
 /// muted or set not to be read aloud.
-fn shows_live(s: &State, conversation: &Target) -> bool {
-    s.items
-        .iter()
-        .find(|i| &i.target() == conversation)
-        .is_none_or(|i| match i {
-            Item::Channel(c) => !c.muted && c.read_aloud != Some(false),
-            Item::Contact(c) => !c.muted && c.read_aloud != Some(false),
-        })
-}
-
 /// Notes what a command sent from here will answer, so the answer is
 /// shown here.
 pub(crate) fn note_asked(s: &mut State, command: &Command) {
-    match command {
-        Command::Send(
-            ClientMessage::ListDevices | ClientMessage::ForgetDevice { device: Some(_) },
-        ) => s.show_devices = true,
-        Command::Send(ClientMessage::Invite { .. }) => s.show_invites = true,
-        _ => {}
+    match commands::asked(command) {
+        Some(commands::Asked::Devices) => s.show_devices = true,
+        Some(commands::Asked::Invites) => s.show_invites = true,
+        None => {}
     }
 }
 
@@ -505,15 +493,6 @@ fn send(engine: &Engine, command: Command) {
     }
 }
 
-/// Whether a lone word on the command line is an address to log in as,
-/// such as name@example.org, rather than a command.
-fn is_address(word: &str) -> bool {
-    !word.contains(|c: char| c.is_whitespace() || c == ':' || c == '/')
-        && word.split_once('@').is_some_and(|(name, domain)| {
-            !name.is_empty() && !domain.is_empty() && !domain.contains('@')
-        })
-}
-
 pub(crate) const LINK_NOT_ON_COMMAND_LINE: &str = "A login link or an invitation works like a password, and on the command line the shell's history and other programs can see it. Run heimdall-cli login --link, or heimdall-cli account signup --invite, and paste it when asked, where it is not shown.";
 
 /// The input line's helper: a line holding a login link or an invitation
@@ -591,34 +570,6 @@ pub(crate) fn typed(text: &str) -> Typed {
         None if text.to_lowercase().contains("heimdall:") => Typed::BadLink,
         None => Typed::Address(text.trim().to_string()),
     }
-}
-
-/// The address for a new account: as typed, or a bare name on the domain
-/// of the invitation. Says what is wrong otherwise.
-pub(crate) fn complete_address(text: &str, domain: Option<&str>) -> Result<String, String> {
-    let text = text.trim();
-    let address = match domain {
-        Some(domain) if !text.is_empty() && !text.contains('@') => format!("{text}@{domain}"),
-        _ => text.to_string(),
-    };
-    if !is_address(&address) {
-        return Err(match domain {
-            Some(domain) => {
-                format!("Type a name for your new account, or a full address ending in @{domain}.")
-            }
-            None => "Type the full address, such as name@example.org.".to_string(),
-        });
-    }
-    if let Some(domain) = domain
-        && address
-            .rsplit_once('@')
-            .is_some_and(|(_, d)| !d.eq_ignore_ascii_case(domain))
-    {
-        return Err(format!(
-            "The invitation is for {domain}, so the address must end in @{domain}."
-        ));
-    }
-    Ok(address)
 }
 
 /// What to do with a link given to account paste: add a channel, or say
@@ -751,7 +702,7 @@ pub fn main() -> ExitCode {
         },
         // A lone address is who to log in as, not a command.
         Some(Mode::Command(words))
-            if args.address.is_none() && words.len() == 1 && is_address(&words[0]) =>
+            if args.address.is_none() && words.len() == 1 && commands::is_address(&words[0]) =>
         {
             args.address = words.into_iter().next();
             Start::Login {
@@ -1683,26 +1634,13 @@ pub(crate) fn talking_said(
     // Working another Heimdall, every turn comes through the socket: only
     // the one running Heimdall tells a script's turns from its own.
     let script = scripted && !s.attached;
-    let to = to.map_or("a conversation", engine::target_name);
-    match (was, on) {
-        (false, true) if script => Some(format!("A script started talking to {to}.")),
-        (false, true) => Some(format!("Talking to {to}.")),
-        (true, false) if by_us || script => Some("Stopped talking.".into()),
-        _ => None,
-    }
+    commands::talking_said(was, on, by_us, script, to)
 }
 
 /// Says how many turns wait to be played, where.
 pub(crate) fn missed(s: &State) {
-    if s.missed.is_empty() {
-        out!("No missed turns.");
-    }
-    for (target, n) in &s.missed {
-        out!(
-            "{}: {n} missed turn{}.",
-            printable(engine::target_name(target)),
-            if *n == 1 { "" } else { "s" }
-        );
+    for line in commands::missed_lines(&s.missed) {
+        out!("{line}");
     }
 }
 
@@ -1873,7 +1811,7 @@ fn ask_signup(
         };
         match typed(&text) {
             Typed::Address(a) => {
-                match complete_address(&a, invited.as_ref().map(|i| i.domain.as_str())) {
+                match commands::complete_address(&a, invited.as_ref().map(|i| i.domain.as_str())) {
                     Ok(address) => break address,
                     Err(why) => out!("{}", printable(&why)),
                 }
@@ -1986,6 +1924,10 @@ pub(crate) fn on_event(
             ));
         }
     }
+    let attached = state.lock().attached;
+    for line in commands::event_lines(&event, attached) {
+        say(line);
+    }
     match event {
         Event::TalkTargets { .. } => {}
         Event::DeviceToken(token) => state.lock().new_token = Some(token),
@@ -2049,10 +1991,7 @@ pub(crate) fn on_event(
                 say("You are an admin of this server: type admin.".into());
             }
         }
-        Event::OwnStatus(status) => {
-            state.lock().status = status.clone();
-            say(format!("Your status: {}.", describe_status(&status)));
-        }
+        Event::OwnStatus(status) => state.lock().status = status,
         Event::OwnProfile { display_name } => state.lock().display_name = display_name,
         // Set by programs that use the engine, not here.
         Event::OwnBot { .. } => {}
@@ -2063,18 +2002,17 @@ pub(crate) fn on_event(
         Event::PushKey(_) | Event::ServerName(_) => {}
         // Only the desktop and phone apps ask for one, to show as a QR code.
         Event::LoginLink { .. } => {}
-        Event::Audience {
-            conversation,
-            hearers,
-            online,
-            strangers,
-        } => say(commands::audience_lines(
-            &conversation,
-            &hearers,
-            online,
-            &strangers,
-        )),
-        Event::Warning(text) => say(format!("Warning: {text}")),
+        // Said as event_lines has them.
+        Event::Audience { .. }
+        | Event::Warning(_)
+        | Event::Say(_)
+        | Event::ChannelLink { .. }
+        | Event::Retention { .. }
+        | Event::RecoveryKey { .. }
+        | Event::LinkRequested
+        | Event::SafetyWords { .. }
+        | Event::KeysChanged { .. }
+        | Event::Security(_) => {}
         // The engine has said it; help lists the commands from now on.
         Event::AdminChanged { admin, .. } => {
             state.lock().admin = admin;
@@ -2088,46 +2026,20 @@ pub(crate) fn on_event(
             bots,
             settings,
         } => {
-            let mut s = state.lock();
-            let show = std::mem::take(&mut s.show_admin);
-            for p in &pending {
-                if s.pending_seen.insert(p.name.clone()) && !show {
-                    let note = if p.note.is_empty() {
-                        String::new()
-                    } else {
-                        format!(": {}", p.note)
-                    };
-                    say(format!(
-                        "{} asks for an account{note}. Type server approve {} or server reject {}.",
-                        p.name, p.name, p.name
-                    ));
-                }
-            }
-            for b in &bots {
-                if s.pending_seen.insert(format!("bot {}", b.name)) && !show {
-                    say(heimdall_core::commands::bot_request_line(b));
-                }
-            }
-            drop(s);
-            if show {
-                for line in heimdall_core::commands::settings_lines(&settings) {
-                    say(line);
-                }
-                if pending.is_empty() {
-                    say("Nobody is waiting for an account.".into());
-                }
-                for p in &pending {
-                    let note = if p.note.is_empty() {
-                        String::new()
-                    } else {
-                        format!(", saying: {}", p.note)
-                    };
-                    say(format!("Waiting: {}{note}.", p.name));
-                }
-                for b in &bots {
-                    say(heimdall_core::commands::bot_request_line(b));
-                }
-                say(heimdall_core::commands::accounts_line(&accounts));
+            let lines = {
+                let mut s = state.lock();
+                let show = std::mem::take(&mut s.show_admin);
+                commands::admin_lines(
+                    show,
+                    &mut s.pending_seen,
+                    &pending,
+                    &accounts,
+                    &bots,
+                    &settings,
+                )
+            };
+            for line in lines {
+                say(line);
             }
         }
         Event::Lists { channels, contacts } => {
@@ -2154,7 +2066,6 @@ pub(crate) fn on_event(
                 _ => {}
             }
         }
-        Event::Say(text) => say(text),
         Event::Invitations { waiting, auto_join } => {
             let mut s = state.lock();
             s.invitations = waiting;
@@ -2168,17 +2079,6 @@ pub(crate) fn on_event(
             s.sort = account;
             s.sort_here = here;
         }
-        Event::ChannelLink {
-            channel,
-            link,
-            private,
-        } => say(if private {
-            format!(
-                "Link to {channel}: {link} Anyone with it can join, until the channel moves to a new key."
-            )
-        } else {
-            format!("Link to {channel}: {link}")
-        }),
         Event::Secured(_) | Event::Linked => {}
         Event::Item {
             conversation,
@@ -2192,7 +2092,7 @@ pub(crate) fn on_event(
                 if s.shown_of.as_ref() == Some(&conversation) {
                     heimdall_core::history::place(&mut s.shown, item.clone());
                 }
-                live && !item.own && shows_live(&s, &conversation)
+                live && !item.own && commands::shows_live(&s.items, &conversation)
             };
             if shows && let Some(text) = item.announcement(engine::target_name(&conversation)) {
                 say(text);
@@ -2216,14 +2116,6 @@ pub(crate) fn on_event(
             s.shown = items;
         }
         Event::Missed(counts) => state.lock().missed = counts,
-        Event::Retention {
-            conversation,
-            retention,
-        } => say(format!(
-            "The server now keeps {} of {}.",
-            engine::describe_retention(&retention),
-            engine::target_name(&conversation)
-        )),
         Event::Nudged { .. }
         | Event::ItemRemoved { .. }
         | Event::Announcement { .. }
@@ -2238,32 +2130,6 @@ pub(crate) fn on_event(
         Event::NeedsLink { .. } => say(
             "Here, type account startover to start over with new keys, or account recover to give your twelve recovery words.".into(),
         ),
-        Event::RecoveryKey { words } => {
-            say("Your recovery key. Write these twelve words down and keep them private; they get your account back without another device:".into());
-            say(words.expose().to_string());
-        }
-        Event::LinkRequested if state.lock().attached => say(
-            "A new device wants to be linked. Link it in the program running Heimdall, with the code the new device shows.".into(),
-        ),
-        Event::LinkRequested => {
-            say("A new device wants to be linked. Type account link followed by the code it shows.".into())
-        }
-        Event::SafetyWords { contact, words } => {
-            say(format!("Safety words with {contact}, in two rows."));
-            for row in &words {
-                say(format!("{}.", row.line()));
-            }
-            say(format!(
-                "Compare both rows with {contact}, who sees the same two rows in the same order. If they match, type contact verify {contact}."
-            ));
-        }
-        Event::KeysChanged { contact, verified } => {
-            if verified {
-                say(format!(
-                    "{contact}'s audio is held until you type contact accept {contact}, best after comparing safety words again with contact words {contact}."
-                ));
-            }
-        }
         Event::SignupPending { .. } => state.lock().signup_pending = true,
         Event::SecondFactorNeeded { totp, problem } => {
             // A terminal waiting for this login asks for the code itself.
@@ -2278,7 +2144,6 @@ pub(crate) fn on_event(
                 });
             }
         }
-        Event::Security(event) => say(commands::security_lines(&event)),
         Event::PasswordChanged => {
             // The new token comes first: it replaces the login kept.
             let mut s = state.lock();
@@ -2299,14 +2164,12 @@ pub(crate) fn on_event(
         Event::Devices(devices) => {
             let mut s = state.lock();
             let show = std::mem::take(&mut s.show_devices);
-            let others = devices.iter().any(|d| !d.this_device);
-            let text = commands::device_lines(&devices);
+            let lines = commands::devices_shown(&devices);
             s.devices = devices;
             drop(s);
             if show {
-                say(text);
-                if others {
-                    say("To log one out, type account forget-device and its number.".into());
+                for line in lines {
+                    say(line);
                 }
             }
         }
@@ -2442,12 +2305,12 @@ mod tests {
         // A command in one quoted word stays a command.
         let args = parse(&["heimdall-cli", "msg Lobby: meet @ five"]);
         assert!(matches!(&args.mode, Some(Mode::Command(w)) if w.len() == 1));
-        assert!(!is_address("msg Lobby: meet @ five"));
-        assert!(!is_address("@five"));
-        assert!(!is_address("kim@"));
-        assert!(is_address("kim@heimdall.test"));
-        assert!(is_address("Kim@example.org"));
-        assert!(!is_address(
+        assert!(!commands::is_address("msg Lobby: meet @ five"));
+        assert!(!commands::is_address("@five"));
+        assert!(!commands::is_address("kim@"));
+        assert!(commands::is_address("kim@heimdall.test"));
+        assert!(commands::is_address("Kim@example.org"));
+        assert!(!commands::is_address(
             "heimdall://login?address=kim%40example.org&token=abc"
         ));
     }
@@ -2544,18 +2407,18 @@ mod tests {
 
         // A bare name is on the invitation's domain; another domain is not.
         assert_eq!(
-            complete_address("kim", Some("example.org")).as_deref(),
+            commands::complete_address("kim", Some("example.org")).as_deref(),
             Ok("kim@example.org")
         );
         assert_eq!(
-            complete_address("Kim@Example.org", Some("example.org")).as_deref(),
+            commands::complete_address("Kim@Example.org", Some("example.org")).as_deref(),
             Ok("Kim@Example.org")
         );
-        assert!(complete_address("kim@heimdall.test", Some("example.org")).is_err());
-        assert!(complete_address("kim", None).is_err());
-        assert!(complete_address("", Some("example.org")).is_err());
+        assert!(commands::complete_address("kim@heimdall.test", Some("example.org")).is_err());
+        assert!(commands::complete_address("kim", None).is_err());
+        assert!(commands::complete_address("", Some("example.org")).is_err());
         assert_eq!(
-            complete_address("kim@heimdall.test", None).as_deref(),
+            commands::complete_address("kim@heimdall.test", None).as_deref(),
             Ok("kim@heimdall.test")
         );
 

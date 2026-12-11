@@ -90,6 +90,232 @@ impl Item {
     }
 }
 
+/// What the terminals say of an event whatever they show: the lines it
+/// reads as. Events that change what a terminal shows, or that it says
+/// in its own words, give none here. `attached`: the terminal works the
+/// Heimdall running elsewhere on this computer.
+pub fn event_lines(event: &Event, attached: bool) -> Vec<String> {
+    match event {
+        Event::Say(text) => vec![text.clone()],
+        Event::Warning(text) => vec![format!("Warning: {text}")],
+        Event::OwnStatus(status) => vec![format!("Your status: {}.", describe_status(status))],
+        Event::Audience {
+            conversation,
+            hearers,
+            online,
+            strangers,
+        } => vec![audience_lines(conversation, hearers, *online, strangers)],
+        Event::ChannelLink {
+            channel,
+            link,
+            private,
+        } => vec![if *private {
+            format!(
+                "Link to {channel}: {link} Anyone with it can join, until the channel moves to a new key."
+            )
+        } else {
+            format!("Link to {channel}: {link}")
+        }],
+        Event::Retention {
+            conversation,
+            retention,
+        } => vec![format!(
+            "The server now keeps {} of {}.",
+            crate::engine::describe_retention(retention),
+            crate::engine::target_name(conversation)
+        )],
+        Event::RecoveryKey { words } => vec![
+            "Your recovery key. Write these twelve words down and keep them private; they get your account back without another device:".into(),
+            words.expose().to_string(),
+        ],
+        Event::LinkRequested if attached => vec![
+            "A new device wants to be linked. Link it in the program running Heimdall, with the code the new device shows.".into(),
+        ],
+        Event::LinkRequested => vec![
+            "A new device wants to be linked. Type account link followed by the code it shows."
+                .into(),
+        ],
+        Event::SafetyWords { contact, words } => {
+            let mut lines = vec![format!("Safety words with {contact}, in two rows.")];
+            lines.extend(words.iter().map(|row| format!("{}.", row.line())));
+            lines.push(format!(
+                "Compare both rows with {contact}, who sees the same two rows in the same order. If they match, type contact verify {contact}."
+            ));
+            lines
+        }
+        Event::KeysChanged {
+            contact,
+            verified: true,
+        } => vec![format!(
+            "{contact}'s audio is held until you type contact accept {contact}, best after comparing safety words again with contact words {contact}."
+        )],
+        Event::Security(event) => vec![security_lines(event)],
+        _ => Vec::new(),
+    }
+}
+
+/// What a terminal says as the engine says talking is `on`, after it was
+/// `was`. A turn is announced as it starts; its end only when this
+/// terminal stopped it (`by_us`) or a script did, as the engine says why
+/// itself otherwise. `script`: a script started or stopped it.
+pub fn talking_said(
+    was: bool,
+    on: bool,
+    by_us: bool,
+    script: bool,
+    to: Option<&Target>,
+) -> Option<String> {
+    let to = to.map_or("a conversation", crate::engine::target_name);
+    match (was, on) {
+        (false, true) if script => Some(format!("A script started talking to {to}.")),
+        (false, true) => Some(format!("Talking to {to}.")),
+        (true, false) if by_us || script => Some("Stopped talking.".into()),
+        _ => None,
+    }
+}
+
+/// What a terminal says of the server's admin state: news of who waits
+/// for an account or a bot's mark, each once (`seen` keeps who was
+/// told), or all of it when the user asked (`show`).
+pub fn admin_lines(
+    show: bool,
+    seen: &mut std::collections::HashSet<String>,
+    pending: &[heimdall_proto::PendingSignup],
+    accounts: &[heimdall_proto::AccountInfo],
+    bots: &[heimdall_proto::PendingBot],
+    settings: &heimdall_proto::ServerSettings,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for p in pending {
+        if seen.insert(p.name.clone()) && !show {
+            let note = if p.note.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", p.note)
+            };
+            lines.push(format!(
+                "{} asks for an account{note}. Type server approve {} or server reject {}.",
+                p.name, p.name, p.name
+            ));
+        }
+    }
+    for b in bots {
+        if seen.insert(format!("bot {}", b.name)) && !show {
+            lines.push(bot_request_line(b));
+        }
+    }
+    if show {
+        lines.extend(settings_lines(settings));
+        if pending.is_empty() {
+            lines.push("Nobody is waiting for an account.".into());
+        }
+        for p in pending {
+            let note = if p.note.is_empty() {
+                String::new()
+            } else {
+                format!(", saying: {}", p.note)
+            };
+            lines.push(format!("Waiting: {}{note}.", p.name));
+        }
+        lines.extend(bots.iter().map(bot_request_line));
+        lines.push(accounts_line(accounts));
+    }
+    lines
+}
+
+/// The list of this account's devices, as a terminal shows it when asked.
+pub fn devices_shown(devices: &[DeviceInfo]) -> Vec<String> {
+    let mut lines = vec![device_lines(devices)];
+    if devices.iter().any(|d| !d.this_device) {
+        lines.push("To log one out, type account forget-device and its number.".into());
+    }
+    lines
+}
+
+/// The answer a command sent from a terminal asks for, for that terminal
+/// to show when it comes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asked {
+    Devices,
+    Invites,
+}
+
+pub fn asked(command: &Command) -> Option<Asked> {
+    match command {
+        Command::Send(
+            ClientMessage::ListDevices | ClientMessage::ForgetDevice { device: Some(_) },
+        ) => Some(Asked::Devices),
+        Command::Send(ClientMessage::Invite { .. }) => Some(Asked::Invites),
+        _ => None,
+    }
+}
+
+/// How many turns wait to be played, where, one line each.
+pub fn missed_lines(missed: &[(Target, u32)]) -> Vec<String> {
+    if missed.is_empty() {
+        return vec!["No missed turns.".into()];
+    }
+    missed
+        .iter()
+        .map(|(target, n)| {
+            format!(
+                "{}: {n} missed turn{}.",
+                crate::engine::printable(crate::engine::target_name(target)),
+                if *n == 1 { "" } else { "s" }
+            )
+        })
+        .collect()
+}
+
+/// Whether what comes in `conversation` is read out as it comes: not
+/// for a muted conversation, nor one whose reading aloud is off.
+pub fn shows_live(items: &[Item], conversation: &Target) -> bool {
+    items
+        .iter()
+        .find(|i| &i.target() == conversation)
+        .is_none_or(|i| match i {
+            Item::Channel(c) => !c.muted && c.read_aloud != Some(false),
+            Item::Contact(c) => !c.muted && c.read_aloud != Some(false),
+        })
+}
+
+/// Whether a word is a whole address, such as name@example.org, rather
+/// than a command.
+pub fn is_address(word: &str) -> bool {
+    !word.contains(|c: char| c.is_whitespace() || c == ':' || c == '/')
+        && word.split_once('@').is_some_and(|(name, domain)| {
+            !name.is_empty() && !domain.is_empty() && !domain.contains('@')
+        })
+}
+
+/// The address for a new account: as typed, or a bare name on the domain
+/// of the invitation. Says what is wrong otherwise.
+pub fn complete_address(text: &str, domain: Option<&str>) -> Result<String, String> {
+    let text = text.trim();
+    let address = match domain {
+        Some(domain) if !text.is_empty() && !text.contains('@') => format!("{text}@{domain}"),
+        _ => text.to_string(),
+    };
+    if !is_address(&address) {
+        return Err(match domain {
+            Some(domain) => {
+                format!("Type a name for your new account, or a full address ending in @{domain}.")
+            }
+            None => "Type the address to make, such as name@example.org.".to_string(),
+        });
+    }
+    if let Some(domain) = domain
+        && heimdall_proto::split_address(&address)
+            .1
+            .is_some_and(|d| !d.eq_ignore_ascii_case(domain))
+    {
+        return Err(format!(
+            "The invitation is for {domain}, so the address must end in @{domain}."
+        ));
+    }
+    Ok(address)
+}
+
 /// What a line asks for.
 #[derive(Debug)]
 pub enum Input {
