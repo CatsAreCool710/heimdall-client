@@ -27,6 +27,11 @@ ignore = [
     # (the server's 0700 state folder, the app's data folder). The fix needs
     # sqlx 0.9, which bundles a newer SQLite.
     { id = "RUSTSEC-2026-0459", reason = "local-only; we never open database files others wrote; fixed by sqlx 0.9" },
+    # owning_ref: unsound in some of its own functions (map_with_owner and
+    # others). Only parking_lot 0.4 pulls it in, for alto (OpenAL), to say
+    # its guards are stable; nothing here or in alto calls owning_ref.
+    # Gone once alto is replaced or moves to a newer parking_lot.
+    { id = "RUSTSEC-2022-0040", reason = "only parking_lot 0.4's StableAddress impls via alto; owning_ref's unsound functions are never called" },
 ]
 
 [licenses]
