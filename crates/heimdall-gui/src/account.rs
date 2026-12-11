@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use heimdall_core::engine::{self, Command, Login, LoginLink, Secret};
+use heimdall_core::engine::{self, Command, Hidden, Login, LoginLink, Secret};
 use heimdall_core::links::{self, HeimdallLink};
 use heimdall_core::oauth::{self, BrowserLogin, DeviceLogin};
 use heimdall_proto::{
@@ -654,7 +654,7 @@ impl App {
         self.saved_login = None;
         self.link_login = false;
         let secret = Secret::Signup {
-            password: form.password.clone(),
+            password: form.password.clone().into(),
             invite: signup.invite,
             note: form.note.trim().to_string(),
         };
@@ -666,6 +666,7 @@ impl App {
             secret,
             remember_as: remember.then(links::device_label),
             key_store: None,
+            keep_trying: false,
         });
     }
 }
@@ -684,7 +685,7 @@ struct Waiting {
 thread_local! {
     static BROWSER_TRY: Cell<u64> = const { Cell::new(0) };
     static WAITING: RefCell<Option<Waiting>> = const { RefCell::new(None) };
-    static BROWSER_RESULT: RefCell<Option<(u64, anyhow::Result<String>)>> =
+    static BROWSER_RESULT: RefCell<Option<(u64, anyhow::Result<Hidden>)>> =
         const { RefCell::new(None) };
 }
 
@@ -915,7 +916,7 @@ fn browser_waiting(
 
 /// The login was approved, turned down or failed: closes the waiting
 /// dialog, which goes on with it.
-fn browser_answered(app: &Shared, try_no: u64, token: anyhow::Result<String>) {
+fn browser_answered(app: &Shared, try_no: u64, token: anyhow::Result<Hidden>) {
     let open = WAITING.with(|w| {
         w.borrow()
             .as_ref()
@@ -943,7 +944,7 @@ fn browser_finished(
     app: &Shared,
     address: String,
     websocket: String,
-    token: anyhow::Result<String>,
+    token: anyhow::Result<Hidden>,
 ) {
     let mut a = app.borrow_mut();
     a.browser_busy = false;
@@ -970,6 +971,7 @@ fn browser_finished(
         secret: Secret::Token(token.clone()),
         remember_as: None,
         key_store: None,
+        keep_trying: false,
     });
     // Kept like a device token when staying logged in; otherwise given
     // back when the session ends.

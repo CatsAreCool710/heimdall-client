@@ -270,6 +270,12 @@ For server admins:
 one; `settings set NAME VALUE` changes it, as in `settings set
 display-name Sam Jones`. See [settings](settings.md).
 
+`settings report FILE` saves a diagnostic report, a zip file with the
+version, the system, this computer's settings and the last two log
+files, to send with a bug report. Nothing is sent. `log everything` (or
+`settings set log everything`) logs everything until Heimdall next
+starts. See [troubleshooting](troubleshooting.md#logs).
+
 ### `sounds`
 
 `sounds` lists the sound packs; `sounds NAME` uses one; `sounds built-in`
@@ -313,6 +319,19 @@ invitations. Linking a device, new keys, recovery, changing the password,
 logging out a device and logging out are done in the program running
 Heimdall. `account paste` asks for its link unseen.
 
+## When the connection drops
+
+If the connection drops or the server restarts, you stay logged in.
+Heimdall prints and says "Connection lost. Reconnecting." once, with a
+sound, and tries again by itself: after 1 second, then 2, 4 and so on up
+to every 30 seconds. When it is back it says "Reconnected.", and you are
+in your channels again. Meanwhile talking and anything else that needs
+the server answers "Not connected. Reconnecting.". A login the server refuses is not tried again: the session ends and says
+why.
+
+If Heimdall closed unexpectedly the last time, it says so once when it
+starts, with the folder the crash report is in.
+
 ## Running in the background
 
 ```sh
@@ -322,8 +341,11 @@ heimdall-cli daemon
 The daemon runs Heimdall with no terminal or desktop. It logs in with the
 kept login (log in once with `heimdall-cli login` first; with a terminal
 it asks for the password if there is none), serves the control socket,
-prints what happens, and connects again if the connection drops or the
-server turns it away for now (too many attempts, a server error).
+prints what happens, and keeps trying for as long as it runs: when the
+server cannot be reached as it starts (the network may not be up yet),
+when the connection drops, when the server restarts, and when the server
+turns it away for now (too many attempts, a server error). It waits 1
+second, then 2, 4 and so on up to every 30 seconds.
 Control+C or SIGTERM stops it.
 
 It ends with exit status 3, and tells the program that started it why,

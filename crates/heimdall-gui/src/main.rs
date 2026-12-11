@@ -111,6 +111,7 @@ const ID_CONVERSATION_SWITCHES: i32 = 1078;
 const ID_MUTE: i32 = 1079;
 const ID_H_ORIGINAL: i32 = 1080;
 const ID_MOTD: i32 = 1081;
+const ID_REPORT: i32 = 1082;
 
 /// The space between controls, in device-independent pixels.
 const GAP: i32 = 8;
@@ -126,6 +127,10 @@ const STATUS_BAR_STYLE: i64 = 0x0001_0130;
 /// opened while this one runs.
 const IPC_TOPIC: &str = "heimdall";
 const IPC_SHOW: &str = "show";
+/// Asks the running copy to close, as File, Quit does: `heimdall --quit`,
+/// which the installer runs before it replaces the program.
+const IPC_QUIT: &str = "quit";
+const QUIT_ARGUMENT: &str = "--quit";
 
 /// The keys help, after the line about the talk key.
 const KEYS_HELP: &str = "Ctrl+T starts talking, and Ctrl+T again stops, from anywhere in the window.\n\
@@ -379,7 +384,10 @@ struct App {
     auto_join: bool,
     status: Status,
     /// A device token handed over at login, saved once the address is known.
-    new_token: Option<String>,
+    new_token: Option<engine::Hidden>,
+    /// The connection is down and the engine is getting it back: talking
+    /// is refused meanwhile, and the title and status bar say so.
+    reconnecting: bool,
     /// The address whose saved login this session started with.
     saved_login: Option<String>,
     /// Verified contacts whose keys changed, until accepted.
@@ -597,6 +605,8 @@ impl App {
             "Not logged in".to_string()
         } else if self.address.is_empty() {
             "Connecting...".to_string()
+        } else if self.reconnecting {
+            format!("Not connected. Reconnecting as {}", self.address)
         } else {
             format!(
                 "Logged in as {}, {}",
@@ -650,9 +660,10 @@ impl App {
         self.start(Login {
             server,
             username,
-            secret: Secret::Password(password),
+            secret: Secret::Password(password.into()),
             remember_as: remember.then(links::device_label),
             key_store: None,
+            keep_trying: false,
         });
     }
 
@@ -682,6 +693,7 @@ impl App {
             secret: Secret::Token(token),
             remember_as: None,
             key_store: None,
+            keep_trying: false,
         });
         true
     }
@@ -700,6 +712,7 @@ impl App {
             secret: Secret::Token(link.token),
             remember_as: remember.then(links::device_label),
             key_store: None,
+            keep_trying: false,
         });
     }
 
@@ -809,6 +822,41 @@ impl App {
                 }
             }
             Event::DeviceToken(token) => self.new_token = Some(token),
+            // Back after a lost connection: the session carried on, so
+            // nothing is set up anew and the focus stays where it is. The
+            // engine has said "Reconnected."
+            Event::Connected {
+                admin,
+                web,
+                resumed: true,
+                ..
+            } => {
+                self.reconnecting = false;
+                self.web = web;
+                if admin != self.admin.is_some() {
+                    self.admin = admin.then(AdminView::default);
+                    self.refresh_menus();
+                }
+                self.w
+                    .frame
+                    .set_title(&format!("Heimdall - {}", self.address));
+                self.show_state();
+            }
+            Event::Reconnecting => {
+                self.reconnecting = true;
+                // Whatever turn was on ended with the connection.
+                self.key_held = false;
+                self.engine_talking = false;
+                self.talk_scripted = false;
+                self.talking = false;
+                self.show_talking();
+                if self.logged_in() {
+                    self.w.frame.set_title(&format!(
+                        "Heimdall - {} (not connected, reconnecting)",
+                        self.address
+                    ));
+                }
+            }
             Event::Connected {
                 address,
                 server,
@@ -816,6 +864,7 @@ impl App {
                 web,
                 ..
             } => {
+                self.reconnecting = false;
                 self.address = address;
                 self.server_url = server;
                 self.web = web;
@@ -870,8 +919,15 @@ impl App {
                 // A saved login that no longer works is of no use; one
                 // turned down for now (too many attempts, a server error)
                 // is kept.
+                // After a lost connection too: the login kept on this
+                // computer was ended meanwhile, such as by a changed
+                // password.
+                let address = self
+                    .saved_login
+                    .take()
+                    .or_else(|| self.logged_in().then(|| self.address.clone()));
                 if refusal == engine::Refusal::Invalid
-                    && let Some(address) = self.saved_login.take()
+                    && let Some(address) = address
                 {
                     links::forget_token(&address);
                 }
@@ -1057,6 +1113,8 @@ impl App {
     fn reset_session(&mut self) {
         self.give_back_browser_login();
         self.engine = None;
+        self.reconnecting = false;
+        self.w.frame.set_title("Heimdall");
         self.update_control();
         self.engine_talking = false;
         self.talk_scripted = false;
@@ -1310,6 +1368,54 @@ impl App {
         });
     }
 
+    /// This computer's settings for a diagnostic report: none that say
+    /// who the person is or whom they talk to.
+    fn report_settings(&self) -> Vec<(String, String)> {
+        let on = |on: bool| if on { "on" } else { "off" }.to_string();
+        vec![
+            ("log".into(), logs::level().name().into()),
+            ("speak".into(), on(self.speech.enabled)),
+            ("read-messages".into(), on(self.read_messages)),
+            ("say-listeners".into(), on(self.say_listeners)),
+            (
+                "sounds".into(),
+                sounds::current().unwrap_or_else(|| "built-in".into()),
+            ),
+            (
+                "history-messages".into(),
+                self.history_limits.texts.to_string(),
+            ),
+            (
+                "history-turns".into(),
+                self.history_limits.turns.to_string(),
+            ),
+            (
+                "history-megabytes".into(),
+                (self.history_limits.total_bytes >> 20).to_string(),
+            ),
+            ("control-socket".into(), on(self.control_socket)),
+            ("talk-key".into(), self.talk_key.to_string()),
+            (
+                "remember-login".into(),
+                on(self.config.read_bool("remember", true)),
+            ),
+            ("portable".into(), on(links::portable_dir().is_some())),
+            (
+                "connection".into(),
+                if self.engine.is_none() {
+                    "not logged in"
+                } else if self.reconnecting {
+                    "reconnecting"
+                } else if self.address.is_empty() {
+                    "connecting"
+                } else {
+                    "logged in"
+                }
+                .into(),
+            ),
+        ]
+    }
+
     fn set_say_listeners(&mut self, on: bool) {
         self.say_listeners = on;
         self.keep_bool("say_listeners", on);
@@ -1361,6 +1467,9 @@ impl App {
             logs::Level::Normal => "Diagnostic log normal.",
             logs::Level::Detailed => {
                 "Detailed diagnostic log on. It names your conversations, so share it only with someone you trust."
+            }
+            logs::Level::Everything => {
+                "Logging everything, until Heimdall next starts. The log grows fast and names your conversations, so share it only with someone you trust."
             }
         });
     }
@@ -1815,6 +1924,7 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
         ID_QUIT => {
             frame.close(false);
         }
+        ID_REPORT => save_report(app),
         ID_LOG_FOLDER => match logs::dir() {
             Some(dir) => {
                 let _ = std::fs::create_dir_all(&dir);
@@ -2323,7 +2433,7 @@ Or restore your account's keys with your recovery key, or start over with new ke
             ) else {
                 return;
             };
-            app.borrow().send(Command::Recover(key));
+            app.borrow().send(Command::Recover(key.into()));
         }
         ID_NO => {
             let question = "Start over with new keys? Your other devices are unlinked, your contacts see that your keys changed, and your saved lists start empty. If you have your recovery key, restore with it instead.";
@@ -2336,10 +2446,75 @@ Or restore your account's keys with your recovery key, or start over with new ke
 }
 
 /// Shows a new recovery key, once.
-fn recovery_key_dialog(app: &Shared, words: &[String]) {
+/// Help, Save a diagnostic report: asks where, then writes the zip there.
+/// Nothing is sent anywhere.
+fn save_report(app: &Shared) {
+    let frame = app.borrow().w.frame;
+    let dialog = FileDialog::builder(&frame)
+        .with_message("Save a diagnostic report")
+        .with_default_file("heimdall-report.zip")
+        .with_wildcard("Zip files (*.zip)|*.zip")
+        .with_style(FileDialogStyle::Save | FileDialogStyle::OverwritePrompt)
+        .build();
+    if dialog.show_modal() != ID_OK {
+        return;
+    }
+    let Some(path) = dialog.get_path() else {
+        return;
+    };
+    let settings = app.borrow().report_settings();
+    let said =
+        match heimdall_core::report::write(std::path::Path::new(&path), "Heimdall", &settings) {
+            Ok(said) => said,
+            Err(e) => format!("Could not save the diagnostic report: {e:#}."),
+        };
+    app.borrow_mut().say(&said);
+}
+
+/// Shown once at the start after a crash: says so, with a button that
+/// opens the folder the crash report is in.
+fn crash_dialog(app: &Shared) {
+    let frame = app.borrow().w.frame;
+    app.borrow_mut().say(heimdall_core::crash::NOTICE);
+    let dialog = Dialog::builder(&frame, "Heimdall closed unexpectedly").build();
+    let sizer = BoxSizer::builder(Orientation::Vertical).build();
+    let gap = dialog.from_dip_int(GAP);
+    let text = StaticText::builder(&dialog)
+        .with_label(&format!(
+            "{} It holds no keys, passwords, messages or addresses, and nothing was sent anywhere. If you report the problem, attach the newest file whose name starts with crash, or use Help, Save a diagnostic report.",
+            heimdall_core::crash::NOTICE
+        ))
+        .build();
+    text.wrap(dialog.from_dip_int(420));
+    sizer.add(&text, 0, SizerFlag::Expand | SizerFlag::All, gap);
+    let row = BoxSizer::builder(Orientation::Horizontal).build();
+    let open = Button::builder(&dialog)
+        .with_label("&Open the log folder")
+        .build();
+    row.add(&open, 0, SizerFlag::All, gap / 2);
+    let close = Button::builder(&dialog)
+        .with_id(ID_CANCEL)
+        .with_label("Close")
+        .build();
+    row.add(&close, 0, SizerFlag::All, gap / 2);
+    sizer.add_sizer(&row, 0, SizerFlag::All, gap / 2);
+    dialog.set_sizer_and_fit(sizer, true);
+    dialog.centre();
+    {
+        let app = app.clone();
+        open.on_click(move |_| action(&app, ID_LOG_FOLDER));
+    }
+    close.set_default();
+    close.set_focus();
+    dialog.show_modal();
+    dialog.destroy();
+}
+
+fn recovery_key_dialog(app: &Shared, words: &engine::Hidden) {
     let frame = app.borrow().w.frame;
     let numbered: Vec<String> = words
-        .iter()
+        .expose()
+        .split_whitespace()
         .enumerate()
         .map(|(i, w)| format!("{}. {w}", i + 1))
         .collect();
@@ -2877,6 +3052,17 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
             "&Message of the day",
             "Say the server's message of the day again",
         )
+        .append_separator()
+        .append_item(
+            ID_REPORT,
+            "Save a diagnostic &report...",
+            "Save the version, settings and recent logs to a file you choose, to attach to a bug report. Nothing is sent anywhere",
+        )
+        .append_item(
+            ID_LOG_FOLDER,
+            "Open the log &folder",
+            "The folder with the diagnostic log and crash reports",
+        )
         .build();
     let mut bar = MenuBar::builder()
         .append(file, "&File")
@@ -3036,10 +3222,21 @@ fn link_in_args(mut args: impl Iterator<Item = String>) -> Option<String> {
     })
 }
 
+/// Whether the app was started only to close the copy already running.
+fn wants_quit(mut args: impl Iterator<Item = String>) -> bool {
+    args.any(|a| a.trim().eq_ignore_ascii_case(QUIT_ARGUMENT))
+}
+
 /// Handles a message from another copy of the app, or a link the app was
 /// started with: any Heimdall link, or a request to come to the front.
 fn incoming(app: &Shared, text: &str) {
     let frame = app.borrow().w.frame;
+    if text == IPC_QUIT {
+        // As File, Quit: a talk turn ends with the session, and the
+        // saved login is kept.
+        frame.close(false);
+        return;
+    }
     if frame.is_iconized() {
         frame.iconize(false);
     }
@@ -3123,15 +3320,25 @@ fn main() {
         // One copy per user. A second copy (say, opened by a link)
         // hands its link to the first and quits.
         let checker = SingleInstanceChecker::new(&links::instance_name(), None);
+        let quit = wants_quit(std::env::args().skip(1));
         if let Some(checker) = &checker
             && checker.is_another_running()
         {
-            let message = link_argument().unwrap_or_else(|| IPC_SHOW.to_string());
+            let message = if quit {
+                IPC_QUIT.to_string()
+            } else {
+                link_argument().unwrap_or_else(|| IPC_SHOW.to_string())
+            };
             if let Some(conn) =
                 IPCClient::new().make_connection("localhost", &links::ipc_service(), IPC_TOPIC)
             {
                 conn.execute_string(&message);
             }
+            std::process::exit(0);
+        }
+        // Asked to close the running copy, and none runs: nothing to do,
+        // and certainly not to start one.
+        if quit {
             std::process::exit(0);
         }
         if let Some(checker) = checker {
@@ -3142,9 +3349,17 @@ fn main() {
         let _ = links::register_scheme();
 
         let config = settings();
-        logs::init(logs::Level::from_name(
-            &config.read_string("log_level", "normal"),
-        ));
+        // Logging everything is for one session: normal again now.
+        let level = logs::Level::from_name(&config.read_string("log_level", "normal"));
+        if level != level.at_start() {
+            config.write_string("log_level", level.at_start().name());
+            config.flush(false);
+        }
+        logs::init(level.at_start());
+        heimdall_core::crash::install("Heimdall");
+        // A crash report newer than the last one told of: said once the
+        // window is up.
+        let crashed = heimdall_core::crash::unseen();
         let speak = config.read_bool("speak", Speech::screen_reader_running());
         let sound_problems = sounds::restore();
         let talk_key = talk_key::from_saved(config.read_long("talk_key", talk_key::DEFAULT as i64));
@@ -3375,6 +3590,7 @@ fn main() {
             auto_join: false,
             status: Status::default(),
             new_token: None,
+            reconnecting: false,
             saved_login: None,
             keys_changed: Vec::new(),
             link_login: false,
@@ -3698,6 +3914,10 @@ fn main() {
             let _ = start_link.send(link);
             wake_pump();
         }
+        if crashed.is_some() {
+            // Once the window is up and the pump runs.
+            account::soon(crash_dialog);
+        }
     });
 }
 
@@ -3722,6 +3942,15 @@ mod tests {
         );
         // An odd last byte is dropped, not a panic.
         assert_eq!(ipc_text(&[b's', 0, b'h'], IPCFormat::UnicodeText), "s");
+    }
+
+    #[test]
+    fn the_installer_can_ask_the_running_copy_to_close() {
+        let args = |list: &[&str]| wants_quit(list.iter().map(|a| a.to_string()));
+        assert!(args(&["--quit"]));
+        assert!(args(&["--QUIT "]));
+        assert!(!args(&[]));
+        assert!(!args(&["heimdall://channel/heimdall.test/quit"]));
     }
 
     #[test]

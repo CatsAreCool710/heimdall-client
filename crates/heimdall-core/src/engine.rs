@@ -33,8 +33,12 @@ use heimdall_proto::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+use backon::BackoffBuilder;
+use tracing::Instrument;
+
 use crate::audio::Tone;
 use crate::history::{History, HistoryItem, Limits};
+pub use crate::secret::Hidden;
 use crate::transport::{self, Frame, QuicDoc};
 
 mod channels;
@@ -62,19 +66,25 @@ pub struct Login {
     /// (`crate::links::key_store`). `None` keeps them in memory only, so
     /// each session is a new device; fine for tests.
     pub key_store: Option<PathBuf>,
+    /// Keep trying even if the very first connection fails, as Heimdall
+    /// in the background does: it may start before the network is up.
+    /// Without it, a first connection that fails ends the session with
+    /// the reason, for the login page to show. Either way, once logged
+    /// in, a lost connection is always tried again.
+    pub keep_trying: bool,
 }
 
 #[derive(Clone)]
 pub enum Secret {
-    Password(String),
+    Password(Hidden),
     /// A saved device token, or a one-time login link's token.
-    Token(String),
+    Token(Hidden),
     /// Make the account first, with this password, then log in: as the
     /// server's sign-up setting allows, or as the server invitation
     /// `invite` does. An account that waits for approval ends the session
     /// with [`Event::SignupPending`].
     Signup {
-        password: String,
+        password: Hidden,
         invite: Option<String>,
         /// For the admins who approve sign-ups.
         note: String,
@@ -97,7 +107,7 @@ impl std::fmt::Debug for Secret {
 pub struct LoginLink {
     pub address: String,
     pub server: String,
-    pub token: String,
+    pub token: Hidden,
 }
 
 /// Reads a login link, such as the app is started with when one is opened.
@@ -114,7 +124,7 @@ pub fn parse_login_link(link: &str) -> Option<LoginLink> {
     let link = LoginLink {
         address: get("address")?,
         server: get("server").unwrap_or_default(),
-        token: get("token")?,
+        token: get("token")?.into(),
     };
     if link.token.is_empty() || !(link.server.is_empty() || link_server_ok(&link.server)) {
         return None;
@@ -238,8 +248,7 @@ pub async fn discover_at(url: &str) -> anyhow::Result<Discovery> {
 /// offers it.
 async fn connect_route(
     login: &Login,
-    events: &mut (dyn FnMut(Event) + Send),
-) -> anyhow::Result<(String, Option<QuicDoc>, bool)> {
+) -> anyhow::Result<(String, Option<QuicDoc>, bool, Option<String>)> {
     if !login.server.trim().is_empty() {
         // A server typed in: ask it about QUIC, briefly. Without an answer,
         // the WebSocket alone.
@@ -263,7 +272,7 @@ async fn connect_route(
         };
         // Without an answer, the web pages are taken to be there.
         let web = doc.as_ref().is_none_or(|d| d.web_login);
-        return Ok((ws, doc.and_then(|d| d.quic), web));
+        return Ok((ws, doc.and_then(|d| d.quic), web, None));
     }
     let (_, domain) = heimdall_proto::split_address(login.username.trim());
     let Some(domain) = domain.filter(|d| !d.is_empty()) else {
@@ -272,11 +281,8 @@ async fn connect_route(
     let doc = discover(domain)
         .await
         .with_context(|| format!("Could not find the Heimdall server for {domain}"))?;
-    events(Event::Say(format!(
-        "Found the server for {domain} at {}.",
-        doc.websocket
-    )));
-    Ok((doc.websocket, doc.quic, doc.web_login))
+    let found = format!("Found the server for {domain} at {}.", doc.websocket);
+    Ok((doc.websocket, doc.quic, doc.web_login, Some(found)))
 }
 
 /// Whether what a server's web pages at `base` say can be trusted for how
@@ -310,32 +316,8 @@ pub(crate) async fn find_server(
     Ok(doc.websocket)
 }
 
-/// Text that must not show in logs, such as a password or a login code:
-/// its debug output is only its length.
-#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Hidden(pub String);
-
-impl std::fmt::Debug for Hidden {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Hidden({} characters)", self.0.chars().count())
-    }
-}
-
-impl From<String> for Hidden {
-    fn from(text: String) -> Self {
-        Hidden(text)
-    }
-}
-
-impl From<&str> for Hidden {
-    fn from(text: &str) -> Self {
-        Hidden(text.to_string())
-    }
-}
-
 /// From the UI to the engine.
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Command {
     /// Start talking to a conversation (key or button pressed).
     TalkStart(Target),
@@ -461,7 +443,7 @@ pub enum Command {
     SetUpRecovery,
     /// Get the account's keys back with a recovery key, on a device that
     /// is not linked.
-    Recover(String),
+    Recover(Hidden),
     /// An account request that needs no bookkeeping here, such as
     /// administration or push settings. [`ClientMessage::ForgetDevice`]
     /// logs out for good: this device's keys are deleted when the session
@@ -483,6 +465,10 @@ pub enum Command {
     /// leaving. The keys are shared with remembered sessions of the account
     /// on this computer, so they must not go.
     GiveBackLogin,
+    /// Set the diagnostic log's level in the program running Heimdall,
+    /// until it next starts: how a terminal command reaches Heimdall
+    /// running in the background.
+    Log(crate::logs::Level),
     Quit,
     /// A command from a program connected through the control socket. The
     /// control socket wraps every command it passes on in this, so a talk
@@ -523,10 +509,21 @@ pub enum Event {
         /// pages, logging in through the browser): offer them only then.
         #[serde(default = "yes")]
         web: bool,
+        /// Logged in again by itself after the connection was lost
+        /// ([`Event::Reconnecting`]): the session carries on, so nothing
+        /// is set up anew or moved.
+        #[serde(default)]
+        resumed: bool,
     },
+    /// The connection to the server was lost, or the server is
+    /// restarting. The session is kept: the engine connects and logs in
+    /// again by itself, for as long as it runs, and `Connected` with
+    /// `resumed` follows once it is back. Until then, talking and
+    /// everything else that needs the server is refused.
+    Reconnecting,
     /// The server gave this device a token to log in with next time. Keep
     /// it somewhere safe, such as the system keyring.
-    DeviceToken(String),
+    DeviceToken(Hidden),
     /// Our own status, as set from this or another of our devices.
     OwnStatus(Status),
     /// Our own display name, as set from this or another of our devices.
@@ -593,8 +590,9 @@ pub enum Event {
     NeedsLink { code: String },
     /// This device has the account's keys now.
     Linked,
-    /// A new recovery key, to show the user once so they write it down.
-    RecoveryKey { words: Vec<String> },
+    /// A new recovery key, to show the user once so they write it down:
+    /// its words, with a space between.
+    RecoveryKey { words: Hidden },
     /// A new device of the account waits to be linked: ask for its code.
     LinkRequested,
     /// The words to compare with a contact, by voice or in person: two
@@ -951,6 +949,8 @@ struct Incoming {
     started: Instant,
     /// Already told the user a frame would not open.
     warned: bool,
+    /// The turn's log span.
+    span: tracing::Span,
     /// Frames played and frames that would not open, for the log.
     frames: u32,
     failed: u32,
@@ -1356,6 +1356,19 @@ impl Policy {
 }
 
 struct Session<'a, M: Mic, S: Speaker> {
+    /// What outlives this connection.
+    kept: &'a mut Kept,
+    /// This session carries on one whose connection was lost.
+    resumed: bool,
+    /// The server said it is restarting, and when it expects to be back.
+    restarting: Option<u32>,
+    /// The app asked the server to end this login: the connection
+    /// closing next is the answer, not a fault.
+    leaving: bool,
+    /// The log span of our talk turn, while one is on.
+    turn_span: tracing::Span,
+    /// The log span of each room, by room id.
+    room_spans: HashMap<String, tracing::Span>,
     url: String,
     /// Whether the connection is QUIC.
     quic: bool,
@@ -1460,7 +1473,7 @@ struct Session<'a, M: Mic, S: Speaker> {
     /// The sealed lists last sent, kept on this device once saved.
     sent_vault: Option<Vec<u8>>,
     /// A recovery key typed in, waiting for the server's sealed copy.
-    recovering: Option<String>,
+    recovering: Option<Hidden>,
     /// See [`Policy::refreshing`].
     refreshing: HashSet<String>,
     /// Accounts to look up again, and when: see [`Session::recheck_due`].
@@ -1532,11 +1545,297 @@ struct Session<'a, M: Mic, S: Speaker> {
 struct PasswordChange {
     login: heimdall_opaque::ClientLogin,
     registration: heimdall_opaque::ClientRegistration,
-    current: String,
-    new: String,
+    current: Hidden,
+    new: Hidden,
 }
 
-/// Logs in and runs until the connection closes or the UI quits.
+/// Why a session ended.
+enum End {
+    /// For good: logged out, or something only the person can sort out.
+    /// The text is the reason `Closed` gives.
+    Final(String),
+    /// The server turned the login down, with its reason.
+    Refused(Refusal, String),
+    /// The connection broke, or the server closed it without saying why.
+    Lost(String),
+    /// The server said it is restarting and closed the connection: it
+    /// expects to be back in about this many seconds.
+    Restarting(u32),
+}
+
+/// The connection broke while sending: counts as [`End::Lost`].
+#[derive(Debug)]
+struct LinkLost(String);
+
+impl std::fmt::Display for LinkLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Connection lost: {}", self.0)
+    }
+}
+
+impl std::error::Error for LinkLost {}
+
+/// What kind of message or command `value` is, for the log: the name of
+/// its variant, and nothing of what it carries.
+pub fn kind(value: &impl std::fmt::Debug) -> String {
+    format!("{value:?}")
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .take(40)
+        .collect()
+}
+
+/// Sends on the connection; a failure is the connection being lost.
+async fn send_on(link: &mut transport::Link, frame: Frame) -> anyhow::Result<()> {
+    if let Frame::Text(text) = &frame
+        && tracing::enabled!(tracing::Level::TRACE)
+    {
+        // The message's kind only: the "type" its JSON starts with.
+        let kind: String = text
+            .split('"')
+            .nth(3)
+            .unwrap_or_default()
+            .chars()
+            .take(40)
+            .collect();
+        tracing::trace!(message = %kind, "to the server");
+    }
+    link.send(frame)
+        .await
+        .map_err(|e| anyhow::Error::new(LinkLost(format!("{e:#}"))))
+}
+
+/// What the engine keeps from one connection to the next, so that a lost
+/// connection costs a pause and not a trip back to the login page.
+struct Kept {
+    /// The login to come back with: the device token the session started
+    /// with, or the one the server gave it. In memory only.
+    token: Option<Hidden>,
+    /// The person did not ask to stay logged in on this device: the token
+    /// is asked for all the same, to reconnect with, but it is never
+    /// handed to the app to save, and it is given back to the server when
+    /// the session ends.
+    session_only: bool,
+    /// Our address once logged in, to log in as again.
+    address: String,
+    /// Logged in at least once.
+    got_in: bool,
+    /// Logged in on the connection that just ended.
+    in_now: bool,
+    /// This device's settings the app gave the engine
+    /// ([`Kept::is_setting`]), given to each new connection's session.
+    settings: Vec<Command>,
+    /// What the server last said was wrong before it closed the
+    /// connection, such as that the password was changed: the reason
+    /// given if it then refuses the kept login. With when it said so:
+    /// only what came just before the connection ended counts.
+    told: Option<(String, std::time::Instant)>,
+    /// Asked to log out for good while not connected: this device's keys
+    /// and history are deleted when the engine stops.
+    wipe: bool,
+}
+
+impl Kept {
+    fn new(login: &Login) -> Kept {
+        Kept {
+            // A saved device token is still good after a login with it; a
+            // one-time link's is not, but the server then gives a new one.
+            token: match &login.secret {
+                Secret::Token(token) => Some(token.clone()),
+                _ => None,
+            },
+            session_only: login.remember_as.is_none(),
+            address: String::new(),
+            got_in: false,
+            in_now: false,
+            settings: Vec::new(),
+            told: None,
+            wipe: false,
+        }
+    }
+
+    /// Whether `command` sets something of this device that every
+    /// session needs told again.
+    fn is_setting(command: &Command) -> bool {
+        matches!(
+            command,
+            Command::SayListeners(_) | Command::HistoryLimits(_) | Command::Solo(_)
+        )
+    }
+
+    /// Remembers a setting, in place of the last of its kind.
+    fn keep_setting(&mut self, command: &Command) {
+        if !Kept::is_setting(command) {
+            return;
+        }
+        self.settings
+            .retain(|kept| std::mem::discriminant(kept) != std::mem::discriminant(command));
+        self.settings.push(command.clone());
+    }
+
+    /// The login for the next connection: the first one as asked, later
+    /// ones with the kept token. None if there is nothing to log in with.
+    fn login(&self, first: &Login) -> Option<Login> {
+        if !self.got_in {
+            return Some(first.clone());
+        }
+        Some(Login {
+            server: first.server.clone(),
+            username: self.address.clone(),
+            secret: Secret::Token(self.token.clone()?),
+            remember_as: None,
+            key_store: first.key_store.clone(),
+            keep_trying: first.keep_trying,
+        })
+    }
+}
+
+/// What a press of the talk key, or anything else that needs the server,
+/// is answered with while the connection is down.
+pub const NOT_CONNECTED: &str = "Not connected. Reconnecting.";
+/// Said once when the connection is lost or the server restarts.
+pub const CONNECTION_LOST: &str = "Connection lost. Reconnecting.";
+/// Said when the session is back.
+pub const RECONNECTED: &str = "Reconnected.";
+/// How long before the connection ends what the server said still counts
+/// as why it ended.
+const TOLD_BEFORE_CLOSING: Duration = Duration::from_secs(10);
+/// The longest a server's own estimate of its restart is waited out
+/// before trying anyway.
+const MAX_RESTART_WAIT: Duration = Duration::from_secs(300);
+/// The pauses between tries: 1, 2, 4... seconds, at most this.
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(30);
+
+/// The pauses between tries to reconnect: 1, 2, 4... up to 30 seconds,
+/// each with a random part so that everyone a server dropped does not
+/// come back in the same instant. It never gives up.
+fn retry_pauses() -> impl Iterator<Item = Duration> {
+    backon::ExponentialBuilder::default()
+        .with_min_delay(Duration::from_secs(1))
+        .with_max_delay(MAX_RETRY_WAIT)
+        .with_factor(2.0)
+        .with_jitter()
+        .without_max_times()
+        .build()
+        .map(|pause| pause.min(MAX_RETRY_WAIT))
+}
+
+/// Answers a command while there is no connection. Settings are kept for
+/// the next session; talking is refused out loud; the rest is refused
+/// too, but for what only looks something up, which is let pass in
+/// silence. Gives the reason to stop, if asked to.
+fn offline_command<S: Speaker>(
+    command: Option<Command>,
+    kept: &mut Kept,
+    speaker: &mut S,
+    events: &mut (dyn FnMut(Event) + Send),
+) -> Option<String> {
+    let Some(command) = command else {
+        return Some(LOGGED_OUT.into());
+    };
+    let (command, scripted) = match command {
+        Command::Scripted(inner) => (*inner, true),
+        other => (other, false),
+    };
+    match command {
+        Command::Quit => return Some(LOGGED_OUT.into()),
+        ref setting if Kept::is_setting(setting) => kept.keep_setting(setting),
+        Command::Log(level) => crate::logs::set_level(level),
+        Command::TalkStart(to) => {
+            speaker.tone(Tone::Busy);
+            events(Event::Talking {
+                on: false,
+                to: Some(to),
+                scripted,
+            });
+            events(Event::Say(NOT_CONNECTED.into()));
+        }
+        // Nothing is on, and nothing is asked of the server.
+        Command::TalkStop
+        | Command::StopPlaying
+        | Command::History(_)
+        | Command::MarkHeard { .. }
+        | Command::GiveBackLogin => {}
+        Command::Send(ClientMessage::ForgetDevice { device: None }) => {
+            // Logging out for good: the keys here go when the engine
+            // stops, which the app asks for next. The server cannot be
+            // told now.
+            kept.wipe = true;
+            kept.token = None;
+            events(Event::Say(
+                "Logged out on this device. The server could not be told: this login stays listed under Devices on your account until you remove it there.".into(),
+            ));
+        }
+        _ => events(Event::Say(NOT_CONNECTED.into())),
+    }
+    None
+}
+
+/// Waits `pause` with no connection, answering commands meanwhile. The
+/// reason to stop, if asked to before it is over.
+async fn offline<S: Speaker>(
+    pause: Duration,
+    packets: &mut UnboundedReceiver<Vec<u8>>,
+    commands: &mut UnboundedReceiver<Command>,
+    kept: &mut Kept,
+    speaker: &mut S,
+    events: &mut (dyn FnMut(Event) + Send),
+) -> Option<String> {
+    let until = tokio::time::Instant::now() + pause;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(until) => return None,
+            command = commands.recv() => {
+                if let Some(reason) = offline_command(command, kept, speaker, events) {
+                    return Some(reason);
+                }
+            }
+            packet = packets.recv() => {
+                if packet.is_none() {
+                    return Some("The microphone stopped.".into());
+                }
+            }
+        }
+    }
+}
+
+/// Deletes this device's keys and history for an account, as logging out
+/// for good does, when there is no session to do it.
+async fn wipe_device(key_store: &std::path::Path) -> anyhow::Result<()> {
+    let store_key = crate::links::store_key(key_store).map_err(anyhow::Error::msg)?;
+    let keys = Device::open_with_key(Some(key_store), Some(&*store_key)).await?;
+    keys.destroy()
+        .await
+        .context("Deleting this device's encryption keys")?;
+    crate::history::destroy(key_store).context("Deleting this device's history")?;
+    crate::links::forget_store_key(key_store);
+    Ok(())
+}
+
+/// Logs in and runs until the UI quits or the session ends for good.
+///
+/// A connection that is lost, or a server that says it is restarting, does
+/// not end the session: the engine says so once ([`Event::Reconnecting`],
+/// "Connection lost. Reconnecting.", the connection-lost sound), then
+/// connects and logs in again with the device's kept login, pausing 1, 2,
+/// 4... up to 30 seconds between tries (after the time a restarting
+/// server gave), for as long as it runs. Back in, it says "Reconnected."
+/// and the session carries on: its rooms are joined again from the lists.
+///
+/// The kept login is the device token. When the person did not ask to
+/// stay logged in, the engine still asks the server for one, keeps it in
+/// memory only, never hands it to the app, and gives it back when the
+/// session ends; so reconnecting never asks for the password again, and
+/// nothing is left on disk.
+///
+/// A fault in the engine itself (a panic) is treated like a lost
+/// connection: it is said, and the session is taken up again, unless it
+/// keeps happening.
+///
+/// Not tried again: a login the server refuses for good (the password
+/// was changed, the device logged out, the keys changed, the account
+/// disabled) and a protocol version it does not speak. Those end the
+/// session with the reason, as a first login that fails does.
 pub async fn run<M: Mic, S: Speaker>(
     login: Login,
     mic: &M,
@@ -1545,14 +1844,50 @@ pub async fn run<M: Mic, S: Speaker>(
     mut commands: UnboundedReceiver<Command>,
     events: &mut (dyn FnMut(Event) + Send),
 ) {
-    let reason = match session(login, mic, &mut packets, speaker, &mut commands, events).await {
-        Ok(reason) => reason,
-        Err(e) => {
-            tracing::warn!("session ended: {e:#}");
-            format!("{e:#}")
+    use futures_util::FutureExt;
+    let mut kept = Kept::new(&login);
+    // When the engine last stopped on a fault of its own.
+    let mut faults: Vec<std::time::Instant> = Vec::new();
+    let reason = loop {
+        // A panic in the engine must not leave the app with a session
+        // that looks alive and is not: it is caught here, said, and the
+        // session is taken up again like after a lost connection. What
+        // is kept is plain data, safe to read after a panic. The panic
+        // hook has written the crash report by now.
+        let ran = std::panic::AssertUnwindSafe(run_kept(
+            &login,
+            &mut kept,
+            mic,
+            &mut packets,
+            speaker,
+            &mut commands,
+            events,
+        ))
+        .catch_unwind()
+        .await;
+        match ran {
+            Ok(reason) => break reason,
+            Err(_) => {
+                tracing::error!("the engine stopped unexpectedly");
+                faults.retain(|at| at.elapsed() < FAULT_WINDOW);
+                faults.push(std::time::Instant::now());
+                if faults.len() >= MAX_FAULTS || kept.login(&login).is_none() || !kept.got_in {
+                    break ENGINE_STOPPED.to_string();
+                }
+                mic.end_turn();
+                speaker.tone(Tone::ConnectionLost);
+                events(Event::Reconnecting);
+                events(Event::Say(format!("{ENGINE_STOPPED} Reconnecting.")));
+            }
         }
     };
     tracing::info!("closed: {reason}");
+    if kept.wipe
+        && let Some(key_store) = &login.key_store
+        && let Err(e) = wipe_device(key_store).await
+    {
+        tracing::warn!("deleting this device's keys and history: {e:#}");
+    }
     let lost = reason != LOGGED_OUT && reason != LOGIN_CANCELLED;
     if lost {
         speaker.tone(Tone::ConnectionLost);
@@ -1562,6 +1897,150 @@ pub async fn run<M: Mic, S: Speaker>(
         // Long enough for the sound to play before the speakers close.
         tokio::time::sleep(Duration::from_millis(600)).await;
     }
+}
+
+/// What is said when the engine itself stops on a fault.
+pub const ENGINE_STOPPED: &str = "Heimdall's connection to the server stopped unexpectedly. A crash report is in the log folder.";
+/// The engine is started again after a fault of its own, but not more
+/// than this many times in [`FAULT_WINDOW`]: then the fault only repeats.
+const MAX_FAULTS: usize = 3;
+const FAULT_WINDOW: Duration = Duration::from_secs(120);
+
+/// [`run`] without its handling of the engine's own faults: runs until
+/// the session ends for good, and gives the reason.
+async fn run_kept<M: Mic, S: Speaker>(
+    login: &Login,
+    kept: &mut Kept,
+    mic: &M,
+    packets: &mut UnboundedReceiver<Vec<u8>>,
+    speaker: &mut S,
+    commands: &mut UnboundedReceiver<Command>,
+    events: &mut (dyn FnMut(Event) + Send),
+) -> String {
+    // The pauses of the outage in progress; None while all is well.
+    let mut pauses: Option<Box<dyn Iterator<Item = Duration> + Send>> = None;
+    let mut pause: Option<Duration> = None;
+    loop {
+        if let Some(pause) = pause.take() {
+            tracing::info!(
+                seconds = pause.as_secs_f32(),
+                "waiting before connecting again"
+            );
+            if let Some(reason) = offline(pause, packets, commands, kept, speaker, events).await {
+                break reason;
+            }
+        }
+        let Some(attempt) = kept.login(login) else {
+            break "The connection was lost, and this device has no login kept to come back with. Log in again.".to_string();
+        };
+        let resumed = kept.got_in;
+        kept.in_now = false;
+        let span = tracing::info_span!("conn", id = %crate::logs::span_id());
+        let ended = async {
+            // Finding and reaching the server can take a while when the
+            // network is down: while coming back, commands are answered
+            // meanwhile, so a press of the talk key is refused at once.
+            let route = if resumed {
+                let connecting = connect(&attempt);
+                tokio::pin!(connecting);
+                loop {
+                    tokio::select! {
+                        route = &mut connecting => break route,
+                        command = commands.recv() => {
+                            if let Some(reason) =
+                                offline_command(command, kept, speaker, events)
+                            {
+                                return Ok(End::Final(reason));
+                            }
+                        }
+                    }
+                }
+            } else {
+                connect(&attempt).await
+            };
+            let (route, found) = route?;
+            if let Some(found) = found.filter(|_| !resumed) {
+                events(Event::Say(found));
+            }
+            session(
+                attempt, route, resumed, kept, mic, packets, speaker, commands, events,
+            )
+            .await
+        }
+        .instrument(span)
+        .await;
+
+        // Whether to try again, and after how long at least.
+        let (why, wait_first) = match ended {
+            Ok(End::Final(reason)) => break reason,
+            Ok(End::Restarting(seconds)) => (
+                "The server is restarting.".to_string(),
+                Duration::from_secs(u64::from(seconds)).min(MAX_RESTART_WAIT),
+            ),
+            Ok(End::Lost(reason)) => (reason, Duration::ZERO),
+            Ok(End::Refused(Refusal::ForNow, text)) if kept.got_in || login.keep_trying => {
+                (text, Duration::ZERO)
+            }
+            Ok(End::Refused(refusal, text)) => {
+                events(Event::LoginRefused(refusal));
+                // What the server said before it closed the connection
+                // says more than its refusing the login after.
+                break match kept.told.take().filter(|_| resumed) {
+                    Some((told, _)) => told,
+                    None => text,
+                };
+            }
+            Err(e) => {
+                let lost = e.downcast_ref::<LinkLost>().is_some();
+                tracing::warn!("session ended: {e:#}");
+                // Coming back, anything before the login counts as not
+                // reaching the server yet. Logged in, only a broken
+                // connection does: any other fault would only repeat.
+                if lost || ((resumed || login.keep_trying) && !kept.in_now) {
+                    (format!("{e:#}"), Duration::ZERO)
+                } else {
+                    break format!("{e:#}");
+                }
+            }
+        };
+        if !kept.got_in && !login.keep_trying {
+            // The first login never got in: for the login page to say.
+            break why;
+        }
+        tracing::info!("connection ended, trying again: {why}");
+        if kept.in_now || pauses.is_none() {
+            // A new outage: said once, then tried quietly.
+            speaker.tone(Tone::ConnectionLost);
+            events(Event::Reconnecting);
+            events(Event::Say(if kept.got_in {
+                CONNECTION_LOST.to_string()
+            } else {
+                format!("{}. Trying again.", sentence(&why))
+            }));
+            pauses = None;
+        }
+        let next = pauses
+            .get_or_insert_with(|| Box::new(retry_pauses()))
+            .next()
+            .unwrap_or(MAX_RETRY_WAIT);
+        pause = Some(wait_first + next);
+    }
+}
+
+/// A connection to the server, not logged in yet.
+struct Route {
+    url: String,
+    web: bool,
+    link: transport::Link,
+}
+
+/// Finds the server for `login` and connects to it. Also what to say of
+/// finding it, if anything.
+async fn connect(login: &Login) -> anyhow::Result<(Route, Option<String>)> {
+    let (url, quic, web, found) = connect_route(login).await?;
+    tracing::info!("connecting to {url}");
+    let link = transport::connect(&url, quic.as_ref()).await?;
+    Ok((Route { url, web, link }, found))
 }
 
 /// How long to wait for the server to give us the floor.
@@ -1574,6 +2053,8 @@ const LOGGED_OUT: &str = "Logged out.";
 const QUIT_SAVING: Duration = Duration::from_secs(3);
 /// What a login given up while it asked for a code says.
 const LOGIN_CANCELLED: &str = "Login cancelled.";
+/// The server closed the connection without saying why.
+const SERVER_CLOSED: &str = "The server closed the connection.";
 /// How long audio may wait for its turn's start message.
 const EARLY_KEEP: Duration = Duration::from_secs(1);
 /// At most a second of it.
@@ -1656,34 +2137,34 @@ async fn login_steps(
     secret: Secret,
     commands: &mut UnboundedReceiver<Command>,
     events: &mut (dyn FnMut(Event) + Send),
-) -> anyhow::Result<Result<Option<Frame>, String>> {
+) -> anyhow::Result<Result<Option<Frame>, End>> {
     let Hello {
         username,
         device,
         key_device,
     } = hello;
     // The next frame, or why the connection ended.
-    async fn next(link: &mut transport::Link) -> Result<Frame, String> {
+    async fn next(link: &mut transport::Link) -> Result<Frame, End> {
         match link.recv().await {
             Some(Ok(frame)) => Ok(frame),
-            Some(Err(e)) => Err(format!("Connection lost: {e}")),
-            None => Err("The server closed the connection.".into()),
+            Some(Err(e)) => Err(End::Lost(format!("Connection lost: {e}"))),
+            None => Err(End::Lost(SERVER_CLOSED.into())),
         }
     }
     let send = |msg: ClientMessage| Frame::Text(msg.to_json());
     match secret {
         Secret::Token(token) => {
             let first = ClientMessage::TokenLogin {
-                token,
+                token: token.expose().to_string(),
                 protocol: PROTOCOL_VERSION,
                 device,
                 key_device,
             };
-            link.send(send(first)).await?;
+            send_on(link, send(first)).await?;
             Ok(Ok(None))
         }
         Secret::Password(password) => {
-            let (client, request) = match heimdall_opaque::login_start(&password) {
+            let (client, request) = match heimdall_opaque::login_start(password.expose()) {
                 Ok(started) => started,
                 Err(e) => return Ok(Ok(Some(error_frame(&opaque_problem(e))))),
             };
@@ -1694,7 +2175,7 @@ async fn login_steps(
                 device,
                 key_device,
             };
-            link.send(send(first)).await?;
+            send_on(link, send(first)).await?;
             let frame = match next(link).await {
                 Ok(frame) => frame,
                 Err(reason) => return Ok(Err(reason)),
@@ -1707,13 +2188,13 @@ async fn login_steps(
                 Frame::Binary(_) => return Ok(Ok(Some(frame))),
             };
             let finished =
-                tokio::task::spawn_blocking(move || client.finish(&password, &response)).await?;
+                tokio::task::spawn_blocking(move || client.finish(password.expose(), &response))
+                    .await?;
             let finalization = match finished {
                 Ok(finalization) => finalization,
                 Err(e) => return Ok(Ok(Some(error_frame(&opaque_problem(e))))),
             };
-            link.send(send(ClientMessage::LoginFinish { finalization }))
-                .await?;
+            send_on(link, send(ClientMessage::LoginFinish { finalization })).await?;
             // A welcome, or a code to give first.
             loop {
                 let frame = match next(link).await {
@@ -1735,10 +2216,15 @@ async fn login_steps(
                 let code = loop {
                     tokio::select! {
                         command = commands.recv() => match command {
-                            None | Some(Command::Quit) => return Ok(Err(LOGIN_CANCELLED.into())),
-                            Some(Command::SecondFactor(Hidden(code))) => break code,
+                            None | Some(Command::Quit) => {
+                                return Ok(Err(End::Final(LOGIN_CANCELLED.into())));
+                            }
+                            Some(Command::SecondFactor(code)) => break code,
                             Some(other) => {
-                                tracing::info!(?other, "a command while logging in; ignored");
+                                tracing::info!(
+                                    command = %kind(&other),
+                                    "a command while logging in; ignored"
+                                );
                             }
                         },
                         frame = next(link) => match frame {
@@ -1747,9 +2233,12 @@ async fn login_steps(
                         },
                     }
                 };
-                link.send(send(ClientMessage::LoginCode {
-                    code: code.trim().to_string(),
-                }))
+                send_on(
+                    link,
+                    send(ClientMessage::LoginCode {
+                        code: code.expose().trim().to_string(),
+                    }),
+                )
                 .await?;
             }
         }
@@ -1758,10 +2247,10 @@ async fn login_steps(
             invite,
             note,
         } => {
-            if let Err(problem) = heimdall_opaque::check_new_password(&password) {
+            if let Err(problem) = heimdall_opaque::check_new_password(password.expose()) {
                 return Ok(Ok(Some(error_frame(&problem))));
             }
-            let (client, request) = match heimdall_opaque::register_start(&password) {
+            let (client, request) = match heimdall_opaque::register_start(password.expose()) {
                 Ok(started) => started,
                 Err(e) => return Ok(Ok(Some(error_frame(&opaque_problem(e))))),
             };
@@ -1774,7 +2263,7 @@ async fn login_steps(
                 device,
                 key_device,
             };
-            link.send(send(first)).await?;
+            send_on(link, send(first)).await?;
             let frame = match next(link).await {
                 Ok(frame) => frame,
                 Err(reason) => return Ok(Err(reason)),
@@ -1787,27 +2276,33 @@ async fn login_steps(
                 Frame::Binary(_) => return Ok(Ok(Some(frame))),
             };
             let finished =
-                tokio::task::spawn_blocking(move || client.finish(&password, &response)).await?;
+                tokio::task::spawn_blocking(move || client.finish(password.expose(), &response))
+                    .await?;
             let record = match finished {
                 Ok(record) => record,
                 Err(e) => return Ok(Ok(Some(error_frame(&opaque_problem(e))))),
             };
-            link.send(send(ClientMessage::SignupFinish { record }))
-                .await?;
+            send_on(link, send(ClientMessage::SignupFinish { record })).await?;
             Ok(Ok(None))
         }
     }
 }
 
+/// One connection's session, from logging in on `route` to its end.
+/// `resumed` when it carries on a session whose connection was lost.
+#[allow(clippy::too_many_arguments)]
 async fn session<M: Mic, S: Speaker>(
     login: Login,
+    route: Route,
+    resumed: bool,
+    kept: &mut Kept,
     mic: &M,
     packets: &mut UnboundedReceiver<Vec<u8>>,
     speaker: &mut S,
     commands: &mut UnboundedReceiver<Command>,
     events: &mut (dyn FnMut(Event) + Send),
-) -> anyhow::Result<String> {
-    let (url, quic, web) = connect_route(&login, events).await?;
+) -> anyhow::Result<End> {
+    let Route { url, web, mut link } = route;
     tracing::info!(key_store = ?login.key_store, username = %login.username, "opening keys");
     let key_store = login.key_store.clone();
     // The key store and the history are encrypted files (SQLCipher), with a
@@ -1848,12 +2343,18 @@ async fn session<M: Mic, S: Speaker>(
         store_key.as_deref(),
     )
     .await?;
-    tracing::info!("connecting to {url}");
-    let mut link = transport::connect(&url, quic.as_ref()).await?;
     // Room requests made before the challenge came.
     let mut room_queue: Vec<Frame> = Vec::new();
 
-    let device = login.remember_as.clone();
+    // A device token is always asked for: to stay logged in with, or
+    // else only to come back with after a lost connection ([`Kept`]). A
+    // login with a device token gets no new one.
+    let device = Some(
+        login
+            .remember_as
+            .clone()
+            .unwrap_or_else(|| format!("{} (until it closes)", crate::links::device_label())),
+    );
     let key_device = Some(keys.id().to_string());
     let login_as = login.username.trim().to_string();
     let hello = Hello {
@@ -1864,10 +2365,16 @@ async fn session<M: Mic, S: Speaker>(
     // The server's answer after the login's own steps, handled first.
     let mut pending = match login_steps(&mut link, hello, login.secret, commands, events).await? {
         Ok(answer) => answer,
-        Err(reason) => return Ok(reason),
+        Err(end) => return Ok(end),
     };
 
     let mut s = Session {
+        kept,
+        resumed,
+        restarting: None,
+        leaving: false,
+        turn_span: tracing::Span::none(),
+        room_spans: HashMap::new(),
         url: url.clone(),
         quic: link.is_quic(),
         web,
@@ -1967,6 +2474,11 @@ async fn session<M: Mic, S: Speaker>(
         say_listeners: true,
     };
     s.load_people().await?;
+    // This device's settings, as the app gave them to an earlier
+    // connection's session.
+    for setting in s.kept.settings.clone() {
+        s.command(setting).await?;
+    }
 
     // However the session ends (the server closing it after a log out, a
     // broken connection, an error), a log out still deletes the keys.
@@ -1974,7 +2486,7 @@ async fn session<M: Mic, S: Speaker>(
     // are given until then to be saved, so a setting changed just before
     // quitting is not lost.
     let mut quit_by: Option<tokio::time::Instant> = None;
-    let ended: anyhow::Result<String> = async {
+    let ended: anyhow::Result<End> = async {
     loop {
         let floor_deadline = s.floor_deadline();
         let warn_at = s.warn_at;
@@ -1999,13 +2511,20 @@ async fn session<M: Mic, S: Speaker>(
 
             _ = sleep_until(recheck_at) => s.recheck_due(),
 
-            _ = sleep_until(quit_by) => return Ok(LOGGED_OUT.into()),
+            _ = sleep_until(quit_by) => return Ok(End::Final(LOGGED_OUT.into())),
 
             msg = next_frame(&mut pending, &mut link) => {
                 let msg = match msg {
                     Some(Ok(m)) => m,
-                    Some(Err(e)) => return Ok(format!("Connection lost: {e}")),
-                    None => return Ok("The server closed the connection.".into()),
+                    // A server that said it is restarting closes the
+                    // connection next, however that shows here.
+                    _ if s.restarting.is_some() => {
+                        return Ok(End::Restarting(s.restarting.unwrap_or_default()));
+                    }
+                    // We asked the server to end this login, and it has.
+                    _ if s.wipe || s.leaving => return Ok(End::Final(SERVER_CLOSED.into())),
+                    Some(Err(e)) => return Ok(End::Lost(format!("Connection lost: {e}"))),
+                    None => return Ok(End::Lost(SERVER_CLOSED.into())),
                 };
                 match msg {
                     Frame::Text(t) => {
@@ -2013,12 +2532,15 @@ async fn session<M: Mic, S: Speaker>(
                             s.say("Got a message from the server that this version does not understand.");
                             continue;
                         };
+                        tracing::trace!(message = %kind(&event), "from the server");
                         if let ServerMessage::Error { message } = &event
                             && s.me.is_empty()
                         {
                             // Refused at login: for good, or for now.
-                            (s.events)(Event::LoginRefused(refusal(message)));
-                            return Ok(one_line(message, MAX_SERVER_TEXT));
+                            return Ok(End::Refused(
+                                refusal(message),
+                                one_line(message, MAX_SERVER_TEXT),
+                            ));
                         }
                         s.server_message(event).await?
                     }
@@ -2030,46 +2552,84 @@ async fn session<M: Mic, S: Speaker>(
             }
 
             packet = packets.recv() => {
-                let Some(packet) = packet else { return Ok("The microphone stopped.".into()) };
+                let Some(packet) = packet else {
+                    return Ok(End::Final("The microphone stopped.".into()));
+                };
                 s.mic_packet(packet)
             }
 
             command = commands.recv(), if quit_by.is_none() => {
                 match command {
                     None | Some(Command::Quit) if s.edits.is_empty() || !s.vault_loaded => {
-                        return Ok(LOGGED_OUT.into());
+                        return Ok(End::Final(LOGGED_OUT.into()));
                     }
                     None | Some(Command::Quit) => {
                         quit_by = Some(tokio::time::Instant::now() + QUIT_SAVING);
                         Vec::new()
                     }
-                    Some(command) => s.command(command).await?,
+                    // Coming back, and not logged in again yet: answered
+                    // as while the connection was down.
+                    Some(command) if s.resumed && s.me.is_empty() => {
+                        if let Some(reason) =
+                            offline_command(Some(command), s.kept, s.speaker, s.events)
+                        {
+                            return Ok(End::Final(reason));
+                        }
+                        Vec::new()
+                    }
+                    Some(command) => {
+                        tracing::trace!(command = %kind(&command), "asked to");
+                        s.kept.keep_setting(&command);
+                        s.command(command).await?
+                    }
                 }
             }
         };
         s.save_people().await?;
         if s.challenge.is_some() {
             for m in room_queue.drain(..) {
-                link.send(m).await?;
+                send_on(&mut link, m).await?;
             }
         }
         for o in out {
             match o {
-                Out::Account(m) => link.send(m).await?,
-                Out::Room(m) if s.challenge.is_some() => link.send(m).await?,
+                Out::Account(m) => send_on(&mut link, m).await?,
+                Out::Room(m) if s.challenge.is_some() => send_on(&mut link, m).await?,
                 Out::Room(m) => room_queue.push(m),
             }
         }
         if let Some(reason) = s.end.take() {
-            return Ok(reason);
+            return Ok(End::Final(reason));
         }
         if quit_by.is_some() && s.edits.is_empty() {
-            return Ok(LOGGED_OUT.into());
+            return Ok(End::Final(LOGGED_OUT.into()));
         }
     }
     }
     .await;
 
+    // Whatever was on stops with the connection: our turn, and the turns
+    // being heard.
+    s.connection_gone();
+    if let Some((_, at)) = &s.kept.told
+        && at.elapsed() > TOLD_BEFORE_CLOSING
+    {
+        s.kept.told = None;
+    }
+    if matches!(&ended, Ok(End::Final(_))) && s.kept.session_only && !s.me.is_empty() && !s.wipe {
+        // The session ends for good, and its login was only for coming
+        // back with: the server is told to forget it.
+        // The server answers by closing the connection, which is waited
+        // for: closing it from here could overtake the message.
+        let end = Frame::Text(ClientMessage::EndLogin.to_json());
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            if link.send(end).await.is_ok() {
+                while let Some(Ok(_)) = link.recv().await {}
+            }
+        })
+        .await;
+        s.kept.token = None;
+    }
     // Not waiting long on a server that has stopped answering.
     let _ = tokio::time::timeout(Duration::from_secs(3), link.close()).await;
     // The history file is closed before it may be deleted.
@@ -2139,6 +2699,44 @@ fn spaced(code: &str) -> String {
 }
 
 impl<M: Mic, S: Speaker> Session<'_, M, S> {
+    /// The connection is gone, or going: our turn ends as if cut off, and
+    /// the turns being heard end, so nothing is left half on. What was
+    /// said so far is kept like any turn.
+    fn connection_gone(&mut self) {
+        if self.talk != Talk::Idle {
+            self.mic.end_turn();
+            self.emit_talking(false);
+            self.turn_over();
+        }
+        let streams: Vec<u32> = self.streams.keys().copied().collect();
+        for stream in streams {
+            self.incoming_end(stream, Some("the connection was lost".into()));
+        }
+    }
+
+    /// The log span for one talk turn, ours or one heard, under its
+    /// room's span.
+    fn new_turn_span(&mut self, source: Option<&Source>) -> tracing::Span {
+        let id = crate::logs::span_id();
+        match source {
+            Some(Source::Room(room)) => {
+                let room = self.room_span(room);
+                tracing::debug_span!(parent: &room, "turn", id = %id)
+            }
+            _ => tracing::debug_span!("turn", id = %id),
+        }
+    }
+
+    /// The log span for a room: a short random id, made the first time
+    /// the room is seen, so its lines can be read together without the
+    /// log naming it.
+    fn room_span(&mut self, id: &str) -> tracing::Span {
+        self.room_spans
+            .entry(id.to_string())
+            .or_insert_with(|| tracing::debug_span!("room", id = %crate::logs::span_id()))
+            .clone()
+    }
+
     fn say(&mut self, text: impl Into<String>) {
         let text = text.into();
         tracing::debug!("said: {text}");
@@ -2822,6 +3420,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     }
 
     fn room_accepted(&mut self, id: String, epoch: u64) -> Vec<Out> {
+        let _room = self.room_span(&id).entered();
         if !self.rooms.contains_key(&id) {
             return Vec::new();
         }
@@ -2841,6 +3440,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     }
 
     fn room_rejected(&mut self, id: String, reason: String) -> Vec<Out> {
+        let _room = self.room_span(&id).entered();
         self.keys.rejected(&id);
         let Some(r) = self.rooms.get_mut(&id) else {
             return Vec::new();
@@ -2856,6 +3456,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     }
 
     fn room_committed(&mut self, id: String, epoch: u64, commit: Vec<u8>) -> Vec<Out> {
+        let _room = self.room_span(&id).entered();
         let Some(key) = self.rooms.get(&id).map(|r| r.key.clone()) else {
             return Vec::new();
         };
@@ -3167,6 +3768,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     }
 
     fn posted(&mut self, id: String, from: u32, data: Vec<u8>) -> Vec<Out> {
+        let _room = self.room_span(&id).entered();
         let Some((note, member)) = self.open_note(&id, &data) else {
             return Vec::new();
         };
@@ -3855,6 +4457,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
 
     /// Our turn is over: nothing of it is left but what the history keeps.
     fn turn_over(&mut self) {
+        let _turn = self.turn_span.clone().entered();
         let frames = std::mem::take(&mut self.own_frames);
         if let Some(Source::Room(id)) = self.talk_to.clone() {
             let address = self.address.clone();
@@ -4105,6 +4708,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 )
             }
         };
+        self.turn_span = self.new_turn_span(self.talk_to.clone().as_ref());
+        let _turn = self.turn_span.clone().entered();
         tracing::debug!(to = target_name(&to), "asking for the floor");
         self.own_frames.clear();
         self.own_at = unix_now();
@@ -4124,6 +4729,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     /// Lets go of the floor. The end of the turn goes out once the encoder
     /// has flushed.
     fn release(&mut self) {
+        let _turn = self.turn_span.clone().entered();
         let granted = match self.talk {
             Talk::Talking => true,
             Talk::Requesting => false,
@@ -4170,6 +4776,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     }
 
     fn granted(&mut self, stream: u32, source: Source) -> Vec<Out> {
+        let _turn = self.turn_span.clone().entered();
         let mut out = Vec::new();
         if self.talk == Talk::Idle || self.talk_to.as_ref() != Some(&source) {
             // A grant for a turn we gave up on: give that floor back.
@@ -4234,6 +4841,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
 
     /// No answer came to our request for the floor.
     fn floor_timeout(&mut self) {
+        let _turn = self.turn_span.clone().entered();
         tracing::warn!(state = ?self.talk, "no answer to the request to talk");
         self.asked_at = None;
         self.refused("The server did not answer. Try again.".into());
@@ -4241,6 +4849,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
 
     /// Our request to talk was turned down.
     fn refused(&mut self, why: String) {
+        let _turn = self.turn_span.clone().entered();
         tracing::debug!(state = ?self.talk, "floor refused: {why}");
         match self.talk {
             Talk::Requesting => {
@@ -4261,6 +4870,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
 
     /// The server cut our turn short.
     fn cut_off(&mut self, reason: Option<String>) {
+        let _turn = self.turn_span.clone().entered();
         self.mic.end_turn();
         if self.talk != Talk::Idle {
             self.speaker.tone(Tone::CutOff);
@@ -4282,6 +4892,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         turn: Turn,
         held: bool,
     ) {
+        let span = self.new_turn_span(Some(&source));
+        let _turn = span.clone().entered();
         self.streams.insert(
             stream,
             Incoming {
@@ -4296,6 +4908,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 at: unix_now(),
                 started: Instant::now(),
                 warned: false,
+                span,
                 frames: 0,
                 failed: 0,
             },
@@ -4334,6 +4947,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 base: None,
                 held: false,
                 ignored: true,
+                span: tracing::Span::none(),
                 recorded: Vec::new(),
                 at: unix_now(),
                 started: Instant::now(),
@@ -4385,6 +4999,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             return;
         }
         let speaker_stream = stream;
+        let _turn = incoming.span.clone().entered();
         tracing::debug!(
             stream,
             frames = incoming.frames,
@@ -4543,7 +5158,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             }
         };
         tracing::info!("made a new recovery key");
-        self.emit(Event::RecoveryKey { words });
+        self.emit(Event::RecoveryKey {
+            words: Hidden::new(words.join(" ")),
+        });
         vec![account(ClientMessage::RecoveryPut { data })]
     }
 
@@ -4560,7 +5177,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             self.say("No recovery key was set up for this account. Link this device from another one, or start over.");
             return Ok(Vec::new());
         };
-        match AccountSecret::recover(&self.address, &key, &data) {
+        match AccountSecret::recover(&self.address, key.expose(), &data) {
             Ok(secret) if self.identity.as_ref() == Some(&secret.identity_info()) => {
                 self.link = None;
                 self.keys.set_secret(secret).await?;
@@ -4903,6 +5520,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 self.say_listeners = on;
                 Vec::new()
             }
+            Command::Log(level) => {
+                crate::logs::set_level(level);
+                Vec::new()
+            }
             Command::SetMuted(to, muted) => self.set_prefs(to, move |p| p.muted = muted),
             Command::SetReadAloud(to, read) => self.set_prefs(to, move |p| p.read_aloud = read),
             Command::SafetyWords(name) => {
@@ -5016,12 +5637,15 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 out.push(account(msg));
                 out
             }
-            Command::GiveBackLogin => vec![account(ClientMessage::ForgetDevice { device: None })],
+            Command::GiveBackLogin => {
+                self.leaving = true;
+                vec![account(ClientMessage::ForgetDevice { device: None })]
+            }
             Command::SecondFactor(_) => {
                 self.say("Nothing is waiting for a code: you are logged in already.");
                 Vec::new()
             }
-            Command::ChangePassword { current, new } => self.change_password(current.0, new.0),
+            Command::ChangePassword { current, new } => self.change_password(current, new),
             Command::Quit => Vec::new(),
         })
     }
@@ -5029,15 +5653,17 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     /// The first step of changing the password: an OPAQUE login with the
     /// current one and a registration of the new one, together. The
     /// server's answer comes as [`ServerMessage::PasswordChallenge`].
-    fn change_password(&mut self, current: String, new: String) -> Vec<Out> {
-        if let Err(problem) = heimdall_opaque::check_new_password(&new) {
+    fn change_password(&mut self, current: Hidden, new: Hidden) -> Vec<Out> {
+        if let Err(problem) = heimdall_opaque::check_new_password(new.expose()) {
             self.say(capitalize_sentence(&problem));
             return Vec::new();
         }
-        let started = heimdall_opaque::login_start(&current).and_then(|(login, login_request)| {
-            let (registration, registration_request) = heimdall_opaque::register_start(&new)?;
-            Ok((login, login_request, registration, registration_request))
-        });
+        let started =
+            heimdall_opaque::login_start(current.expose()).and_then(|(login, login_request)| {
+                let (registration, registration_request) =
+                    heimdall_opaque::register_start(new.expose())?;
+                Ok((login, login_request, registration, registration_request))
+            });
         let (login, login_request, registration, registration_request) = match started {
             Ok(started) => started,
             Err(e) => {
@@ -5070,10 +5696,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         };
         // Argon2 runs twice: off the async threads.
         let finished = tokio::task::spawn_blocking(move || {
-            let finalization = change.login.finish(&change.current, &login_response)?;
+            let finalization = change
+                .login
+                .finish(change.current.expose(), &login_response)?;
             let record = change
                 .registration
-                .finish(&change.new, &registration_response)?;
+                .finish(change.new.expose(), &registration_response)?;
             Ok::<_, heimdall_opaque::Error>((finalization, record))
         })
         .await?;
@@ -5117,14 +5745,32 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     self.end = Some(why);
                     return Ok(out);
                 }
-                self.say(format!(
-                    "Logged in to {} as {}.",
-                    one_line(&server, MAX_SERVER_TEXT),
-                    one_line(&address, MAX_SERVER_TEXT)
-                ));
-                if let Some(token) = device_token {
-                    self.emit(Event::DeviceToken(token));
+                if self.resumed {
+                    self.say(RECONNECTED);
+                } else {
+                    self.say(format!(
+                        "Logged in to {} as {}.",
+                        one_line(&server, MAX_SERVER_TEXT),
+                        one_line(&address, MAX_SERVER_TEXT)
+                    ));
                 }
+                if let Some(token) = device_token {
+                    let token = Hidden::new(token);
+                    self.kept.token = Some(token.clone());
+                    // Only a login the person asked to keep is handed to
+                    // the app to save.
+                    if !self.kept.session_only {
+                        self.emit(Event::DeviceToken(token));
+                    }
+                } else if self.kept.token.is_some() && !self.resumed {
+                    // Logged in with a saved login, which stays the
+                    // app's to keep or give back.
+                    self.kept.session_only = false;
+                }
+                self.kept.address = address.clone();
+                self.kept.got_in = true;
+                self.kept.in_now = true;
+                self.kept.told = None;
                 self.speaker.tone(Tone::Connected);
                 self.emit(Event::Connected {
                     name: name.clone(),
@@ -5133,6 +5779,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     admin,
                     quic: self.quic,
                     web: self.web,
+                    resumed: self.resumed,
                 });
                 self.server_history(history);
                 self.motd(motd, true);
@@ -5288,7 +5935,19 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     accounts,
                 });
             }
-            ServerMessage::Notice { message } => self.say(one_line(&message, MAX_SERVER_TEXT)),
+            ServerMessage::Notice { message } => {
+                let message = one_line(&message, MAX_SERVER_TEXT);
+                // A server that ends a login says why in a notice, then
+                // closes the connection.
+                self.kept.told = Some((message.clone(), std::time::Instant::now()));
+                self.say(message);
+            }
+            ServerMessage::Restarting { seconds } => {
+                // The server closes the connection next; the session is
+                // kept and comes back by itself ([`run`]).
+                tracing::info!(seconds, "the server is restarting");
+                self.restarting = Some(seconds);
+            }
             ServerMessage::AdminChanged { admin } => {
                 self.say(if admin {
                     "You are now a server admin."
@@ -5325,7 +5984,11 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             }
             ServerMessage::PasswordChanged { device_token } => {
                 if let Some(token) = device_token {
-                    self.emit(Event::DeviceToken(token));
+                    let token = Hidden::new(token);
+                    self.kept.token = Some(token.clone());
+                    if !self.kept.session_only {
+                        self.emit(Event::DeviceToken(token));
+                    }
                 }
                 self.emit(Event::PasswordChanged);
                 self.say("Password changed. Your other devices and browsers are logged out; log in on them with the new password.");
@@ -5355,6 +6018,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             ServerMessage::Error { message } => {
                 let message = one_line(&message, MAX_SERVER_TEXT);
                 tracing::warn!("server error: {message}");
+                // If the server closes the connection next and then
+                // refuses the kept login, this is why.
+                self.kept.told = Some((capitalize_sentence(&message), std::time::Instant::now()));
                 if self.talk_to == Some(Source::Echo) && self.awaiting_floor() {
                     self.refused(message)
                 } else {

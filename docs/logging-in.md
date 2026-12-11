@@ -205,5 +205,17 @@ The app says why a session ended. A login that is no longer good (the
 password was changed, the device was logged out, the account was disabled
 or deleted) is forgotten, and you log in again with your password. If the
 server cannot be reached for now, or there have been too many attempts,
-the terminal UI and `heimdall-cli daemon` try again by themselves, waiting
+a login typed in just now fails and says why, while the terminal UI with
+a saved login and `heimdall-cli daemon` try again by themselves, waiting
 longer each time.
+
+Once you are logged in, every app keeps the session through a lost
+connection or a server restart, and logs in again by itself with the
+login it kept. If you did not tick "Stay logged in on this computer"
+(or its like in the terminal clients), nothing is saved on the computer
+and you are still not asked for the password again: the app holds a
+login for that session in memory only, never on disk. It shows in your
+devices list as this computer's name with "(until it closes)", and is
+ended on the server when you log out or quit. If the app is stopped
+without the chance to end it, that login runs out by itself like any
+other unused one, and you can end it sooner from the devices list.

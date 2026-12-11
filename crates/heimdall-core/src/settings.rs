@@ -84,8 +84,8 @@ pub const SETTINGS: &[Setting] = &[
     },
     Setting {
         name: "log",
-        about: "The diagnostic log, kept on this computer only.",
-        values: "off, normal or detailed",
+        about: "The diagnostic log, kept on this computer only. Everything is for hunting one bug: it goes back to normal when Heimdall next starts.",
+        values: "off, normal, detailed or everything",
         account: false,
     },
 ];
@@ -177,6 +177,9 @@ pub enum Ask {
     List,
     Get(String),
     Set(String, String),
+    /// `settings report FILE`: save a diagnostic report
+    /// ([`crate::report`]) to that file.
+    Report(String),
 }
 
 /// Reads what follows `settings`.
@@ -197,7 +200,14 @@ pub fn parse(args: &str) -> Result<Ask, String> {
             )),
             None => Err("Type settings set NAME VALUE.".into()),
         },
-        _ => Err("Type settings list, settings get NAME, or settings set NAME VALUE.".into()),
+        "report" if !rest.is_empty() => Ok(Ask::Report(rest.to_string())),
+        "report" => Err(
+            "Type settings report FILE, as in settings report heimdall-report.zip.".into(),
+        ),
+        _ => Err(
+            "Type settings list, settings get NAME, settings set NAME VALUE, or settings report FILE."
+                .into(),
+        ),
     }
 }
 
@@ -224,6 +234,16 @@ impl Values {
             "history-megabytes" => (self.history.total_bytes >> 20).to_string(),
             _ => self.log.name().to_string(),
         })
+    }
+
+    /// This computer's settings as name and value pairs, for a
+    /// diagnostic report: none of the account's, which are personal.
+    pub fn for_report(&self) -> Vec<(String, String)> {
+        SETTINGS
+            .iter()
+            .filter(|s| !s.account)
+            .map(|s| (s.name.to_string(), self.get(s.name).unwrap_or_default()))
+            .collect()
     }
 
     /// Every setting, one a line: its name, value, whose it is and what
@@ -311,6 +331,7 @@ impl Values {
                     "off" => Level::Off,
                     "normal" => Level::Normal,
                     "detailed" => Level::Detailed,
+                    "everything" | "trace" => Level::Everything,
                     _ => return Err(bad()),
                 };
                 self.log = level;
@@ -367,6 +388,25 @@ mod tests {
             Change::Log(Level::Detailed)
         );
         assert_eq!(v.get("log").unwrap(), "detailed");
+        assert_eq!(
+            v.set("log", "everything").unwrap(),
+            Change::Log(Level::Everything)
+        );
+        assert_eq!(
+            parse("report heimdall-report.zip"),
+            Ok(Ask::Report("heimdall-report.zip".into()))
+        );
+        assert!(parse("report").is_err());
+        // A report holds this computer's settings only.
+        v.display_name = "Kim Example".into();
+        let report = v.for_report();
+        assert!(report.iter().any(|(n, v)| n == "log" && v == "everything"));
+        assert!(!report.iter().any(|(_, v)| v.contains("Kim")), "{report:?}");
+        assert!(
+            !report
+                .iter()
+                .any(|(n, _)| n == "display-name" || n == "status-message")
+        );
     }
 
     #[test]

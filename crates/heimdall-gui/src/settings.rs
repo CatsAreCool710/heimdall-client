@@ -444,16 +444,22 @@ pub(crate) fn settings_dialog(app: &Shared) {
         "Scripts and other programs of yours can talk, send messages and follow events while you are logged in.",
     );
 
-    let level_names = ["Off", "Normal", "Detailed, for bug reports"];
+    let level_names = [
+        "Off",
+        "Normal",
+        "Detailed, for bug reports",
+        "Everything (trace), until Heimdall next starts",
+    ];
     let level_at = match logs::level() {
         logs::Level::Off => 0,
         logs::Level::Normal => 1,
         logs::Level::Detailed => 2,
+        logs::Level::Everything => 3,
     };
     let level = paged.choice(5, "Diagnostic &log", &level_names, level_at);
     paged.text(
         5,
-        "The log stays on this computer. A detailed log names your conversations, so share it only with someone you trust.",
+        "The log stays on this computer. A detailed log names your conversations, so share it only with someone you trust. Everything is for hunting one bug: it logs every step, grows fast, and goes back to Normal when Heimdall next starts. To send the logs with a bug report, use Help, Save a diagnostic report.",
     );
     paged.command(5, "Open the log &folder", app, crate::ID_LOG_FOLDER);
 
@@ -483,6 +489,7 @@ pub(crate) fn settings_dialog(app: &Shared) {
         let wanted = match level.get_selection() {
             Some(0) => logs::Level::Off,
             Some(2) => logs::Level::Detailed,
+            Some(3) => logs::Level::Everything,
             _ => logs::Level::Normal,
         };
         if wanted != logs::level() {

@@ -29,10 +29,15 @@ program keeps the login. Otherwise, or given an address, it shows the
 login screen, runs Heimdall itself and, once logged in, serves the control
 socket for other programs until it logs out.
 
-If the session ends, it says why; `account login` connects again. A saved
-login that cannot get through (the server cannot be reached, too many
-attempts) is tried again by itself, waiting longer each time; Enter on the
-address tries at once.
+If the connection drops or the server restarts, you stay logged in: it
+says "Connection lost. Reconnecting." once, the status line shows "Not
+connected, reconnecting as" your address, and it tries again by itself,
+waiting longer each time up to every 30 seconds, until it says
+"Reconnected.". A saved login that cannot get through as the program
+starts (the server cannot be reached, too many attempts) is tried in the
+same way; `account login` starts over, and F10 quits.
+
+If the session ends, it says why; `account login` connects again.
 
 ## The login screen
 

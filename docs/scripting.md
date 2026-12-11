@@ -45,6 +45,13 @@ In `Talking`, `to` is the conversation of the turn, and `scripted` says a
 program connected to the socket asked for it rather than the app. `Say`
 carries what the app announces, as it appears in the activity log.
 
+If the connection to the server drops, Heimdall sends `"Reconnecting"`
+and keeps trying by itself; a program that connects to the socket
+meanwhile is told so too. When it is back it sends `Connected` with
+`"resumed":true`, and the session carries on. Until then, `TalkStart` and
+other commands that need the server are answered with a `Say` of "Not
+connected. Reconnecting.".
+
 The commands are the ones the apps themselves send. A conversation is
 `{"kind":"channel","name":"..."}` or `{"kind":"contact","name":"..."}`:
 

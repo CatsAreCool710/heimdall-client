@@ -35,7 +35,7 @@ Settings:
 | Sounds | The sound pack (see [sounds](sounds.md)). |
 | History | Most messages and voice turns kept per conversation, and most space in all (10,000, 1,000 and 200 MB unless you change them); clear all history. |
 | Scripting | Let scripts and other programs control Heimdall (see [scripting](scripting.md)). |
-| Diagnostics | The diagnostic log (off, normal or detailed) and its folder. |
+| Diagnostics | The diagnostic log (off, normal, detailed or everything) and its folder. Everything lasts until Heimdall next starts. |
 
 The Status menu (Ctrl+1 to Ctrl+4, Ctrl+Shift+M) and the Conversations
 menu's Mute (Ctrl+Shift+U) and Mute and read aloud are shortcuts to the
@@ -59,7 +59,11 @@ Enter on one puts `settings set NAME ` on the command line.
 | `history-messages` | this computer | a number |
 | `history-turns` | this computer | a number |
 | `history-megabytes` | this computer | a number |
-| `log` | this computer | `off`, `normal` or `detailed` |
+| `log` | this computer | `off`, `normal`, `detailed` or `everything` |
+
+`log everything` lasts until Heimdall next starts; then it is `normal`
+again. `settings report FILE` saves a diagnostic report, a zip file, to
+FILE: see [troubleshooting](troubleshooting.md#a-diagnostic-report).
 
 A conversation's own switches are under its group: `channel mute`,
 `channel unmute`, `channel read on`, `off` or `default` (and the same

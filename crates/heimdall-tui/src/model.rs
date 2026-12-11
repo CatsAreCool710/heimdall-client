@@ -447,6 +447,8 @@ pub enum Action {
     /// Log out for good, as the user said yes.
     Logout,
     Log(Level),
+    /// Save a diagnostic report to this file (`settings report FILE`).
+    Report(String),
     /// The sounds command, with what followed it.
     Sounds(String),
     /// Keep this computer's settings.
@@ -497,6 +499,9 @@ pub struct Model {
     pub engine_talking: bool,
     pub talk_to: Option<Target>,
     pub connected: bool,
+    /// The connection is down and the engine is getting it back. Still
+    /// `connected`: commands go to the engine, which says so.
+    pub reconnecting: bool,
     /// Got in during this session: a later close is a disconnect, not a
     /// failed login.
     pub ever_connected: bool,
@@ -553,6 +558,7 @@ impl Model {
             engine_talking: false,
             talk_to: None,
             connected: false,
+            reconnecting: false,
             ever_connected: false,
             attached: false,
             address: String::new(),
@@ -720,6 +726,7 @@ impl Model {
                 Ok(Change::Sounds(pack)) => vec![Action::Sounds(pack)],
                 Ok(Change::Log(level)) => vec![Action::Log(level)],
             },
+            Ask::Report(file) => vec![Action::Report(file)],
         }
     }
 
@@ -752,6 +759,14 @@ impl Model {
     pub fn status_line(&self) -> String {
         let mut parts = Vec::new();
         parts.push(match (self.connected, self.attached) {
+            (_, _) if self.reconnecting => {
+                let address = if self.address.is_empty() {
+                    self.login.address.text.trim()
+                } else {
+                    &self.address
+                };
+                format!("Not connected, reconnecting as {}", printable(address))
+            }
             (true, _) => format!("Connected as {}", printable(&self.address)),
             (false, true) => "Not connected, attached to another Heimdall".to_string(),
             (false, false) => "Not connected".to_string(),
@@ -1718,8 +1733,27 @@ impl Model {
     pub fn event(&mut self, event: Event) {
         match event {
             Event::DeviceToken(_) | Event::Secured(_) | Event::Linked => {}
+            // The connection is down; the engine has said so, and gets it
+            // back by itself. The status line shows it meanwhile.
+            Event::Reconnecting => {
+                self.reconnecting = true;
+                self.talking = false;
+                self.engine_talking = false;
+            }
+            // Back: the engine has said "Reconnected."; the session
+            // carried on, so nothing is said or set up again.
+            Event::Connected {
+                admin,
+                resumed: true,
+                ..
+            } => {
+                self.reconnecting = false;
+                self.connected = true;
+                self.admin = admin;
+            }
             Event::Connected { address, admin, .. } => {
                 self.connected = true;
+                self.reconnecting = false;
                 self.ever_connected = true;
                 self.refused = false;
                 self.admin = admin;
@@ -1919,7 +1953,7 @@ impl Model {
             ),
             Event::RecoveryKey { words } => {
                 self.say("Your recovery key. Write these twelve words down and keep them private; they get your account back without another device:");
-                self.say(words.join(" "));
+                self.say(words.expose());
             }
             Event::LinkRequested if self.attached => self.say(
                 "A new device wants to be linked. Link it in the program running Heimdall, with the code the new device shows.",
@@ -2031,23 +2065,10 @@ impl Model {
         }
     }
 
-    /// The saved login is tried again by itself in `seconds`: says so, and
-    /// that Enter on the address tries it at once.
-    pub fn retrying(&mut self, seconds: u64) {
-        let text = format!(
-            "Trying the saved login again in {seconds} seconds. Press Enter on the address to try it now."
-        );
-        if self.screen == Screen::Login {
-            self.login.log_in_mode();
-            self.login.field = LoginField::Address;
-            self.login.message.push(text.clone());
-        }
-        self.say(text);
-    }
-
     fn closed(&mut self, reason: &str) {
         let was_connected = self.connected;
         self.connected = false;
+        self.reconnecting = false;
         self.talking = false;
         if self.quitting {
             return;
@@ -2174,6 +2195,7 @@ mod tests {
             admin: false,
             quic: true,
             web: true,
+            resumed: false,
         });
         m.event(lists());
         m
@@ -2674,22 +2696,28 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_login_turned_away_for_now_is_tried_again() {
-        let mut m = Model::new(false);
-        m.login.address.set("kim@example.org");
-        m.new_session(false);
-        m.event(Event::LoginRefused(Refusal::ForNow));
-        m.event(Event::Closed("too many attempts".into()));
-        assert!(!m.refused);
-        m.retrying(5);
-        assert_eq!(m.screen, Screen::Login);
-        assert!(!m.login.on_password());
+    fn a_lost_connection_shows_in_the_status_line_until_it_is_back() {
+        let mut m = connected();
+        m.event(talking(true, Some(echo())));
+        m.event(Event::Reconnecting);
         assert!(
-            m.login
-                .message
-                .iter()
-                .any(|l| l.contains("Enter on the address"))
+            m.status_line()
+                .starts_with("Not connected, reconnecting as kim@example.org")
         );
+        assert!(!m.talking);
+        // Still the session: commands go to the engine, which answers.
+        assert!(m.connected);
+        m.event(Event::Connected {
+            name: "kim".into(),
+            address: "kim@example.org".into(),
+            server: "wss://heimdall.example.org/ws".into(),
+            admin: false,
+            quic: true,
+            web: true,
+            resumed: true,
+        });
+        assert!(m.status_line().starts_with("Connected as kim@example.org"));
+        assert_eq!(m.screen, Screen::Main);
     }
 
     const LOGIN: &str = "heimdall://login?address=kim%40example.org&server=wss%3A%2F%2Fptt.example.org%2Fws&token=abc";
@@ -2771,7 +2799,7 @@ mod tests {
         type_text(&mut m, "new secret");
         let a = enter(&mut m);
         assert!(
-            matches!(&a[..], [Action::Engine(Command::ChangePassword { current, new })] if current.0 == "old secret" && new.0 == "new secret"),
+            matches!(&a[..], [Action::Engine(Command::ChangePassword { current, new })] if current == "old secret" && new == "new secret"),
             "{a:?}"
         );
         assert!(!m.hides_input());
@@ -3081,7 +3109,7 @@ mod tests {
         assert_eq!(m.prompt(), "Code, not shown: ");
         assert!(matches!(
             &m.submit("123 456")[..],
-            [Action::Engine(Command::SecondFactor(code))] if code.0 == "123 456"
+            [Action::Engine(Command::SecondFactor(code))] if code == "123 456"
         ));
         // Asked again, with why; Escape gives the login up.
         m.event(Event::SecondFactorNeeded {

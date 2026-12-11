@@ -189,11 +189,14 @@ pub(crate) struct State {
     /// Talking, as the engine last said.
     pub(crate) engine_talking: bool,
     pub(crate) connected: bool,
+    /// The connection is down and the engine is getting it back. Still
+    /// `connected`: commands go to the engine, which says so.
+    pub(crate) reconnecting: bool,
     /// Our own address, once logged in.
     pub(crate) address: String,
     pub(crate) remember: bool,
     /// A token the server gave, saved once logged in.
-    pub(crate) new_token: Option<String>,
+    pub(crate) new_token: Option<engine::Hidden>,
     /// Logged in with a saved token: forget it if it is no good any more.
     pub(crate) saved_login: Option<String>,
     /// The login was turned down for good: ask for the password next.
@@ -277,10 +280,38 @@ pub(crate) fn settings(
             Ok(Change::Log(level)) => {
                 logs::set_level(level);
                 Saved::update(|s| s.log = level.name().to_string());
-                format!("Diagnostic log {}.", level.name())
+                // The Heimdall running here, if this terminal works one.
+                send(Command::Log(level));
+                log_set(level)
             }
         },
+        Ask::Report(file) => {
+            let file = std::path::PathBuf::from(file);
+            match heimdall_core::report::write(&file, "heimdall-cli", &values.for_report()) {
+                Ok(said) => said,
+                Err(e) => format!("Could not save the diagnostic report: {e:#}."),
+            }
+        }
     }
+}
+
+/// What to say once the diagnostic log's level is set.
+pub(crate) fn log_set(level: logs::Level) -> String {
+    match level {
+        logs::Level::Everything => "Diagnostic log everything, until Heimdall next starts: then normal again. It grows fast and names your conversations, so share it only with someone you trust.".into(),
+        level => format!("Diagnostic log {}.", level.name()),
+    }
+}
+
+/// Says once, on the start after a crash, that Heimdall closed
+/// unexpectedly, and where the crash report is.
+pub(crate) fn crash_notice() -> Option<String> {
+    let file = heimdall_core::crash::unseen()?;
+    let dir = file.parent()?.display().to_string();
+    Some(format!(
+        "{} The log folder is {dir}.",
+        heimdall_core::crash::NOTICE
+    ))
 }
 
 /// `history reply N TEXT`: the message to send, answering item N of the
@@ -620,7 +651,12 @@ pub fn main() -> ExitCode {
     // First, before any other thread starts.
     heimdall_core::audio::prepare_openal(args.audio_driver.as_deref());
     let saved = Saved::load();
-    logs::init(logs::Level::from_name(&saved.log));
+    // Logging everything is for one session: normal again now.
+    logs::init(saved.log_level());
+    heimdall_core::crash::install("heimdall-cli");
+    if let Some(notice) = crash_notice() {
+        err!("{}", printable(&notice));
+    }
     for problem in sounds::restore() {
         err!("{}", printable(&problem));
     }
@@ -952,7 +988,7 @@ fn hosted(
             signup_invited = Some(s.invite.is_some());
             (
                 Secret::Signup {
-                    password: s.password,
+                    password: s.password.into(),
                     invite: s.invite,
                     note: s.note,
                 },
@@ -979,7 +1015,7 @@ fn hosted(
             }
         } else {
             match rpassword::prompt_password(format!("Password for {address}: ")) {
-                Ok(p) if !p.is_empty() => (Secret::Password(p), None),
+                Ok(p) if !p.is_empty() => (Secret::Password(p.into()), None),
                 Ok(_) => {
                     out!("No password typed. Type your address again, or press Control+D to quit.");
                     address.clear();
@@ -1014,6 +1050,7 @@ fn hosted(
             remember_as: (remember && (uses_password || from_link))
                 .then(|| format!("{} (terminal)", links::device_label())),
             key_store: links::key_store(&address),
+            keep_trying: false,
         };
         let mine = session.fetch_add(1, Ordering::SeqCst) + 1;
         // Set when this terminal leaves the session to another Heimdall:
@@ -1333,7 +1370,11 @@ fn input_loop(
         let input = if wants_words && !state.lock().attached {
             match rpassword::prompt_password("Your twelve recovery words (not shown): ") {
                 Ok(words) if !words.trim().is_empty() => Input::Engine(Command::Recover(
-                    words.split_whitespace().collect::<Vec<_>>().join(" "),
+                    words
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .into(),
                 )),
                 _ => {
                     out!("Left as it was.");
@@ -1495,14 +1536,10 @@ fn input_loop(
             Input::Log(level) => {
                 logs::set_level(level);
                 Saved::update(|s| s.log = level.name().to_string());
-                if state.lock().attached {
-                    out!(
-                        "Diagnostic log {} in this terminal only. The Heimdall running here keeps its own until it starts again, then uses this one.",
-                        level.name()
-                    );
-                } else {
-                    out!("Diagnostic log {}.", level.name());
-                }
+                // The Heimdall running here too, if this terminal works
+                // one.
+                send(&engine, Command::Log(level));
+                out!("{}", log_set(level));
             }
             Input::Logout if state.lock().attached => {
                 out!(
@@ -1611,7 +1648,7 @@ pub(crate) fn list(s: &State) {
 /// Logs in through the server's web page, approved on any device: shows
 /// the address to open and the code to type there, then waits for the
 /// approval. The token, or None after saying why not.
-fn browser_login(_line: &mut Line, server: &str, address: &str) -> Option<String> {
+fn browser_login(_line: &mut Line, server: &str, address: &str) -> Option<engine::Hidden> {
     out!("Finding the server for {address}...");
     let name = format!("{} (terminal)", links::device_label());
     let login = match heimdall_core::oauth::DeviceLogin::start(server, address, &name) {
@@ -1852,6 +1889,27 @@ pub(crate) fn on_event(
     let say = |text: String| print(printer, text);
     match event {
         Event::DeviceToken(token) => state.lock().new_token = Some(token),
+        // The connection is down; the engine has said so, and gets it
+        // back by itself. Commands still go to it: it refuses out loud
+        // what needs the server.
+        Event::Reconnecting => {
+            let mut s = state.lock();
+            s.reconnecting = true;
+            s.talking = false;
+            s.engine_talking = false;
+        }
+        // Back: the engine has said "Reconnected."; the session carried
+        // on, so there is nothing to set up or say again.
+        Event::Connected {
+            admin,
+            resumed: true,
+            ..
+        } => {
+            let mut s = state.lock();
+            s.reconnecting = false;
+            s.connected = true;
+            s.admin = admin;
+        }
         Event::Connected {
             server,
             admin,
@@ -1866,6 +1924,7 @@ pub(crate) fn on_event(
             };
             let mut s = state.lock();
             s.connected = true;
+            s.reconnecting = false;
             s.admin = admin;
             s.address = address.clone();
             let attached = s.attached;
@@ -2070,7 +2129,7 @@ pub(crate) fn on_event(
         ),
         Event::RecoveryKey { words } => {
             say("Your recovery key. Write these twelve words down and keep them private; they get your account back without another device:".into());
-            say(words.join(" "));
+            say(words.expose().to_string());
         }
         Event::LinkRequested if state.lock().attached => say(
             "A new device wants to be linked. Link it in the program running Heimdall, with the code the new device shows.".into(),
@@ -2152,7 +2211,12 @@ pub(crate) fn on_event(
         }
         Event::LoginRefused(refusal) => {
             let mut s = state.lock();
-            let saved_login = s.saved_login.take();
+            // After a lost connection too: the login kept here was ended
+            // meanwhile, such as by a changed password.
+            let saved_login = s
+                .saved_login
+                .take()
+                .or_else(|| (s.connected && !s.attached && s.remember).then(|| s.address.clone()));
             // Only a login that is no good any more is forgotten: one
             // turned down for now (too many attempts, a server error) is
             // kept for next time.
@@ -2169,6 +2233,7 @@ pub(crate) fn on_event(
             let quitting = s.quitting;
             let attached = s.attached;
             s.connected = false;
+            s.reconnecting = false;
             s.talking = false;
             s.engine_talking = false;
             drop(s);

@@ -352,7 +352,8 @@ Server: server motd says the server's message of the day again; it is said by it
 Server admins: server shows sign-ups and accounts. server signups closed, approval or open. server approve NAME, reject NAME, disable NAME, enable NAME. server announce TEXT tells everyone. server motd TEXT sets the message of the day; server motd off clears it.
 Settings: settings list shows every setting, its value and what it does. settings get NAME; settings set NAME VALUE, as in settings set display-name Sam Jones or settings set say-listeners off.
 Sounds: sounds lists the sound packs. sounds NAME uses one; sounds built-in goes back to the built-in sounds. sounds new NAME makes a pack from the built-in sounds, to change. sounds play plays them all.
-Other: log off, normal or detailed. quit, or F10.";
+  settings report FILE saves a diagnostic report to that file, to attach to a bug report: the version, this computer's settings and the last two log files. Nothing is sent anywhere.
+Other: log off, normal, detailed or everything; everything is for hunting one bug, and goes back to normal when Heimdall next starts. quit, or F10.";
 
 /// The help, with the admin commands only for those who may use them: the
 /// server's for its admins, channels' for admins of at least one.
@@ -532,7 +533,7 @@ fn command(group: &str, word: &str, rest: &str, ctx: &Context) -> Input {
             }
         }
         "recover" if !rest.is_empty() => Input::Engine(Command::Recover(
-            rest.split_whitespace().collect::<Vec<_>>().join(" "),
+            rest.split_whitespace().collect::<Vec<_>>().join(" ").into(),
         )),
         "recover" => need("your twelve recovery words"),
         "recovery" => Input::Confirm(
@@ -610,7 +611,8 @@ fn command(group: &str, word: &str, rest: &str, ctx: &Context) -> Input {
                 "off" => Input::Log(Level::Off),
                 "normal" => Input::Log(Level::Normal),
                 "detailed" => Input::Log(Level::Detailed),
-                _ => need("off, normal or detailed"),
+                "everything" | "trace" => Input::Log(Level::Everything),
+                _ => need("off, normal, detailed or everything"),
             }
         }
         _ => Input::Say(format!("No command {word}. Type help for the list.")),
@@ -1521,7 +1523,7 @@ mod tests {
         ));
         assert!(matches!(
             run("account recover  one two\tthree", None),
-            Input::Engine(Command::Recover(w)) if w == "one two three"
+            Input::Engine(Command::Recover(w)) if w.expose() == "one two three"
         ));
         assert!(matches!(
             run("account startover", None),
@@ -1593,7 +1595,7 @@ mod tests {
         );
         assert!(matches!(
             parse("account code 123 456"),
-            Input::Engine(Command::SecondFactor(c)) if c.0 == "123456"
+            Input::Engine(Command::SecondFactor(c)) if c.expose() == "123456"
         ));
         assert!(matches!(parse("account code"), Input::Say(_)));
         let invite = |line: &str| match parse(line) {

@@ -12,24 +12,78 @@ folder of its data folder:
 | A portable copy | `data\logs` beside the program |
 
 The files are named `heimdall.` followed by the date and `.log`. The log
-never holds keys, passwords, audio or what was said. At the detailed level
-it does name conversations and contacts, so it stays on your computer
-unless you send it to someone; read it before you do.
+never holds keys, passwords, login links, recovery words, audio or what
+was said or written, at any level. From the detailed level up it does
+name conversations and contacts, so it stays on your computer unless you
+send it to someone; read it before you do. Nothing is ever sent anywhere
+by itself.
 
-There are three levels:
+There are four levels:
 
 | Level | What it holds |
 |-------|---------------|
 | Off | Nothing. |
 | Normal (the default) | Connections, problems and warnings. |
 | Detailed | Also every talk turn, room and key change: for bug reports. |
+| Everything | Also every message to and from the server by kind, every command, and each step of connecting and encrypting. It grows fast. |
 
-- In the terminal clients, `log off`, `log normal` or `log detailed`
-  changes it at once, and it is kept for next time.
-- In the desktop app it is in the settings (see the settings guide, to
-  come).
+- In the desktop app: File, Settings, Diagnostics.
+- In the terminal clients, `log off`, `log normal`, `log detailed` or
+  `log everything` (or `settings set log ...`) changes it at once, also
+  in a Heimdall running in the background.
+- Off, normal and detailed are kept for next time. Everything lasts until
+  Heimdall next starts, then it is normal again, so it is not left on by
+  mistake.
 - The `HEIMDALL_LOG` environment variable, a filter such as `debug`, wins
-  over both, for that run.
+  over all of these, for that run.
+
+Lines that belong together carry the same short random id: `conn` for a
+connection, `room` for a conversation's room, `turn` for a talk turn. To
+follow one turn through the log, search for its id.
+
+### A diagnostic report
+
+A diagnostic report is a zip file to send with a bug report. It holds:
+
+- `report.txt`: the app's version, the system (Windows or Linux, and the
+  processor type), the log level, and this computer's settings (such as
+  speech, sounds, history limits and, in the desktop app, the talk key
+  and whether it is connected). It does not hold your address, server,
+  display name, status, contacts or channels;
+- the last two log files;
+- the newest crash report, if there is one.
+
+It never holds keys, passwords, logins, history or audio. The log files
+in it do name conversations and contacts if the level was detailed or
+everything, so read them before sending. Heimdall only writes the file
+where you say; sending it is up to you.
+
+- Desktop app: Help, Save a diagnostic report..., then choose where to
+  save it. The app says where it was saved.
+- Terminal clients: `settings report FILE`, as in
+  `settings report ~/heimdall-report.zip`.
+
+To catch a problem that can be made to happen again: set the log to
+everything, make it happen, then save a report.
+
+### "Heimdall closed unexpectedly last time"
+
+If the program stopped because of a fault in it, it wrote a crash report
+first: a file named `crash-` followed by the date and time and `.txt`,
+in the log folder. It holds the version, what went wrong, where in the
+program, and the path the program took there; nothing of yours. The ten
+newest are kept.
+
+The next time it starts, Heimdall says so once. The desktop app shows a
+dialog with the text, an "Open the log folder" button and Close; the
+terminal clients print a line with the folder. Please send the crash
+file, or a diagnostic report, which includes it, with a bug report.
+
+If only the part of Heimdall that talks to the server stops, the app
+stays open, says "Heimdall's connection to the server stopped
+unexpectedly. A crash report is in the log folder. Reconnecting.", and
+connects again. If it happens three times within two minutes,
+the session ends and says why.
 
 `heimdall-cli daemon` also prints what happens; under systemd, follow it
 with `journalctl --user -u heimdall -f`.
@@ -63,6 +117,27 @@ The log says which it connected over. QUIC needs UDP to get through to the
 server's QUIC port (7373 by default); a firewall on your network, or the
 server's, may block it. The WebSocket works without it; only lost audio is
 handled less well.
+
+### "Connection lost. Reconnecting."
+
+The connection to the server dropped, or the server is restarting. You
+stay logged in and the window stays as it was. Heimdall says this once,
+with a sound, and shows "not connected, reconnecting" in the title or
+status line. It tries again after 1 second, then 2, 4 and so on up to
+every 30 seconds, for as long as it runs. When the server said it is
+restarting, it waits as long as the server said first. Once back it says
+"Reconnected.", and you are in your channels again.
+
+While it is down, talking and anything else that needs the server is
+turned down with "Not connected. Reconnecting.". A message written
+meanwhile is not sent later: write it again once reconnected.
+
+It can take up to 20 seconds to notice a connection that died without a
+word, such as a cable pulled out.
+
+It does not try again when the server refuses the login (see the next
+section), or speaks a different protocol version: then the session ends
+and says why.
 
 ### The session ends and the app says the login is no longer good
 
@@ -155,6 +230,15 @@ The desktop app speaks through your screen reader with
 you built has them in `target\release`.
 
 ## Files from an earlier version
+
+When an update changes the layout of the history file, Heimdall first
+keeps a copy of it beside it, in the `keys` folder of the data folder,
+named like the history file (your address, then `.db.history`) with
+`.before-` and a number at the end. Only
+the newest copy is kept. It is encrypted like the history itself. If the
+update goes wrong, close Heimdall, put the copy in the place of the
+history file (remove the ending), and start the version you had before.
+Logging out deletes the copies with the history.
 
 The key and history files are encrypted with SQLCipher. Files made by an
 earlier version from before that cannot be opened: delete the

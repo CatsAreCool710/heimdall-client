@@ -28,6 +28,7 @@ use oauth2::{
 use serde::Deserialize;
 
 use crate::engine::{self, Event};
+use crate::secret::Hidden;
 
 /// Said when a server has no web pages to log in on.
 pub const NO_WEB_LOGIN: &str =
@@ -275,7 +276,7 @@ impl BrowserLogin {
     /// Waits for the browser to come back from the server's page, for up to
     /// `wait` or until `cancel` is set, and trades what it brings for a
     /// login token.
-    pub fn finish(self, cancel: &AtomicBool, wait: Duration) -> anyhow::Result<String> {
+    pub fn finish(self, cancel: &AtomicBool, wait: Duration) -> anyhow::Result<Hidden> {
         let started = Instant::now();
         let code = loop {
             if cancel.load(Ordering::Relaxed) {
@@ -322,7 +323,7 @@ impl BrowserLogin {
                     .request_async(&send),
             )
             .map_err(|e| anyhow::anyhow!("the server did not log the app in: {e}"))?;
-        Ok(token.access_token().secret().clone())
+        Ok(Hidden::new(token.access_token().secret().clone()))
     }
 }
 
@@ -389,7 +390,7 @@ impl DeviceLogin {
     /// Asks the server now and then, as often as it allows, until the code
     /// is approved (a login token), turned down, expires, or `cancel` is
     /// set.
-    pub fn finish(self, cancel: &AtomicBool) -> anyhow::Result<String> {
+    pub fn finish(self, cancel: &AtomicBool) -> anyhow::Result<Hidden> {
         let Registration { runtime, http, .. } = self.registration;
         let send = |request: oauth2::HttpRequest| send(&http, request);
         let token = runtime.block_on(async {
@@ -413,7 +414,7 @@ impl DeviceLogin {
                 _ = cancelled(cancel) => Err(anyhow::anyhow!("Login cancelled")),
             }
         })?;
-        Ok(token.access_token().secret().clone())
+        Ok(Hidden::new(token.access_token().secret().clone()))
     }
 }
 

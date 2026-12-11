@@ -498,6 +498,7 @@ mod tests {
             admin: false,
             quic: true,
             web: true,
+            resumed: false,
         });
         m.event(Event::Lists {
             channels: vec![ChannelInfo {
@@ -576,6 +577,7 @@ mod tests {
             admin: false,
             quic: true,
             web: true,
+            resumed: false,
         });
         m.submit("account password");
         m.paste("old");

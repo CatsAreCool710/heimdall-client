@@ -312,9 +312,99 @@ pub fn path_for(key_store: &Path) -> PathBuf {
     key_store.with_file_name(name)
 }
 
-/// Deletes a device's history file, as logging out for good does.
+/// The copy of the history at `path` made before the migration numbered
+/// `first` changed its layout: `kim.db.history.before-0007`.
+pub fn copy_path(path: &Path, first: i64) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".before-{first:04}"));
+    path.with_file_name(name)
+}
+
+/// The copies of the history at `path` made before updates, oldest first.
+pub fn copies(path: &Path) -> Vec<PathBuf> {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    let start = format!("{name}.before-");
+    let mut copies: Vec<PathBuf> = path
+        .parent()
+        .and_then(|dir| std::fs::read_dir(dir).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|file| {
+            file.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix(&start))
+                .is_some_and(|number| {
+                    !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+                })
+        })
+        .collect();
+    copies.sort();
+    copies
+}
+
+/// Before an update of Heimdall changes the history's layout, the file
+/// is copied beside itself ([`copy_path`]), sealed as it is, so a failed
+/// update loses nothing. Only the newest copy is kept: a history can be
+/// large. A new history has nothing to copy.
+fn copy_before_migrating(conn: &mut SqliteConnection, path: &Path) -> anyhow::Result<()> {
+    let has_table: i64 = block(
+        sqlx::query_scalar(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
+        )
+        .fetch_one(&mut *conn),
+    )?;
+    if has_table == 0 {
+        return Ok(());
+    }
+    let applied: Vec<i64> = block(
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&mut *conn),
+    )?;
+    let first = MIGRATOR
+        .iter()
+        .map(|m| m.version)
+        .filter(|version| !applied.contains(version))
+        .min();
+    let (Some(first), false) = (first, applied.is_empty()) else {
+        return Ok(());
+    };
+    let copy = copy_path(path, first);
+    // One left by an update that did not finish is replaced.
+    match std::fs::remove_file(&copy) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("replacing {}", copy.display()));
+        }
+        _ => {}
+    }
+    block(
+        sqlx::query("VACUUM INTO ?")
+            .bind(copy.to_string_lossy().to_string())
+            .execute(&mut *conn),
+    )
+    .with_context(|| {
+        format!(
+            "Could not copy this device's history to {} before updating it",
+            copy.display()
+        )
+    })?;
+    tracing::info!("copied the history before updating its layout");
+    for old in copies(path).into_iter().filter(|old| *old != copy) {
+        let _ = std::fs::remove_file(old);
+    }
+    Ok(())
+}
+
+/// Deletes a device's history file, as logging out for good does, and
+/// the copy made before an update.
 pub fn destroy(key_store: &Path) -> anyhow::Result<()> {
     let path = path_for(key_store);
+    for copy in copies(&path) {
+        std::fs::remove_file(&copy).with_context(|| format!("deleting {}", copy.display()))?;
+    }
     for end in ["", "-wal", "-shm"] {
         let mut file = path.clone().into_os_string();
         file.push(end);
@@ -395,6 +485,7 @@ impl History {
     ) -> anyhow::Result<History> {
         {
             let key = Zeroizing::new(key);
+            let file = path.clone();
             let mut options = match path {
                 Some(path) => SqliteConnectOptions::new()
                     .filename(path)
@@ -420,6 +511,9 @@ impl History {
             )?;
             // Blocking in place: its future trips the compiler's check that
             // ours is `Send`.
+            if let Some(file) = &file {
+                copy_before_migrating(&mut conn, file)?;
+            }
             block(MIGRATOR.run(&mut conn))?;
             block(
                 sqlx::query("DELETE FROM removed WHERE at < ?")
@@ -1109,6 +1203,74 @@ mod tests {
 
     async fn open() -> History {
         History::open(None, [7; 32], None).await.unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_copy_is_kept_before_an_update_changes_the_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("kim.db");
+        let path = path_for(&store);
+        // Encrypted as the app's is, where the build can.
+        let file_key = heimdall_e2ee::cipher_available().await.then_some([9u8; 32]);
+        let open = || History::open(Some(path.clone()), [7; 32], file_key.as_ref());
+
+        // A new history, and one that is up to date: nothing to copy.
+        let mut h = open().await.unwrap();
+        h.keep_sent("room-a", &[1; 32], "uid-1").unwrap();
+        h.close().await.unwrap();
+        open().await.unwrap().close().await.unwrap();
+        assert_eq!(copies(&path), Vec::<PathBuf>::new());
+
+        // As an older Heimdall left it: the last migration not run yet.
+        let last = MIGRATOR.iter().map(|m| m.version).max().unwrap();
+        let mut h = open().await.unwrap();
+        block(
+            sqlx::query("DELETE FROM _sqlx_migrations WHERE version = ?")
+                .bind(last)
+                .execute(&mut h.conn),
+        )
+        .unwrap();
+        h.close().await.unwrap();
+        // An older copy, which the new one replaces.
+        let older = copy_path(&path, 1);
+        std::fs::write(&older, "older").unwrap();
+
+        // Running that migration again fails or not, depending on what it
+        // does; the copy is made before either way.
+        let _ = open().await;
+        let copy = copy_path(&path, last);
+        assert!(copy.ends_with(format!("kim.db.history.before-{last:04}")));
+        assert_eq!(copies(&path), vec![copy.clone()]);
+
+        // The copy opens with the same keys and holds what was there.
+        std::fs::remove_file(&path).ok();
+        for end in ["-wal", "-shm"] {
+            let mut side = path.clone().into_os_string();
+            side.push(end);
+            std::fs::remove_file(side).ok();
+        }
+        std::fs::rename(&copy, &path).unwrap();
+        let mut conn = {
+            let mut options = SqliteConnectOptions::new().filename(&path);
+            if let Some(file_key) = &file_key {
+                options = options.pragma("key", heimdall_e2ee::cipher_pragma(file_key).to_string());
+            }
+            options.connect().await.unwrap()
+        };
+        let applied: Vec<i64> = block(
+            sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(&mut conn),
+        )
+        .unwrap();
+        assert!(!applied.contains(&last), "{applied:?}");
+        assert!(!applied.is_empty());
+        drop(conn);
+
+        // Logging out for good deletes the copies with the history.
+        std::fs::write(copy_path(&path, 3), "a copy").unwrap();
+        destroy(&store).unwrap();
+        assert_eq!(copies(&path), Vec::<PathBuf>::new());
+        assert!(!path.exists());
     }
 
     #[tokio::test(flavor = "multi_thread")]

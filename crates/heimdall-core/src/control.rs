@@ -102,6 +102,7 @@ pub fn allowed(command: &Command) -> bool {
             | Command::SetDisplayName(_)
             | Command::WhoCanHear(_)
             | Command::SayListeners(_)
+            | Command::Log(_)
             | Command::SetMuted(..)
             | Command::SetReadAloud(..)
             | Command::SafetyWords(_)
@@ -337,6 +338,9 @@ async fn listen() -> io::Result<(Listener, Claim)> {
     }
 }
 
+/// Where the state keeps that the connection is down.
+const RECONNECTING: &str = "0a reconnecting";
+
 /// Where [`Hub::tell`] keeps what it said.
 const TOLD: &str = "9 told";
 
@@ -352,7 +356,13 @@ impl State {
         let kind = match event {
             Event::Connected { .. } => {
                 self.latest.remove(TOLD);
+                self.latest.remove(RECONNECTING);
                 "0 connected"
+            }
+            // Until it is back: a program connecting meanwhile is told.
+            Event::Reconnecting => {
+                self.latest.remove("6 talking");
+                RECONNECTING
             }
             Event::OwnStatus(_) => "1 status",
             Event::OwnProfile { .. } => "1 profile",
@@ -666,7 +676,10 @@ async fn client(
                         commands(Command::Scripted(Box::new(command)));
                     }
                     Ok(command) => {
-                        tracing::debug!("control: refused {command:?}");
+                        tracing::debug!(
+                            "control: refused {}",
+                            crate::engine::kind(&command)
+                        );
                         // Told to this client only.
                         let no = Event::Say(ONLY_WHERE_RUNNING.into());
                         write_event(&mut write, &no).await?;
@@ -948,7 +961,7 @@ mod tests {
         hub.publish(&talking(false));
         hub.publish(&Event::DeviceToken("secret".into()));
         hub.publish(&Event::RecoveryKey {
-            words: vec!["secret".into()],
+            words: "secret".into(),
         });
         let (events_tx, events_rx) = std::sync::mpsc::channel();
         let remote = connect(move |e| drop(events_tx.send(e))).unwrap();
@@ -1101,7 +1114,15 @@ mod tests {
             admin: false,
             quic: false,
             web: true,
+            resumed: false,
         };
+        hub.publish(&connected);
+        assert_eq!(kept(), vec![connected.clone()]);
+        // While the connection is down, a program connecting is told;
+        // once it is back, no longer.
+        hub.publish(&talking(true));
+        hub.publish(&Event::Reconnecting);
+        assert_eq!(kept(), vec![connected.clone(), Event::Reconnecting]);
         hub.publish(&connected);
         assert_eq!(kept(), vec![connected]);
     }

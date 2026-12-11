@@ -52,10 +52,16 @@ impl Saved {
         crate::settings::Values {
             say_listeners: self.say_listeners,
             history: self.history,
-            log: crate::logs::Level::from_name(&self.log),
+            log: self.log_level(),
             sounds: crate::sounds::current(),
             ..crate::settings::Values::default()
         }
+    }
+
+    /// The diagnostic log's level to start with. The level for
+    /// everything is for one session: after it, normal again.
+    pub fn log_level(&self) -> crate::logs::Level {
+        crate::logs::Level::from_name(&self.log).at_start()
     }
 
     /// Keeps this computer's settings from `values`.

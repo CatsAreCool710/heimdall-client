@@ -7,11 +7,14 @@
 pub mod audio;
 pub mod commands;
 pub mod control;
+pub mod crash;
 pub mod engine;
 pub mod history;
 pub mod links;
 pub mod logs;
 pub mod oauth;
+pub mod report;
+pub mod secret;
 pub mod settings;
 pub mod sounds;
 pub mod terminal;

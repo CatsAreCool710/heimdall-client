@@ -64,14 +64,12 @@ enum Msg {
     /// An event from the engine, or the program running it, tagged with
     /// the session it belongs to. Boxed: an event is far bigger than a key.
     Engine(u64, Box<Event>),
-    /// Time to try the saved login again, for the session that ended.
-    Retry(u64),
     /// Logging in through the web page, for the try numbered: where to
     /// approve it and the code to type there (address, code, minutes), or
     /// why not.
     Browser(u64, Result<(String, String, u64), String>),
     /// The address and the login token the approval brought, or why not.
-    BrowserToken(u64, Result<(String, String), String>),
+    BrowserToken(u64, Result<(String, heimdall_core::engine::Hidden), String>),
 }
 
 /// How a login is made, besides the address and the secret.
@@ -84,7 +82,7 @@ struct How {
     like_password: bool,
     /// A token from the web page: kept like a device token once in, when
     /// remembering.
-    new_token: Option<String>,
+    new_token: Option<heimdall_core::engine::Hidden>,
     /// Given back on leaving: not remembered.
     temporary: bool,
 }
@@ -111,7 +109,7 @@ struct Hosted {
     /// The address typed: what is kept goes under it.
     typed: String,
     /// A token the server gave, saved once logged in.
-    new_token: Option<String>,
+    new_token: Option<heimdall_core::engine::Hidden>,
     /// Logged in with a saved token (or kept one on getting in): forget it
     /// if it is no good any more, else try it again if the session ends.
     saved_login: Option<String>,
@@ -130,10 +128,6 @@ enum Link {
     Attached(Remote),
 }
 
-/// The first wait before trying a saved login again, and the longest.
-const RETRY_FIRST: Duration = Duration::from_secs(5);
-const RETRY_MOST: Duration = Duration::from_secs(60);
-
 struct App {
     args: Args,
     model: Model,
@@ -146,10 +140,6 @@ struct App {
     hub: Hub,
     /// Where commands from the control socket go: the engine running now.
     engine: Arc<Mutex<Option<CommandSender>>>,
-    /// How long until the saved login is tried again, next time, and for
-    /// which address.
-    retry: Duration,
-    retry_address: Option<String>,
     /// Logging in through the web page: which try is current, and what
     /// gives the one waiting for approval up.
     browser_try: u64,
@@ -161,8 +151,20 @@ pub fn main() -> ExitCode {
     let args = Args::parse();
     // First, before any thread starts.
     heimdall_core::audio::prepare_openal(args.audio_driver.as_deref());
-    logs::init(logs::Level::from_name(&Saved::load().log));
-    let problems = sounds::restore();
+    // Logging everything is for one session: normal again now.
+    logs::init(Saved::load().log_level());
+    heimdall_core::crash::install("heimdall-tui");
+    let mut problems = sounds::restore();
+    // Said once, on the start after a crash.
+    if let Some(file) = heimdall_core::crash::unseen()
+        && let Some(dir) = file.parent()
+    {
+        problems.push(format!(
+            "{} The log folder is {}.",
+            heimdall_core::crash::NOTICE,
+            dir.display()
+        ));
+    }
 
     let mut terminal = match ratatui::try_init() {
         Ok(t) => t,
@@ -205,8 +207,6 @@ pub fn main() -> ExitCode {
         tx,
         hub: Hub::new(),
         engine: Arc::default(),
-        retry: RETRY_FIRST,
-        retry_address: None,
         browser_try: 0,
         browser: None,
         done: false,
@@ -305,7 +305,7 @@ impl App {
         self.model.screen = Screen::Login;
     }
 
-    fn saved_token(&self, address: &str) -> Option<String> {
+    fn saved_token(&self, address: &str) -> Option<heimdall_core::engine::Hidden> {
         (self.remember() && !self.model.refused)
             .then(|| links::saved_token(address))
             .flatten()
@@ -350,6 +350,11 @@ impl App {
             remember_as: (self.remember() && uses_password)
                 .then(|| format!("{} (terminal)", links::device_label())),
             key_store: links::key_store(address),
+            // A login kept from before is tried until it gets through: a
+            // server that cannot be reached, or that says to wait, is
+            // the engine's to try again. One typed in just now fails
+            // with the reason, for the login screen to show.
+            keep_trying: saved_login.is_some() && how.new_token.is_none(),
         };
         self.session += 1;
         let (tx, session) = (self.tx.clone(), self.session);
@@ -417,12 +422,6 @@ impl App {
                 }
                 Vec::new()
             }
-            Msg::Retry(session) => {
-                if session == self.session {
-                    self.retry_now();
-                }
-                Vec::new()
-            }
             Msg::Browser(n, result) => {
                 // Not if the user has gone on to something else meanwhile.
                 if n == self.browser_try && self.model.login.mode == LoginMode::Browser {
@@ -468,7 +467,6 @@ impl App {
 
     fn engine_event(&mut self, event: Event) {
         let remember = self.remember();
-        let mut retry = false;
         if let Link::Hosted(hosted) = &mut self.link {
             match &event {
                 Event::DeviceToken(token) => hosted.new_token = Some(token.clone()),
@@ -502,7 +500,6 @@ impl App {
                         saved.address = address.clone();
                         saved.servers.insert(address.to_lowercase(), server.clone());
                     });
-                    self.retry = RETRY_FIRST;
                 }
                 Event::LoginRefused(refusal) => {
                     hosted.refusal = Some(*refusal);
@@ -513,15 +510,7 @@ impl App {
                         links::forget_token(&address);
                     }
                 }
-                Event::Closed(_) => {
-                    hosted.closed = true;
-                    retry = hosted.saved_login.is_some()
-                        && hosted.refusal.is_none_or(|r| r == Refusal::ForNow)
-                        && !self.model.quitting;
-                    if retry {
-                        self.retry_address = Some(hosted.typed.clone());
-                    }
-                }
+                Event::Closed(_) => hosted.closed = true,
                 _ => {}
             }
             self.hub.publish(&event);
@@ -534,9 +523,6 @@ impl App {
         // The channel from a link pasted before logging in.
         if connected && let Some(link) = self.model.login.join_after.take() {
             self.send(Command::JoinLink(link));
-        }
-        if retry {
-            self.schedule_retry();
         }
     }
 
@@ -563,35 +549,6 @@ impl App {
         }
     }
 
-    /// Tries the saved login again after a while, and longer each time.
-    fn schedule_retry(&mut self) {
-        let wait = self.retry;
-        self.retry = (self.retry * 2).min(RETRY_MOST);
-        self.model.retrying(wait.as_secs());
-        let (tx, session) = (self.tx.clone(), self.session);
-        std::thread::spawn(move || {
-            std::thread::sleep(wait);
-            let _ = tx.send(Msg::Retry(session));
-        });
-    }
-
-    /// The time to try the saved login again has come: unless the user
-    /// has started on something else meanwhile.
-    fn retry_now(&mut self) {
-        let Some(address) = self.retry_address.take() else {
-            return;
-        };
-        let busy = self.model.connected
-            || self.model.quitting
-            || !matches!(self.link, Link::Hosted(_))
-            || (self.model.screen == Screen::Login
-                && (!self.model.login.password.text.is_empty()
-                    || self.model.login.address.text.trim() != address));
-        if !busy {
-            self.login_or_form(&address);
-        }
-    }
-
     fn act(&mut self, action: Action) {
         match action {
             Action::Engine(command) => self.send(command),
@@ -610,7 +567,12 @@ impl App {
             Action::Login {
                 address,
                 password: Some(password),
-            } => self.start_engine(&address, Secret::Password(password), None, How::default()),
+            } => self.start_engine(
+                &address,
+                Secret::Password(password.into()),
+                None,
+                How::default(),
+            ),
             Action::LoginLink(link) => self.start_engine(
                 &link.address,
                 Secret::Token(link.token),
@@ -630,7 +592,7 @@ impl App {
             } => self.start_engine(
                 &address,
                 Secret::Signup {
-                    password,
+                    password: password.into(),
                     invite,
                     note,
                 },
@@ -721,14 +683,24 @@ impl App {
                 logs::set_level(level);
                 self.model.settings.log = level;
                 Saved::update(|s| s.log = level.name().to_string());
-                if matches!(self.link, Link::Attached(_)) {
-                    self.model.say(format!(
-                        "Diagnostic log {} in this program only. The Heimdall running here keeps its own until it starts again, then uses this one.",
-                        level.name()
-                    ));
-                } else {
-                    self.model.say(format!("Diagnostic log {}.", level.name()));
-                }
+                // The Heimdall running here too, if this program works
+                // one.
+                self.send(Command::Log(level));
+                self.model.say(match level {
+                    logs::Level::Everything => "Diagnostic log everything, until Heimdall next starts: then normal again. It grows fast and names your conversations, so share it only with someone you trust.".to_string(),
+                    level => format!("Diagnostic log {}.", level.name()),
+                });
+            }
+            Action::Report(file) => {
+                let said = match heimdall_core::report::write(
+                    std::path::Path::new(&file),
+                    "heimdall-tui",
+                    &self.model.settings.for_report(),
+                ) {
+                    Ok(said) => said,
+                    Err(e) => format!("Could not save the diagnostic report: {e:#}."),
+                };
+                self.model.say(said);
             }
             Action::Sounds(arg) => {
                 let said = sounds::command(&arg);

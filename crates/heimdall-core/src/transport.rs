@@ -30,9 +30,13 @@ use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
 const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// How long QUIC gets to answer before the WebSocket is used instead.
 const QUIC_WAIT: Duration = Duration::from_secs(3);
-/// Keep-alives keep NAT mappings open and notice a dead link.
-const KEEP_ALIVE: Duration = Duration::from_secs(15);
-const IDLE: Duration = Duration::from_secs(60);
+/// Keep-alives keep NAT mappings open and notice a dead link: a server
+/// that vanished without closing the connection (a crash, a cable) sends
+/// nothing, and silence for [`IDLE`] is the only sign. Short, so that
+/// the app says the connection is lost, and starts coming back, within
+/// seconds and not a minute.
+const KEEP_ALIVE: Duration = Duration::from_secs(5);
+const IDLE: Duration = Duration::from_secs(20);
 /// A stream message waits this long after the last datagram, so the end of
 /// a turn cannot overtake the turn's last audio.
 const AFTER_AUDIO: Duration = Duration::from_millis(60);

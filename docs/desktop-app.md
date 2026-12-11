@@ -69,6 +69,18 @@ Once logged in, the window has, from top to bottom:
 5. **The status bar**, in two parts: on the left who you are logged in as
    and your status; on the right who you are talking to while you talk.
 
+The window's title is "Heimdall -" and your address.
+
+If the connection drops or the server restarts, the window stays as it
+is. Heimdall says "Connection lost. Reconnecting." once, with a sound;
+the title becomes "Heimdall - your address (not connected,
+reconnecting)" and the status bar "Not connected. Reconnecting as" your
+address. It keeps trying by itself. When it is back it says
+"Reconnected.", the title and status bar go back, and the focus stays
+where it was. Meanwhile the talk key and anything else that needs the
+server say "Not connected. Reconnecting.". See
+[troubleshooting](troubleshooting.md#connection-lost-reconnecting).
+
 Tab goes through them in that order: conversations, history, buttons,
 activity. Alt+V goes to the conversations, Alt+Y to the history and
 Alt+A to the activity log.
@@ -309,6 +321,13 @@ conversation.
 |------|----------|--------------|
 | Keys | F1 | Lists the keys in a message box. |
 | Message of the day | | Says the server's message of the day again, and writes it in the activity log. |
+| Save a diagnostic report... | | Asks where to save a zip file with the version, the system, this computer's settings and the last two log files, to send with a bug report. Nothing is sent. See [troubleshooting](troubleshooting.md#a-diagnostic-report). |
+| Open the log folder | | Opens the folder with the diagnostic logs and crash reports. |
+
+If Heimdall closed unexpectedly the last time, a dialog says so once
+when it starts: "Heimdall closed unexpectedly last time. A crash report
+is in the log folder." It has two buttons, "Open the log folder"
+(Alt+O) and Close, which Enter and Escape press.
 
 ## The Account dialog
 
@@ -360,7 +379,7 @@ the Account dialog.
 | Sounds | The sound pack. See [sounds](sounds.md). |
 | History | Most messages per conversation (10,000 at first), most voice turns per conversation (1,000), most space in all (200 megabytes); Clear all history. |
 | Scripting | "Let scripts and other programs control Heimdall". See [scripting](scripting.md). |
-| Diagnostics | The diagnostic log: off, normal, or detailed; Open the log folder. |
+| Diagnostics | The diagnostic log: off, normal, detailed, or "Everything (trace), until Heimdall next starts"; Open the log folder. |
 
 **Talk key** asks you to press the key you want. Keys that a screen
 reader or moving around needs are turned down, with the reason: Insert,

@@ -334,10 +334,9 @@ pub(crate) fn one_shot(args: &Args) -> ExitCode {
         }
         Input::Log(level) => {
             Saved::update(|s| s.log = level.name().to_string());
-            out!(
-                "Diagnostic log {} from the next start of Heimdall.",
-                level.name()
-            );
+            // The Heimdall running here sets it at once.
+            remote.send(Command::Log(level));
+            out!("{}", crate::app::log_set(level));
         }
         Input::Login | Input::Logout => fail(
             &mut code,
@@ -381,12 +380,9 @@ pub(crate) fn one_shot(args: &Args) -> ExitCode {
 enum Note {
     Closed {
         refusal: Option<Refusal>,
-        got_in: bool,
     },
     /// The engine's thread ended without saying the session closed.
-    Gone {
-        got_in: bool,
-    },
+    Gone,
     Stop,
 }
 
@@ -395,16 +391,13 @@ enum Note {
 struct Watch {
     notes: mpsc::Sender<Note>,
     refusal: Option<Refusal>,
-    got_in: bool,
     told: bool,
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
         if !self.told {
-            let _ = self.notes.send(Note::Gone {
-                got_in: self.got_in,
-            });
+            let _ = self.notes.send(Note::Gone);
         }
     }
 }
@@ -422,7 +415,15 @@ fn give_up(hub: &Hub, text: &str) -> ExitCode {
 }
 
 /// Runs Heimdall in the background with the saved login, serving the
-/// control socket, until stopped. Logs in again if the connection ends.
+/// control socket, until stopped.
+///
+/// A connection that is lost, a server that restarts, and a first
+/// connection that fails are the engine's to get back
+/// ([`heimdall_core::engine::run`]): it keeps trying for as long as this
+/// runs. Only a session the engine itself gives up on comes back here:
+/// a login the server refuses stops Heimdall with [`GIVE_UP`], so systemd
+/// does not start it again and again; anything else is started anew
+/// after a pause.
 pub(crate) fn daemon(args: &Args) -> ExitCode {
     let sender: Arc<Mutex<Option<CommandSender>>> = Arc::default();
     let hub = {
@@ -469,7 +470,7 @@ pub(crate) fn daemon(args: &Args) -> ExitCode {
         Some(token) => Secret::Token(token),
         None if std::io::stdin().is_terminal() => {
             match rpassword::prompt_password(format!("Password for {address}: ")) {
-                Ok(p) if !p.is_empty() => Secret::Password(p),
+                Ok(p) if !p.is_empty() => Secret::Password(p.into()),
                 _ => return ExitCode::from(GIVE_UP),
             }
         }
@@ -483,7 +484,9 @@ pub(crate) fn daemon(args: &Args) -> ExitCode {
         }
     };
 
-    let mut delay = Duration::from_secs(5);
+    // Between sessions the engine gave up on, which is rare: it keeps a
+    // lost connection itself.
+    let delay = Duration::from_secs(30);
     loop {
         let uses_password = matches!(secret, Secret::Password(_));
         let server = args
@@ -497,6 +500,8 @@ pub(crate) fn daemon(args: &Args) -> ExitCode {
             secret: secret.clone(),
             remember_as: uses_password.then(|| format!("{} (background)", links::device_label())),
             key_store: links::key_store(&address),
+            // It may start before the network is up, and runs unattended.
+            keep_trying: true,
         };
         out!("Connecting as {address}...");
         let handle = {
@@ -505,15 +510,16 @@ pub(crate) fn daemon(args: &Args) -> ExitCode {
             let mut watch = Watch {
                 notes: notes_tx.clone(),
                 refusal: None,
-                got_in: false,
                 told: false,
             };
             engine::start(login, move |event| {
                 hub.publish(&event);
                 match event {
                     Event::DeviceToken(t) => token = Some(t),
+                    // Back after a lost connection: the engine has said
+                    // so, and nothing is new.
+                    Event::Connected { resumed: true, .. } => {}
                     Event::Connected { server, .. } => {
-                        watch.got_in = true;
                         // As the interactive client does: next time, no
                         // address or server is needed.
                         Saved::update(|saved| {
@@ -534,7 +540,6 @@ pub(crate) fn daemon(args: &Args) -> ExitCode {
                         watch.told = true;
                         let _ = watch.notes.send(Note::Closed {
                             refusal: watch.refusal,
-                            got_in: watch.got_in,
                         });
                     }
                     _ => {}
@@ -550,7 +555,7 @@ pub(crate) fn daemon(args: &Args) -> ExitCode {
         let note = notes.recv().unwrap_or(Note::Stop);
         *sender.lock() = None;
         drop(handle);
-        let got_in = match note {
+        match note {
             Note::Stop => {
                 // A moment for the engine to say goodbye to the server.
                 let _ = notes.recv_timeout(Duration::from_secs(3));
@@ -581,23 +586,18 @@ pub(crate) fn daemon(args: &Args) -> ExitCode {
                     ),
                 );
             }
-            Note::Closed { got_in, .. } => got_in,
-            Note::Gone { got_in } => {
+            Note::Closed { .. } => {}
+            Note::Gone => {
                 err!("Heimdall's engine stopped unexpectedly.");
                 hub.publish(&Event::Closed(
                     "Heimdall in the background stopped unexpectedly; it starts again.".into(),
                 ));
-                got_in
             }
-        };
-        if got_in {
-            delay = Duration::from_secs(5);
         }
-        out!("Connecting again in {} seconds.", delay.as_secs());
+        out!("Starting again in {} seconds.", delay.as_secs());
         if let Ok(Note::Stop) = notes.recv_timeout(delay) {
             return ExitCode::SUCCESS;
         }
-        delay = (delay * 2).min(Duration::from_secs(60));
         // A password login kept a token: use it from now on.
         if let Some(token) = links::saved_token(&address) {
             secret = Secret::Token(token);

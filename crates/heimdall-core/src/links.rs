@@ -17,6 +17,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use crate::secret::Hidden;
+
 const SERVICE: &str = "Heimdall";
 
 /// The folder beside the program that makes a copy portable, and holds
@@ -118,7 +120,11 @@ fn read_token(data: &Path, address: &str) -> Option<String> {
 }
 
 /// The saved login token for an address, if there is one.
-pub fn saved_token(address: &str) -> Option<String> {
+pub fn saved_token(address: &str) -> Option<Hidden> {
+    saved_token_text(address).map(Hidden::new)
+}
+
+fn saved_token_text(address: &str) -> Option<String> {
     if let Some(data) = portable_dir() {
         return read_token(data, address);
     }
@@ -165,7 +171,8 @@ fn remove_token_file(address: &str) {
 /// Saves a device token for an address: in the credential store, or if
 /// there is none, in a file only this user can read. Returns why it could
 /// not.
-pub fn save_token(address: &str, token: &str) -> Result<(), String> {
+pub fn save_token(address: &str, token: &Hidden) -> Result<(), String> {
+    let token = token.expose();
     if portable_dir().is_none() {
         let stored = keyring::Entry::new(SERVICE, &address.to_lowercase())
             .and_then(|e| e.set_password(token));
@@ -734,7 +741,7 @@ mod tests {
                 panic!("{pasted}")
             };
             assert_eq!(
-                (l.address.as_str(), l.token.as_str()),
+                (l.address.as_str(), l.token.expose()),
                 ("kim@example.org", "abc")
             );
             assert!(holds_secret_link(&pasted));
