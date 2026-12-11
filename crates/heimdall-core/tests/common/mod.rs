@@ -42,6 +42,9 @@ pub struct Server {
     pub config: PathBuf,
     /// Where its log goes, if it is kept for the test to read.
     pub log: Option<PathBuf>,
+    /// How far off its clock runs, in seconds: a debug build of the
+    /// server reads it ([`Server::start_again_with_clock`]).
+    pub clock_offset: i64,
     pub _dir: tempfile::TempDir,
 }
 
@@ -78,7 +81,7 @@ fn server_command(config: &Path) -> std::process::Command {
 
 /// Starts the server program serving, its log to `log` or to the test's
 /// own output when `HEIMDALL_TEST_LOG` is set.
-fn spawn_server(config: &Path, log: Option<&Path>) -> Child {
+fn spawn_server(config: &Path, log: Option<&Path>, clock_offset: i64) -> Child {
     let stderr = match log {
         Some(file) => std::fs::OpenOptions::new()
             .create(true)
@@ -90,6 +93,7 @@ fn spawn_server(config: &Path, log: Option<&Path>) -> Child {
         None => Stdio::null(),
     };
     server_command(config)
+        .env("HEIMDALL_TEST_CLOCK_OFFSET", clock_offset.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr)
@@ -128,8 +132,16 @@ impl Server {
     /// Starts the server again after [`Server::kill`] or [`Server::stop`]:
     /// the same database, the same address.
     pub async fn start_again(&mut self) {
-        self.child = spawn_server(&self.config, self.log.as_deref());
+        self.child = spawn_server(&self.config, self.log.as_deref(), self.clock_offset);
         self.listening().await;
+    }
+
+    /// Starts the server again with its clock `offset` seconds off: ahead
+    /// when positive.
+    pub async fn start_again_with_clock(&mut self, offset: i64) {
+        self.kill();
+        self.clock_offset = offset;
+        self.start_again().await;
     }
 
     /// Runs a command of the server program on this server's database,
@@ -246,6 +258,7 @@ pub async fn start_server_logging(
             .unwrap(),
         config,
         log,
+        clock_offset: 0,
         _dir: dir,
     };
     let _ = server.child.wait();
