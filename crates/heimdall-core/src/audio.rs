@@ -609,7 +609,13 @@ impl MicEncoder {
     /// For samples at `input_rate` Hz, mono, at the quality the settings
     /// say.
     pub fn new(input_rate: u32) -> Self {
-        Self::with_quality(input_rate, crate::audio_settings::get().quality)
+        Self::with_quality(
+            input_rate,
+            crate::audio_settings::get()
+                .quality
+                .fixed()
+                .unwrap_or(crate::audio_settings::QualityChoice::AUTO_START),
+        )
     }
 
     /// As [`MicEncoder::new`], at the quality given. High needs a

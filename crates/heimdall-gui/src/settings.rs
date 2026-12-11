@@ -8,7 +8,7 @@
 //! warnings.
 
 use heimdall_core::audio::Tone;
-use heimdall_core::audio_settings::{Duplex, NoiseSuppression, Quality, WhileTalking};
+use heimdall_core::audio_settings::{Duplex, NoiseSuppression, QualityChoice, WhileTalking};
 use heimdall_core::engine::{self, Command, Hearer};
 use heimdall_core::history::Limits;
 use heimdall_core::logs;
@@ -741,16 +741,11 @@ fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> AudioChoices {
     let quality = paged.choice(
         i,
         "&Quality my voice is sent at",
-        &Quality::ALL.map(heimdall_core::audio_settings::quality_words),
-        Quality::ALL
+        &QualityChoice::ALL.map(QualityChoice::describe),
+        QualityChoice::ALL
             .iter()
             .position(|q| *q == now.quality)
             .unwrap_or(0),
-    );
-    let auto_quality = paged.check(
-        i,
-        "&Lower the quality by itself on a poor connection",
-        now.auto_quality,
     );
     paged.text(
         i,
@@ -769,7 +764,6 @@ fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> AudioChoices {
         sync_volumes,
         replay_speed,
         quality,
-        auto_quality,
     }
 }
 
@@ -787,7 +781,6 @@ struct AudioChoices {
     sync_volumes: CheckBox,
     replay_speed: Choice,
     quality: Choice,
-    auto_quality: CheckBox,
 }
 
 /// A sort order as the choices list it.
@@ -869,7 +862,7 @@ fn apply_audio(app: &Shared, audio: &AudioChoices) {
     let quality = audio
         .quality
         .get_selection()
-        .and_then(|n| Quality::ALL.get(n as usize).copied())
+        .and_then(|n| QualityChoice::ALL.get(n as usize).copied())
         .unwrap_or(now.quality);
     let mut next = now.clone();
     next.noise_suppression = noise;
@@ -893,7 +886,6 @@ fn apply_audio(app: &Shared, audio: &AudioChoices) {
                 .copied()
         })
         .unwrap_or(now.replay_speed);
-    next.auto_quality = audio.auto_quality.get_value();
     if next != now {
         let _ = heimdall_core::audio_settings::update(|s| {
             s.noise_suppression = next.noise_suppression;
@@ -905,7 +897,6 @@ fn apply_audio(app: &Shared, audio: &AudioChoices) {
             s.sync_volumes = next.sync_volumes;
             s.quality = next.quality;
             s.replay_speed = next.replay_speed;
-            s.auto_quality = next.auto_quality;
         });
     }
     let (mic, out, deaf) = (microphone.chosen(), speakers.chosen(), deafen.get_value());

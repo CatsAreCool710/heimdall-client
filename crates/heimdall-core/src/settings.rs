@@ -120,14 +120,8 @@ pub const SETTINGS: &[Setting] = &[
     },
     Setting {
         name: "quality",
-        about: "How clearly your voice is sent, and so how much data it takes: very low is about 9 kbit/s and robotic, low 19, standard 46, high 70.",
-        values: "very-low, low, standard or high",
-        account: false,
-    },
-    Setting {
-        name: "auto-quality",
-        about: "On a poor connection, send your voice at lower quality by itself, and go back up once it is good again.",
-        values: "on or off",
+        about: "How clearly your voice is sent, and so how much data it takes: very low is about 9 kbit/s and robotic, low 19, standard 46, high 70. Auto is standard, a step lower by itself while your connection cannot keep up.",
+        values: "auto, very-low, low, standard or high",
         account: false,
     },
     Setting {
@@ -315,7 +309,6 @@ impl Values {
             "replay-speed" => crate::audio_settings::get().replay_speed.to_string(),
             "echo-cancellation" => shown(crate::audio_settings::get().echo_cancellation).into(),
             "auto-gain" => shown(crate::audio_settings::get().auto_gain).into(),
-            "auto-quality" => shown(crate::audio_settings::get().auto_quality).into(),
             "sounds" => self.sounds.clone().unwrap_or_else(|| "built-in".into()),
             "history-messages" => self.history.texts.to_string(),
             "history-turns" => self.history.turns.to_string(),
@@ -432,7 +425,7 @@ impl Values {
                 Change::Local(None)
             }
             "quality" => {
-                let quality = crate::audio_settings::Quality::named(value).ok_or_else(bad)?;
+                let quality = crate::audio_settings::QualityChoice::named(value).ok_or_else(bad)?;
                 crate::audio_settings::update(|s| s.quality = quality)
                     .map_err(|e| e.to_string())?;
                 Change::Local(None)
@@ -463,12 +456,6 @@ impl Values {
             "duplex" => {
                 let duplex = crate::audio_settings::Duplex::named(value).ok_or_else(bad)?;
                 crate::audio_settings::update(|s| s.duplex = duplex).map_err(|e| e.to_string())?;
-                Change::Local(None)
-            }
-            "auto-quality" => {
-                let on = on_off(value).ok_or_else(bad)?;
-                crate::audio_settings::update(|s| s.auto_quality = on)
-                    .map_err(|e| e.to_string())?;
                 Change::Local(None)
             }
             "say-listeners" => {

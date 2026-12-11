@@ -138,6 +138,68 @@ impl NoiseSuppression {
 /// [`crate::audio`] for each one's codec and packets.
 pub use heimdall_proto::moderation::VoiceQuality as Quality;
 
+/// The quality chosen: automatic, or one kept to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityChoice {
+    /// Standard at first; on a connection that could not keep up, a step
+    /// lower, down to very low, and back up once turns go smoothly. Never
+    /// above standard: high is only ever chosen.
+    #[default]
+    Auto,
+    VeryLow,
+    Low,
+    Standard,
+    High,
+}
+
+impl QualityChoice {
+    pub const ALL: [QualityChoice; 5] = [
+        QualityChoice::Auto,
+        QualityChoice::VeryLow,
+        QualityChoice::Low,
+        QualityChoice::Standard,
+        QualityChoice::High,
+    ];
+
+    /// Where automatic quality starts, and the most it goes up to.
+    pub const AUTO_START: Quality = Quality::Standard;
+
+    /// The quality kept to; none when automatic.
+    pub fn fixed(self) -> Option<Quality> {
+        match self {
+            QualityChoice::Auto => None,
+            QualityChoice::VeryLow => Some(Quality::VeryLow),
+            QualityChoice::Low => Some(Quality::Low),
+            QualityChoice::Standard => Some(Quality::Standard),
+            QualityChoice::High => Some(Quality::High),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self.fixed() {
+            None => "auto",
+            Some(q) => q.name(),
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Self> {
+        if name.trim().eq_ignore_ascii_case("auto") {
+            return Some(QualityChoice::Auto);
+        }
+        let q = Quality::named(name)?;
+        Self::ALL.into_iter().find(|c| c.fixed() == Some(q))
+    }
+
+    /// How it reads in a list of choices.
+    pub fn describe(self) -> &'static str {
+        match self.fixed() {
+            None => "Auto: standard, lower by itself when your connection cannot keep up",
+            Some(q) => quality_words(q),
+        }
+    }
+}
+
 /// How a quality reads in a list of choices: about what it sends,
 /// headers and all.
 pub fn quality_words(quality: Quality) -> &'static str {
@@ -313,14 +375,9 @@ pub struct AudioSettings {
     /// here, and a volume set here stays here.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub sync_volumes: bool,
-    /// How your voice is sent: the most it is sent at, when
-    /// [`AudioSettings::auto_quality`] is on.
+    /// How clearly your voice is sent: automatic, or one quality.
     #[serde(default, skip_serializing_if = "is_default")]
-    pub quality: Quality,
-    /// On a poor connection, voice is sent at lower quality by itself,
-    /// and comes back up once the connection is good again.
-    #[serde(default = "yes", skip_serializing_if = "is_yes")]
-    pub auto_quality: bool,
+    pub quality: QualityChoice,
     /// The built-in sounds' style, by [`SoundStyle::name`]; empty, or one
     /// this version does not know, for the default.
     ///
@@ -347,8 +404,7 @@ impl Default for AudioSettings {
             volumes: BTreeMap::new(),
             away_minutes: DEFAULT_AWAY_MINUTES,
             sync_volumes: true,
-            quality: Quality::default(),
-            auto_quality: true,
+            quality: QualityChoice::default(),
             sound_style: String::new(),
         }
     }
@@ -454,6 +510,26 @@ pub fn devices_changed() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quality_is_one_choice_auto_first() {
+        assert_eq!(QualityChoice::default(), QualityChoice::Auto);
+        assert_eq!(QualityChoice::named("Auto"), Some(QualityChoice::Auto));
+        assert_eq!(
+            QualityChoice::named("very low"),
+            Some(QualityChoice::VeryLow)
+        );
+        assert_eq!(QualityChoice::High.fixed(), Some(Quality::High));
+        let json = |q| {
+            serde_json::to_string(&AudioSettings {
+                quality: q,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        assert!(!json(QualityChoice::Auto).contains("quality"));
+        assert!(json(QualityChoice::VeryLow).contains(r#""quality":"very_low""#));
+    }
+
     use super::*;
 
     #[test]

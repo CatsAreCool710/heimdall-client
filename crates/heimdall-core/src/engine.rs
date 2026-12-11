@@ -1885,9 +1885,9 @@ struct Session<'a, M: Mic, S: Speaker> {
     own_frames: Vec<(u64, Vec<u8>)>,
     /// What our turn is encoded with.
     own_codec: crate::audio::Codec,
-    /// Steps below the chosen quality turns are sent at, while the
-    /// connection is poor ([`crate::audio_settings::AudioSettings::auto_quality`]).
-    quality_drop: u8,
+    /// Where automatic quality has brought our turns, from how the
+    /// connection kept up.
+    auto_quality: crate::audio::Quality,
     /// Half duplex hushed the speakers for our turn.
     hushed: bool,
     /// Our turn began: how it goes out is tallied from now.
@@ -2883,7 +2883,7 @@ async fn session<M: Mic, S: Speaker>(
         last_played: None,
         own_frames: Vec::new(),
         own_codec: crate::audio::Codec::Opus,
-        quality_drop: 0,
+        auto_quality: crate::audio_settings::QualityChoice::AUTO_START,
         hushed: false,
         link_begin: false,
         link_judge: false,
@@ -5584,66 +5584,51 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         vec![request]
     }
 
-    /// How our last turn went out: on a connection that did not keep up,
-    /// turns go one step lower, down to very low; after
-    /// [`SMOOTH_TURNS_TO_RISE`] smooth ones, a step back up. Said when it
-    /// changes.
+    /// How our last turn went out, with automatic quality: on a
+    /// connection that did not keep up, turns go one step lower, down to
+    /// very low; after [`SMOOTH_TURNS_TO_RISE`] smooth ones, a step back
+    /// up, to standard at most. Said when it changes.
     fn connection_judged(&mut self, poor: bool) {
-        let settings = crate::audio_settings::get();
-        if !settings.auto_quality {
-            self.quality_drop = 0;
+        use crate::audio_settings::QualityChoice;
+        if crate::audio_settings::get().quality != QualityChoice::Auto {
+            self.auto_quality = QualityChoice::AUTO_START;
+            self.smooth_turns = 0;
             return;
         }
-        let chosen = settings.quality;
-        let lowest_drop = crate::audio::Quality::ALL
-            .iter()
-            .position(|q| *q == chosen)
-            .unwrap_or(0) as u8;
-        let now = |drop: u8| {
-            let mut q = chosen;
-            for _ in 0..drop {
-                q = q.lower().unwrap_or(q);
-            }
-            q.name().replace('-', " ")
-        };
+        let words = |q: crate::audio::Quality| q.name().replace('-', " ");
         if poor {
             self.smooth_turns = 0;
-            if self.quality_drop < lowest_drop {
-                self.quality_drop += 1;
-                tracing::info!(drop = self.quality_drop, "connection poor: quality lowered");
+            if let Some(lower) = self.auto_quality.lower() {
+                self.auto_quality = lower;
+                tracing::info!(quality = lower.name(), "connection poor: quality lowered");
                 self.say(format!(
                     "Your connection could not keep up: your voice now goes at {} quality.",
-                    now(self.quality_drop)
+                    words(lower)
                 ));
             }
-        } else if self.quality_drop > 0 {
+        } else if self.auto_quality < QualityChoice::AUTO_START {
             self.smooth_turns += 1;
             if self.smooth_turns >= SMOOTH_TURNS_TO_RISE {
                 self.smooth_turns = 0;
-                self.quality_drop -= 1;
-                tracing::info!(
-                    drop = self.quality_drop,
-                    "connection better: quality raised"
-                );
+                let higher = self.auto_quality.higher().unwrap_or(self.auto_quality);
+                self.auto_quality = higher;
+                tracing::info!(quality = higher.name(), "connection better: quality raised");
                 self.say(format!(
                     "Your connection is better: your voice goes at {} quality again.",
-                    now(self.quality_drop)
+                    words(higher)
                 ));
             }
         }
     }
 
-    /// The quality a turn to `to` is sent at: the one chosen, lowered
-    /// while the connection is poor if that is on, and kept within a
-    /// channel's rule.
+    /// The quality a turn to `to` is sent at: the one chosen, or with
+    /// automatic quality where the connection has brought it, kept within
+    /// a channel's rule.
     fn turn_quality(&self, to: &Target) -> crate::audio::Quality {
-        let settings = crate::audio_settings::get();
-        let mut quality = settings.quality;
-        if settings.auto_quality {
-            for _ in 0..self.quality_drop {
-                quality = quality.lower().unwrap_or(quality);
-            }
-        }
+        let quality = crate::audio_settings::get()
+            .quality
+            .fixed()
+            .unwrap_or(self.auto_quality);
         match self.room_of(to).and_then(|id| self.channel_rules(&id)) {
             Some(rules) => rules.voice_quality(quality),
             None => quality,

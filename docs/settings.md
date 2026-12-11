@@ -69,8 +69,7 @@ Enter on one puts `settings set NAME ` on the command line.
 | `while-talking` | this computer | `play`, `quieter` or `silent` |
 | `hear-yourself` | this computer | `on` or `off` |
 | `sync-volumes` | this computer | `on` or `off` |
-| `quality` | this computer | `very-low`, `low`, `standard` or `high` |
-| `auto-quality` | this computer | `on` or `off` |
+| `quality` | this computer | `auto`, `very-low`, `low`, `standard` or `high` |
 | `sounds` | this computer | a pack's name, or `built-in` |
 | `history-messages` | this computer | a number |
 | `history-turns` | this computer | a number |
@@ -184,24 +183,25 @@ voice. Turn on "Hear yourself" (the desktop app's Settings, Audio, or
 
 Your voice goes as constant-size packets, so their sizes say nothing of
 what you say. How clearly it goes (Settings, Audio, "Quality my voice is
-sent at", or `settings set quality`) is one of:
+sent at", or `settings set quality`) is auto (below) or one of:
 
 - **Very low**: Codec2 at 3,200 bit/s, a packet every 60 ms, about
   9 kbit/s with the packets' own headers. Robotic, but clear enough, for
   the worst connections.
 - **Low**: Opus at 12 kbit/s, a packet every 60 ms, about 19 kbit/s in
   all. Others hear you 40 ms later, a little less clear.
-- **Standard**, at first: Opus at 24 kbit/s, a packet every 20 ms, about
+- **Standard**: Opus at 24 kbit/s, a packet every 20 ms, about
   46 kbit/s in all.
 - **High**: Opus at 48 kbit/s, full band, a packet every 20 ms, about
   70 kbit/s in all. It needs a microphone that records at 44.1 or 48 kHz;
   from a slower one your voice goes at standard.
 
 It is how this computer sends: what you hear is as each talker sends it.
-With "Lower the quality by itself on a poor connection" (`auto-quality`,
-on at first), a turn goes one step lower when your connection could not
-keep up with the last, down to very low, and comes back up a step at a
-time once turns go smoothly again. A channel's admins may set the lowest
+**Auto**, at first, sends at standard, and a turn goes one step lower
+when your connection could not keep up with the last (packets lost, a
+long round trip, or sending falling behind), down to very low; it comes
+back up a step after three smooth turns, to standard at most. High is
+only ever chosen, as it takes the most data. A channel's admins may set the lowest
 and highest quality members send at there (`channel quality`, or the
 desktop app's Channel, Voice quality); your app keeps to it.
 
