@@ -3887,7 +3887,6 @@ struct Menus<'a> {
     status: &'a Status,
 }
 
-/// Builds the menu bar. The Admin menu is only there for admins.
 /// The menu bar. Admin items are there only for what this account may do:
 /// the Admin menu for server admins, and the Channel menu's admin commands
 /// when the selected channel is one this device administers.
@@ -4373,17 +4372,6 @@ fn settings() -> Config {
     };
     let _ = links::create_private_dir(&dir);
     let file = dir.join("settings.ini");
-    // Earlier versions kept them in wxWidgets' default place.
-    if links::portable_dir().is_none() && !file.exists() {
-        let old = if cfg!(windows) {
-            std::env::var_os("APPDATA").map(|d| std::path::PathBuf::from(d).join("Heimdall.ini"))
-        } else {
-            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".Heimdall"))
-        };
-        if let Some(old) = old.filter(|o| o.is_file()) {
-            let _ = std::fs::rename(old, &file);
-        }
-    }
     Config::new(
         "Heimdall",
         None,
