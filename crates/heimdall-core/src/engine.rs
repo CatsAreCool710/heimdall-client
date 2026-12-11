@@ -24,11 +24,11 @@ use heimdall_e2ee::{
     link_code, new_turn, safety_words,
 };
 use heimdall_proto::{
-    AccountInfo, AudioDown, AudioUp, Availability, ChannelInfo, ClientMessage, ContactInfo,
-    DEFAULT_PORT, DeviceCert, DeviceInfo, ECHO, IdentityInfo, InboxItem, InviteInfo,
+    AccountInfo, AdminRequest, AudioDown, AudioUp, Availability, ChannelInfo, ClientMessage,
+    ContactInfo, DEFAULT_PORT, DeviceCert, DeviceInfo, ECHO, IdentityInfo, InboxItem, InviteInfo,
     MAX_STATUS_MESSAGE, PROTOCOL_VERSION, PendingBot, PendingSignup, Retention, RoomCommit,
-    RoomEvent, RoomRequest, SecurityEvent, ServerMessage, SortOrder, Status, Target, address_key,
-    is_echo, same_address, user_key,
+    RoomEvent, RoomRequest, SecurityEvent, ServerMessage, ServerRole, SortOrder, Status, Target,
+    address_key, is_echo, same_address, user_key,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -428,6 +428,19 @@ pub enum Command {
     /// away (`None`). Only for programs built on the engine, such as
     /// bridges and voice models: the apps people use offer no way to ask.
     AskBot(Option<String>),
+    /// As server staff, act on a channel named by its public name or by
+    /// its room from [`Event::ServerChannels`].
+    ServerChannel(ServerChannelAction, String),
+    /// Tell the server's moderators about someone: `who` as typed (a
+    /// contact's name or a full address), the conversation it happened
+    /// in, why, and what was said, copied out as plain text. Never the
+    /// signed message: a report proves nothing outside the server.
+    Report {
+        who: String,
+        conversation: Option<Target>,
+        reason: String,
+        quoted: Option<String>,
+    },
     /// Say "To Testers, 4 can hear" when a turn starts (this device's
     /// setting; on unless told otherwise).
     SayListeners(bool),
@@ -652,23 +665,31 @@ impl ContactRequestInfo {
 }
 
 /// From the engine to the UI.
+/// What server staff do to a channel ([`Command::ServerChannel`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServerChannelAction {
+    /// Close it for everyone.
+    Close,
+    /// Keep an account out of it.
+    Remove(String),
+    /// Let an account kept out back in.
+    Allow(String),
+}
+
 // A history item travels whole, as the apps keep it: boxing it would
 // change every app for a few bytes per event.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Event {
-    /// Logged in. `server` is the WebSocket URL connected to; `admin` says
-    /// whether to offer server administration.
+    /// Logged in. `server` is the WebSocket URL connected to; `role` is
+    /// this account's place on the server's staff, if any: offer what it
+    /// may do ([`AdminRequest::needs`]).
     Connected {
         name: String,
         address: String,
         server: String,
-        admin: bool,
-        /// One of the server's owners, and so an admin too: offer the
-        /// owner's administration (restarts, the longest turn, sign-up
-        /// mode, admins).
-        #[serde(default)]
-        owner: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<ServerRole>,
         /// Over QUIC; false for the WebSocket fallback.
         quic: bool,
         /// Whether the server has its web pages (the account and admin
@@ -711,21 +732,28 @@ pub enum Event {
     /// message box: someone who should not be is in a conversation, or
     /// someone new and unverified joined one before talking there.
     Warning(String),
-    /// Server admin or owner rights were given or taken while logged in.
+    /// This account's place on the server's staff changed while logged in.
     AdminChanged {
-        admin: bool,
-        #[serde(default)]
-        owner: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<ServerRole>,
     },
-    /// For admins: waiting sign-ups, accounts, and the server's settings
-    /// (which only owners change).
+    /// For server staff: what their role lets them see. Waiting sign-ups,
+    /// accounts and bot requests for admins and owners; the server's
+    /// settings (which only owners change); reports and blocked channel
+    /// names for every role.
     Admin {
         pending: Vec<PendingSignup>,
         accounts: Vec<AccountInfo>,
         /// Accounts asking to be marked as bots, with what each does.
         bots: Vec<PendingBot>,
         settings: heimdall_proto::ServerSettings,
+        #[serde(default)]
+        reports: Vec<heimdall_proto::Report>,
+        #[serde(default)]
+        blocked_names: Vec<String>,
     },
+    /// For server staff: the server's channels ([`AdminRequest::Channels`]).
+    ServerChannels(Vec<heimdall_proto::ServerChannel>),
     /// The server's name as its owners set it, if they did: at login and
     /// when it changes.
     ServerName(Option<String>),
@@ -1441,6 +1469,11 @@ struct Vault {
     /// Invitations from verified contacts join at once.
     #[serde(default)]
     auto_join: bool,
+    /// Channels the server has everyone join that were offered to this
+    /// account already, by channel key: each is joined once, so one left
+    /// stays left.
+    #[serde(default)]
+    server_channels_joined: std::collections::BTreeSet<String>,
     /// How the lists are ordered, after the pinned conversations.
     #[serde(default)]
     sort: SortOrder,
@@ -1919,6 +1952,8 @@ struct Session<'a, M: Mic, S: Speaker> {
     history_shown: u32,
     /// How long the server keeps history at most.
     server_retention: Retention,
+    /// The server's channels as staff last listed them, to name one by.
+    server_channels: Vec<heimdall_proto::ServerChannel>,
     /// Who nudged us lately.
     nudges: HashMap<String, Instant>,
     /// A stored turn playing, or waiting to.
@@ -2962,6 +2997,7 @@ async fn session<M: Mic, S: Speaker>(
         removal_key,
         history_shown: 500,
         server_retention: Retention::NONE,
+        server_channels: Vec::new(),
         nudges: HashMap::new(),
         replay: None,
         downloading: None,
@@ -3412,7 +3448,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             channels.push(ChannelInfo {
                 online: self.online_in(&id),
                 can_hear: self.hearing(&id).len() as u32,
-                admin: self.is_admin_of(&name),
+                level: self.my_level(&name),
                 private: self.is_private(&name),
                 muted: prefs.muted,
                 read_aloud: prefs.read_aloud,
@@ -6740,6 +6776,54 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             Command::PushUnsubscribe => self.push_unsubscribe(),
             Command::SetDisplayName(name) => self.set_display_name(name),
             Command::AskBot(about) => self.ask_bot(about),
+            Command::ServerChannel(action, channel) => {
+                let channel = channel.trim();
+                let room = self
+                    .server_channels
+                    .iter()
+                    .find(|c| {
+                        c.room == channel
+                            || c.name.as_deref().is_some_and(|n| {
+                                heimdall_proto::channel_key(n)
+                                    == heimdall_proto::channel_key(channel)
+                            })
+                    })
+                    .map(|c| c.room.clone())
+                    // A public channel's room comes from its name.
+                    .unwrap_or_else(|| {
+                        heimdall_e2ee::RoomKey::for_channel(channel, &self.domain).id()
+                    });
+                vec![account(ClientMessage::Admin(match action {
+                    ServerChannelAction::Close => AdminRequest::CloseChannel { room },
+                    ServerChannelAction::Remove(name) => {
+                        AdminRequest::RemoveFromChannel { room, name }
+                    }
+                    ServerChannelAction::Allow(name) => AdminRequest::AllowInChannel { room, name },
+                }))]
+            }
+            Command::Report {
+                who,
+                conversation,
+                reason,
+                quoted,
+            } => {
+                let reason = reason.trim().to_string();
+                if reason.is_empty() {
+                    self.say("Say why you are reporting them.");
+                    return Ok(Vec::new());
+                }
+                let cut = |t: &str| {
+                    t.chars()
+                        .take(heimdall_proto::MAX_REPORT_TEXT)
+                        .collect::<String>()
+                };
+                vec![account(ClientMessage::Report {
+                    about: self.contact_address(&who),
+                    room: conversation.and_then(|t| self.room_of(&t)),
+                    reason: cut(&reason),
+                    quoted: quoted.filter(|q| !q.trim().is_empty()).map(|q| cut(&q)),
+                })]
+            }
             Command::SayListeners(on) => {
                 self.say_listeners = on;
                 Vec::new()
@@ -7048,8 +7132,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 address,
                 domain,
                 server,
-                admin,
-                owner,
+                role,
+                auto_join,
                 device_token,
                 push_key,
                 identity,
@@ -7116,8 +7200,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     name: name.clone(),
                     address,
                     server: self.url.clone(),
-                    admin,
-                    owner,
+                    role,
                     quic: self.quic,
                     web: self.web,
                     resumed: self.resumed,
@@ -7133,6 +7216,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                         .await?,
                 );
                 self.missed_changed();
+                out.extend(self.join_server_channels(auto_join));
             }
             ServerMessage::Announcement { at, text, .. } => self.announcement(at, text),
             ServerMessage::Motd { motd } => self.motd(motd, false),
@@ -7265,7 +7349,29 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 accounts,
                 bots,
                 mut settings,
+                reports,
+                blocked_names,
             } => {
+                // Reports come from anyone, quoting anyone: each part on
+                // one line, so none can pass as another line in a
+                // terminal.
+                let reports = reports
+                    .into_iter()
+                    .map(|r| heimdall_proto::Report {
+                        from: one_line(&r.from, MAX_SERVER_TEXT),
+                        about: one_line(&r.about, MAX_SERVER_TEXT),
+                        channel: r.channel.map(|c| one_line(&c, MAX_SERVER_TEXT)),
+                        reason: one_line(&r.reason, heimdall_proto::MAX_REPORT_TEXT),
+                        quoted: r
+                            .quoted
+                            .map(|q| one_line(&q, heimdall_proto::MAX_REPORT_TEXT)),
+                        ..r
+                    })
+                    .collect();
+                let blocked_names = blocked_names
+                    .into_iter()
+                    .map(|n| one_line(&n, MAX_SERVER_TEXT))
+                    .collect();
                 settings.name = settings.name.map(|n| one_line(&n, MAX_SERVER_TEXT));
                 let bots = bots
                     .into_iter()
@@ -7297,6 +7403,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     accounts,
                     bots,
                     settings,
+                    reports,
+                    blocked_names,
                 });
             }
             ServerMessage::Notice { message } => {
@@ -7318,15 +7426,38 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 tracing::info!(seconds, "the server is restarting");
                 self.restarting = Some(seconds);
             }
-            ServerMessage::AdminChanged { admin, owner } => {
-                self.say(if owner {
-                    "You now own the server."
-                } else if admin {
-                    "You are now a server admin."
-                } else {
-                    "You are no longer a server admin."
+            ServerMessage::AdminChanged { role } => {
+                self.say(match role {
+                    Some(ServerRole::Owner) => "You now own the server.",
+                    Some(ServerRole::Admin) => "You are now a server admin.",
+                    Some(ServerRole::Moderator) => "You are now a server moderator.",
+                    None => "You are no longer on the server's staff.",
                 });
-                self.emit(Event::AdminChanged { admin, owner });
+                self.emit(Event::AdminChanged { role });
+            }
+            ServerMessage::Reported => {
+                self.say("Reported. The server's moderators will look at it.");
+            }
+            ServerMessage::ServerChannels { channels } => {
+                let channels: Vec<heimdall_proto::ServerChannel> = channels
+                    .into_iter()
+                    .map(|c| heimdall_proto::ServerChannel {
+                        name: c.name.map(|n| one_line(&n, MAX_SERVER_TEXT)),
+                        owners: c
+                            .owners
+                            .iter()
+                            .map(|o| one_line(o, MAX_SERVER_TEXT))
+                            .collect(),
+                        removed: c
+                            .removed
+                            .iter()
+                            .map(|o| one_line(o, MAX_SERVER_TEXT))
+                            .collect(),
+                        ..c
+                    })
+                    .collect();
+                self.server_channels = channels.clone();
+                self.emit(Event::ServerChannels(channels));
             }
             ServerMessage::Room { event } => out.extend(self.room_event(event)),
             ServerMessage::SignupPending { address } => {
@@ -7585,6 +7716,11 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 };
                 self.keys.forget(&id);
                 self.room_gone(&id);
+                if let Target::Channel(name) = &r.conversation {
+                    self.say(format!("{name} was closed."));
+                    let (name, room) = (name.clone(), id.clone());
+                    out.extend(self.edit(move |v| channels::forget_channel(v, &name, &room)));
+                }
                 if let Target::Contact(name) = r.conversation {
                     self.say(format!("{name} removed you as a contact."));
                     // On the server's word alone: the keys trusted for them

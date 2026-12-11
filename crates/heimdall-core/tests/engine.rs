@@ -37,7 +37,7 @@ async fn login_shows_address_and_echo() {
     let mut c = Client::start(&server, "kim", PASSWORD);
     let connected = c.wait(|e| matches!(e, Event::Connected { .. })).await;
     assert!(
-        matches!(&connected, Event::Connected { name, address, admin: false, .. } if name == "Kim" && address == "Kim@example.org"),
+        matches!(&connected, Event::Connected { name, address, role: None, .. } if name == "Kim" && address == "Kim@example.org"),
         "{connected:?}"
     );
     let Event::Lists { channels, contacts } = c
@@ -499,8 +499,7 @@ async fn admins_get_the_admin_state_and_status_is_echoed() {
     assert!(matches!(
         connected,
         Event::Connected {
-            admin: true,
-            owner: true,
+            role: Some(heimdall_proto::ServerRole::Owner),
             ..
         }
     ));
@@ -512,7 +511,11 @@ async fn admins_get_the_admin_state_and_status_is_echoed() {
         unreachable!()
     };
     assert_eq!(accounts.len(), 4);
-    assert!(accounts.iter().any(|a| a.name == "Root" && a.owner));
+    assert!(
+        accounts
+            .iter()
+            .any(|a| a.name == "Root" && a.role == Some(heimdall_proto::ServerRole::Owner))
+    );
     assert!(settings.talk_seconds > 0);
 
     // The owner sets the longest turn, and makes Kim an admin; Kim hears.
@@ -530,19 +533,16 @@ async fn admins_get_the_admin_state_and_status_is_echoed() {
         .await;
     kim.wait(|e| matches!(e, Event::ServerName(Some(n)) if n == "Hilltop"))
         .await;
-    root.send(Command::Send(ClientMessage::Admin(
-        AdminRequest::SetAdmin {
-            name: "Kim".into(),
-            admin: true,
-        },
-    )));
+    root.send(Command::Send(ClientMessage::Admin(AdminRequest::SetRole {
+        name: "Kim".into(),
+        role: Some(heimdall_proto::ServerRole::Admin),
+    })));
     kim.wait_say("You are now a server admin").await;
     kim.wait(|e| {
         matches!(
             e,
             Event::AdminChanged {
-                admin: true,
-                owner: false
+                role: Some(heimdall_proto::ServerRole::Admin)
             }
         )
     })
@@ -588,7 +588,7 @@ async fn channel_admins_take_over_set_limits_and_ban() {
     sam.send(moderate(Moderate::Show));
     sam.wait_say("Admins: Kim").await;
     sam.send(moderate(Moderate::TalkLimit(5)));
-    sam.wait_say("Only admins of General").await;
+    sam.wait_say("Only the staff of General").await;
 
     kim.send(moderate(Moderate::TalkLimit(5)));
     sam.wait_say("can now be up to 5 seconds").await;
@@ -669,7 +669,7 @@ async fn invite_only_channels_and_their_sealed_welcome() {
         .await;
     let club = Target::Channel("Book club".into());
     kim.wait(|e| *e == Event::Secured(club.clone())).await;
-    kim.wait(|e| matches!(e, Event::Lists { channels, .. } if channels.iter().any(|c| c.name == "Book club" && c.private && c.admin)))
+    kim.wait(|e| matches!(e, Event::Lists { channels, .. } if channels.iter().any(|c| c.name == "Book club" && c.private && c.level == Some(heimdall_proto::moderation::Level::Owner))))
         .await;
     // Rules first, then the welcome sealed with them.
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -890,8 +890,13 @@ async fn invitations_wait_unless_from_verified_contacts_with_auto_join() {
 }
 
 /// Waits until `client` has both said `text` and listed `channel` with
-/// `admin` as its admin flag, in either order.
-async fn wait_say_and_admin(client: &mut Client, text: &str, channel: &str, admin: bool) {
+/// `level` as its staff level, in either order.
+async fn wait_say_and_admin(
+    client: &mut Client,
+    text: &str,
+    channel: &str,
+    level: Option<heimdall_proto::moderation::Level>,
+) {
     let text = text.to_lowercase();
     let (mut said, mut listed) = (false, false);
     while !(said && listed) {
@@ -900,7 +905,7 @@ async fn wait_say_and_admin(client: &mut Client, text: &str, channel: &str, admi
                 Event::Say(t) => t.to_lowercase().contains(&text),
                 Event::Lists { channels, .. } => channels
                     .iter()
-                    .any(|c| c.name == channel && c.admin == admin),
+                    .any(|c| c.name == channel && c.level == level),
                 _ => false,
             })
             .await;
@@ -922,26 +927,40 @@ async fn channel_admin_rights_are_handed_on_and_taken() {
         what,
     };
 
-    kim.send(moderate(Moderate::MakeAdmin("Sam".into())));
+    use heimdall_proto::moderation::Level;
+    let make = |level| Moderate::Staff("Sam".into(), Some(level));
+    kim.send(moderate(make(Level::Admin)));
     let said = kim
-        .wait(|e| matches!(e, Event::Say(t) if t.contains("Made Sam") || t.contains("Looking up")))
+        .wait(|e| matches!(e, Event::Say(t) if t.contains("Sam is now an admin") || t.contains("Looking up")))
         .await;
     if matches!(&said, Event::Say(t) if t.contains("Looking up")) {
         tokio::time::sleep(Duration::from_millis(500)).await;
-        kim.send(moderate(Moderate::MakeAdmin("Sam".into())));
-        kim.wait_say("Made Sam").await;
+        kim.send(moderate(make(Level::Admin)));
+        kim.wait_say("Sam is now an admin").await;
     }
     // The lists say Sam is an admin now, for the app's admin commands.
-    wait_say_and_admin(&mut sam, "You are now an admin of General", "General", true).await;
+    wait_say_and_admin(
+        &mut sam,
+        "You are now an admin of General",
+        "General",
+        Some(Level::Admin),
+    )
+    .await;
     sam.send(moderate(Moderate::TalkLimit(7)));
     kim.wait_say("can now be up to 7 seconds").await;
 
     // Taken back: Sam comes off the channel's list of admins, and what
     // Sam signs counts for nothing.
-    kim.send(moderate(Moderate::RemoveAdmin("Sam".into())));
-    wait_say_and_admin(&mut sam, "no longer an admin of General", "General", false).await;
+    kim.send(moderate(Moderate::Staff("Sam".into(), None)));
+    wait_say_and_admin(
+        &mut sam,
+        "no longer on the staff of General",
+        "General",
+        None,
+    )
+    .await;
     sam.send(moderate(Moderate::TalkLimit(9)));
-    sam.wait_say("Only admins of General").await;
+    sam.wait_say("Only the staff of General").await;
     // Kim is still one.
     kim.send(moderate(Moderate::TalkLimit(11)));
     sam.wait_say("can now be up to 11 seconds").await;
@@ -957,14 +976,20 @@ async fn admins_changing_the_rules_at_once_both_count() {
         channel: "General".into(),
         what,
     };
-    kim.send(moderate(Moderate::MakeAdmin("Sam".into())));
+    kim.send(moderate(Moderate::Staff(
+        "Sam".into(),
+        Some(heimdall_proto::moderation::Level::Admin),
+    )));
     let said = kim
-        .wait(|e| matches!(e, Event::Say(t) if t.contains("Made Sam") || t.contains("Looking up")))
+        .wait(|e| matches!(e, Event::Say(t) if t.contains("Sam is now an admin") || t.contains("Looking up")))
         .await;
     if matches!(&said, Event::Say(t) if t.contains("Looking up")) {
         tokio::time::sleep(Duration::from_millis(500)).await;
-        kim.send(moderate(Moderate::MakeAdmin("Sam".into())));
-        kim.wait_say("Made Sam").await;
+        kim.send(moderate(Moderate::Staff(
+            "Sam".into(),
+            Some(heimdall_proto::moderation::Level::Admin),
+        )));
+        kim.wait_say("Sam is now an admin").await;
     }
     sam.wait_say("You are now an admin of General").await;
 

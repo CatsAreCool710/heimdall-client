@@ -1323,6 +1323,31 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         });
     }
 
+    /// Joins the channels the server has everyone join, each once: one
+    /// this account left is not joined again.
+    pub(super) fn join_server_channels(&mut self, names: Vec<String>) -> Vec<Out> {
+        let mut out = Vec::new();
+        let mut joined = Vec::new();
+        for name in names.into_iter().take(heimdall_proto::MAX_AUTO_JOIN) {
+            let name = one_line(&name, 64);
+            let key = heimdall_proto::channel_key(&name);
+            if heimdall_proto::validate_channel_name(&name).is_err()
+                || self.vault.server_channels_joined.contains(&key)
+            {
+                continue;
+            }
+            joined.push(key);
+            if !self.has_channel(&name) {
+                self.channel_asks.insert(name.clone(), false);
+                out.push(room(RoomRequest::ChannelFind { name }));
+            }
+        }
+        if !joined.is_empty() {
+            out.extend(self.edit(move |v| v.server_channels_joined.extend(joined.clone())));
+        }
+        out
+    }
+
     pub(super) fn set_auto_join(&mut self, on: bool) -> Vec<Out> {
         self.say(if on {
             "Invitations from verified contacts now join you at once."

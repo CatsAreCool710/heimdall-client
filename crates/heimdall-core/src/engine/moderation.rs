@@ -11,7 +11,7 @@
 use heimdall_e2ee::AccountSecret;
 use heimdall_proto::RoomRequest;
 use heimdall_proto::moderation::{
-    Admin, ChannelState, NextRoster, Policy, RosterPin, SignedRoster,
+    Admin, ChannelState, Level, NextRoster, Policy, RosterPin, SignedRoster,
 };
 
 use super::{Mic, Out, Session, Speaker, Target, room};
@@ -57,8 +57,9 @@ pub(super) enum RuleChange {
     TalkLimit(u32),
     Ban(String),
     Unban(String),
-    /// A new admin: their address and identity key.
-    AddAdmin(Admin),
+    /// Someone on the staff, new or at a new level: their address,
+    /// identity key and level.
+    SetStaff(Admin),
     RemoveAdmin(String),
     /// Nothing but a new version: a new channel's first rules.
     Start,
@@ -81,12 +82,16 @@ impl RuleChange {
                 admins.retain(|a| !same_address(&a.address, address));
             }
             RuleChange::Unban(address) => p.banned.retain(|b| !same_address(b, address)),
-            RuleChange::AddAdmin(admin) => {
-                if !admins
-                    .iter()
-                    .any(|a| a.key == admin.key || same_address(&a.address, &admin.address))
+            RuleChange::SetStaff(admin) => {
+                match admins
+                    .iter_mut()
+                    .find(|a| a.key == admin.key || same_address(&a.address, &admin.address))
                 {
-                    admins.push(admin.clone());
+                    Some(a) if a.key == admin.key => a.level = admin.level,
+                    // Another key at that address: theirs is the one
+                    // checked now.
+                    Some(a) => *a = admin.clone(),
+                    None => admins.push(admin.clone()),
                 }
             }
             RuleChange::RemoveAdmin(address) => {
@@ -132,11 +137,11 @@ pub enum Moderate {
     /// Put someone out and keep them out.
     Ban(String),
     Unban(String),
-    /// Make someone an admin: their identity key goes on the channel's
-    /// list of admins.
-    MakeAdmin(String),
-    /// Take someone's admin rights: they come off the list of admins.
-    RemoveAdmin(String),
+    /// Put someone on the channel's staff at a level, or change theirs;
+    /// `None` takes them off. Their identity key goes on the roster.
+    Staff(String, Option<Level>),
+    /// Close the channel for everyone: owners only.
+    Close,
     /// How long the server keeps the channel's history.
     History(heimdall_proto::Retention),
     /// The least and most voice quality members send at; `None` for any.
@@ -184,13 +189,27 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
     }
 
-    /// Whether this account is an admin of `channel`: its identity key is
-    /// on the roster trusted for it.
+    /// This account's level on `channel`'s staff: its identity key on the
+    /// roster trusted for it.
+    pub(super) fn my_level(&self, channel: &str) -> Option<Level> {
+        let mine = self.keys.secret().map(|s| s.identity_key())?;
+        self.channel_admins(channel)
+            .iter()
+            .find(|a| a.key == mine)
+            .map(|a| a.level)
+    }
+
+    /// Whether this account is on `channel`'s staff at any level.
     pub(super) fn is_admin_of(&self, channel: &str) -> bool {
-        let Some(mine) = self.keys.secret().map(|s| s.identity_key()) else {
-            return false;
-        };
-        self.channel_admins(channel).iter().any(|a| a.key == mine)
+        self.my_level(channel).is_some()
+    }
+
+    /// The level of whoever is at `address` on `channel`'s staff.
+    fn level_of(&self, channel: &str, address: &str) -> Option<Level> {
+        self.channel_admins(channel)
+            .iter()
+            .find(|a| heimdall_proto::same_address(&a.address, address))
+            .map(|a| a.level)
     }
 
     /// The account secret to sign admin actions in room `id` with: there
@@ -234,6 +253,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         let admins = vec![Admin {
             address: self.address.clone(),
             key: secret.identity_key(),
+            level: Level::Owner,
         }];
         let signed = secret.sign_roster(&NextRoster::first(room).roster(admins.clone()));
         let pin = RosterPin {
@@ -277,7 +297,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             .get(id)
             .and_then(|r| r.channel.clone())
             .unwrap_or_default();
-        let was_admin = self.is_admin_of(&name);
+        let was_level = self.my_level(&name);
         // The chain of rosters must lead on from the roster this account
         // accepted before. The first one seen for a channel is trusted
         // from then on, as a contact's key is.
@@ -381,13 +401,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 "Turns in {name} can now be up to {talk_limit} seconds."
             ));
         }
-        // The roster changed who the admins are: perhaps us.
-        let is_admin = self.is_admin_of(&name);
-        if is_admin != was_admin {
-            self.say(if is_admin {
-                format!("You are now an admin of {name}.")
-            } else {
-                format!("You are no longer an admin of {name}.")
+        // The roster changed who the staff are: perhaps us.
+        let level = self.my_level(&name);
+        if level != was_level {
+            self.say(match level {
+                Some(level) => format!("You are now {} of {name}.", article(Some(level))),
+                None => format!("You are no longer on the staff of {name}."),
             });
             // The lists say which channels we admin.
             self.lists_changed();
@@ -428,8 +447,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         if !self.pending_rules.contains_key(id) {
             return Vec::new();
         }
+        // Rules are an admin's or an owner's to sign.
         let name = match self.rooms.get(id).map(|r| r.conversation.clone()) {
-            Some(Target::Channel(name)) if self.is_admin_of(&name) => name,
+            Some(Target::Channel(name)) if self.my_level(&name) >= Some(Level::Admin) => name,
             _ => {
                 // No longer an admin, or no longer in the channel.
                 self.pending_rules.remove(id);
@@ -467,8 +487,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         for change in &pending.changes {
             change.apply(&mut rules, &mut admins);
         }
-        // A channel is never left without admins.
-        if admins.is_empty() || admins.len() > heimdall_proto::moderation::MAX_ADMINS {
+        // A channel is never left without an owner.
+        if !admins.iter().any(|a| a.level == Level::Owner)
+            || admins.len() > heimdall_proto::moderation::MAX_ADMINS
+        {
             admins = before.clone();
         }
         let request = if admins == before {
@@ -627,9 +649,41 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         if what == Moderate::Show {
             return self.show_rules(channel, &id);
         }
-        if !self.is_admin_of(channel) {
-            self.say(format!("Only admins of {channel} can do that."));
+        let Some(mine) = self.my_level(channel) else {
+            self.say(format!("Only the staff of {channel} can do that."));
             return Vec::new();
+        };
+        let needs = match &what {
+            Moderate::Show | Moderate::Kick(_) => Level::Moderator,
+            Moderate::TalkLimit(_)
+            | Moderate::Ban(_)
+            | Moderate::Unban(_)
+            | Moderate::History(_)
+            | Moderate::Quality(_)
+            | Moderate::Welcome(_)
+            | Moderate::Staff(..) => Level::Admin,
+            Moderate::MakePrivate | Moderate::MakePublic | Moderate::Close => Level::Owner,
+        };
+        if mine < needs {
+            self.say(format!(
+                "Only {} of {channel} can do that.",
+                match needs {
+                    Level::Admin => "admins and owners",
+                    _ => "owners",
+                }
+            ));
+            return Vec::new();
+        }
+        // Nobody acts on someone above them.
+        if let Moderate::Kick(name) | Moderate::Ban(name) = &what {
+            let address = self.contact_address(name);
+            if self.level_of(channel, &address) > Some(mine) {
+                self.say(format!(
+                    "{name} is {} of {channel}, above you.",
+                    article(self.level_of(channel, &address))
+                ));
+                return Vec::new();
+            }
         }
         let (Some(admin), Some(challenge)) = (self.acting_admin(&id), self.challenge.clone())
         else {
@@ -683,63 +737,13 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 self.say(format!("{name} may join {channel} again."));
                 self.publish(&id, RuleChange::Unban(address))
             }
-            Moderate::MakeAdmin(name) => {
-                let address = self.contact_address(&name);
-                if self
-                    .channel_admins(channel)
-                    .iter()
-                    .any(|a| heimdall_proto::same_address(&a.address, &address))
-                {
-                    self.say(format!("{name} is an admin of {channel} already."));
-                    return Vec::new();
-                }
-                // Their identity key goes on the list: never one that is
-                // not the key trusted for a contact.
-                let (identity, trust) = match self.sealing_identity(&address, &name) {
-                    Ok(found) => found,
-                    Err(out) => return out,
-                };
-                let mut out = Vec::new();
-                // Someone not in the channel yet gets an invitation too.
-                if !self.keys.members(&id).iter().any(|m| m.address == address) {
-                    out.extend(self.invite_to_channel(channel, &name));
-                }
-                out.extend(self.publish(
-                    &id,
-                    RuleChange::AddAdmin(Admin {
-                        address,
-                        key: identity.identity_key,
-                    }),
-                ));
-                self.say(if trust == super::channels::Trust::Stranger {
-                    format!(
-                        "Made {name} an admin of {channel}. {name} is not in your contacts, so nobody has verified the keys the admin rights went to. Add {name} and compare safety words to be sure."
-                    )
-                } else {
-                    format!("Made {name} an admin of {channel}.")
-                });
-                out
-            }
-            Moderate::RemoveAdmin(name) => {
-                let address = self.contact_address(&name);
-                let admins = self.channel_admins(channel);
-                if !admins
-                    .iter()
-                    .any(|a| heimdall_proto::same_address(&a.address, &address))
-                {
-                    self.say(format!("{name} is not an admin of {channel}."));
-                    return Vec::new();
-                }
-                if admins.len() == 1 {
-                    self.say(format!(
-                        "{channel} needs at least one admin. Make someone else an admin first."
-                    ));
-                    return Vec::new();
-                }
-                // One more roster, without them: what they sign as an
-                // admin from now on counts for nothing.
-                self.say(format!("{name} is no longer an admin of {channel}."));
-                self.publish(&id, RuleChange::RemoveAdmin(address))
+            Moderate::Staff(name, level) => self.set_staff(channel, &id, &name, level, mine),
+            Moderate::Close => {
+                self.say(format!("Closing {channel} for everyone."));
+                vec![room(RoomRequest::CloseChannel {
+                    room: id.clone(),
+                    signature: admin.sign_admin_action(&challenge, &id, "close"),
+                })]
             }
             Moderate::History(retention) => {
                 self.say(format!(
@@ -777,6 +781,91 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 self.start_move(&id, channel, true)
             }
         }
+    }
+
+    /// Puts `name` on `channel`'s staff at `level`, changes theirs, or
+    /// (`None`) takes them off, as someone at level `mine`: an owner any,
+    /// an admin only moderators.
+    fn set_staff(
+        &mut self,
+        channel: &str,
+        id: &str,
+        name: &str,
+        level: Option<Level>,
+        mine: Level,
+    ) -> Vec<Out> {
+        let address = self.contact_address(name);
+        let now = self.level_of(channel, &address);
+        if now == level {
+            self.say(match level {
+                Some(l) => format!("{name} is {} of {channel} already.", article(Some(l))),
+                None => format!("{name} is not on the staff of {channel}."),
+            });
+            return Vec::new();
+        }
+        if mine < Level::Owner && (now > Some(Level::Moderator) || level > Some(Level::Moderator)) {
+            self.say(format!(
+                "Admins choose moderators; only owners of {channel} choose its admins and owners."
+            ));
+            return Vec::new();
+        }
+        let admins = self.channel_admins(channel);
+        let owners_left = admins
+            .iter()
+            .filter(|a| {
+                a.level == Level::Owner && !heimdall_proto::same_address(&a.address, &address)
+            })
+            .count();
+        if now == Some(Level::Owner) && level != Some(Level::Owner) && owners_left == 0 {
+            self.say(format!(
+                "{channel} needs at least one owner. Make someone else an owner first."
+            ));
+            return Vec::new();
+        }
+        let Some(level) = level else {
+            // One more roster, without them: what they sign as staff from
+            // now on counts for nothing.
+            self.say(format!("{name} is no longer on the staff of {channel}."));
+            return self.publish(id, RuleChange::RemoveAdmin(address));
+        };
+        let key = match admins
+            .iter()
+            .find(|a| heimdall_proto::same_address(&a.address, &address))
+        {
+            Some(a) => a.key.clone(),
+            None => {
+                // Their identity key goes on the roster: never one that
+                // is not the key trusted for a contact.
+                let (identity, trust) = match self.sealing_identity(&address, name) {
+                    Ok(found) => found,
+                    Err(out) => return out,
+                };
+                if trust == super::channels::Trust::Stranger {
+                    self.say(format!(
+                        "{name} is not in your contacts, so nobody has verified the keys this goes to. Add {name} and compare safety words to be sure."
+                    ));
+                }
+                identity.identity_key
+            }
+        };
+        let mut out = Vec::new();
+        // Someone not in the channel yet gets an invitation too.
+        if !self.keys.members(id).iter().any(|m| m.address == address) {
+            out.extend(self.invite_to_channel(channel, name));
+        }
+        self.say(format!(
+            "{name} is now {} of {channel}.",
+            article(Some(level))
+        ));
+        out.extend(self.publish(
+            id,
+            RuleChange::SetStaff(Admin {
+                address,
+                key,
+                level,
+            }),
+        ));
+        out
     }
 
     /// Asks the server to put every connection of `address` out of the
@@ -839,13 +928,24 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         let mut parts = Vec::new();
         let admins = self.channel_admins(channel);
         if admins.is_empty() {
-            parts.push("No admins.".into());
-        } else {
-            let names: Vec<String> = admins.iter().map(|a| self.display(&a.address)).collect();
-            parts.push(format!("Admins: {}.", names.join(", ")));
+            parts.push("No staff.".into());
         }
-        if self.is_admin_of(channel) {
-            parts.push("You are an admin.".into());
+        for (level, heading) in [
+            (Level::Owner, "Owners"),
+            (Level::Admin, "Admins"),
+            (Level::Moderator, "Moderators"),
+        ] {
+            let names: Vec<String> = admins
+                .iter()
+                .filter(|a| a.level == level)
+                .map(|a| self.display(&a.address))
+                .collect();
+            if !names.is_empty() {
+                parts.push(format!("{heading}: {}.", names.join(", ")));
+            }
+        }
+        if let Some(level) = self.my_level(channel) {
+            parts.push(format!("You are {}.", article(Some(level))));
         }
         if info.talk_limit > 0 {
             parts.push(format!("Turns up to {} seconds.", info.talk_limit));
@@ -876,7 +976,22 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 super::describe_retention(&r.retention)
             ));
         }
+        // What the channel may keep at most: the server's own limit.
+        parts.push(format!(
+            "Channels here keep at most {}.",
+            super::describe_retention(&self.server_retention)
+        ));
         self.say(format!("{channel}: {}", parts.join(" ")));
         Vec::new()
+    }
+}
+
+/// "an owner", "an admin", "a moderator", or "a member".
+pub(super) fn article(level: Option<Level>) -> &'static str {
+    match level {
+        Some(Level::Owner) => "an owner",
+        Some(Level::Admin) => "an admin",
+        Some(Level::Moderator) => "a moderator",
+        None => "a member",
     }
 }

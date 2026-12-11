@@ -2,12 +2,13 @@
 //! line client, its one-shot commands and the terminal UI share it.
 
 use crate::engine::{
-    Command, ContactRequestInfo, Event, InvitationInfo, Moderate, TalkMode, describe_status,
-    volume_words,
+    Command, ContactRequestInfo, Event, InvitationInfo, Moderate, ServerChannelAction, TalkMode,
+    describe_status, volume_words,
 };
 use heimdall_proto::{
     AdminRequest, ChannelInfo, ClientMessage, ContactInfo, DeviceInfo, InviteInfo, InviteRequest,
-    Retention, SecurityEvent, SecurityRequest, SignupMode, Status, Target, is_echo,
+    Retention, SecurityEvent, SecurityRequest, ServerRole, SignupMode, Status, Target, is_echo,
+    moderation::Level,
 };
 
 /// A row of the conversation list.
@@ -640,6 +641,28 @@ fn settings_change(rest: &str) -> Result<heimdall_proto::SettingsChange, String>
         "invite-days" => c.invite_days = Some(number()?),
         "invites-per-member" => c.invites_per_member = Some(number()?),
         "announcement-days" => c.announcement_days = Some(number()?),
+        "public-channels" | "private-channels" => {
+            let makers = heimdall_proto::ChannelMakers::named(value)
+                .ok_or_else(|| format!("{key} is everyone, staff or nobody."))?;
+            if key == "public-channels" {
+                c.public_channels = Some(makers);
+            } else {
+                c.private_channels = Some(makers);
+            }
+        }
+        "channels-per-account" => c.channels_per_account = Some(number()?),
+        "members-per-channel" => c.members_per_channel = Some(number()?),
+        "auto-join" => {
+            c.auto_join = Some(if value.eq_ignore_ascii_case("none") {
+                Vec::new()
+            } else {
+                value
+                    .split(',')
+                    .map(|n| n.trim().to_string())
+                    .filter(|n| !n.is_empty())
+                    .collect()
+            })
+        }
         _ => {
             return Err(format!(
                 "No server setting {key}. They are {SETTING_NAMES}."
@@ -649,19 +672,17 @@ fn settings_change(rest: &str) -> Result<heimdall_proto::SettingsChange, String>
     Ok(c)
 }
 
-const SETTING_NAMES: &str = "name, signups, turn, text-days, text-count, voice-hours, voice-count, member-invites, invite-days, invites-per-member or announcement-days";
+const SETTING_NAMES: &str = "name, signups, turn, text-days, text-count, voice-hours, voice-count, member-invites, invite-days, invites-per-member, announcement-days, public-channels, private-channels, channels-per-account, members-per-channel or auto-join";
 
 pub fn accounts_line(accounts: &[heimdall_proto::AccountInfo]) -> String {
     let names: Vec<String> = accounts
         .iter()
         .map(|a| {
             let mut n = a.name.clone();
-            for (on, word) in [
-                (a.owner, " (owner)"),
-                (a.admin && !a.owner, " (admin)"),
-                (a.bot, " (bot)"),
-                (a.disabled, " (disabled)"),
-            ] {
+            if let Some(role) = a.role {
+                n.push_str(&format!(" ({})", role.name()));
+            }
+            for (on, word) in [(a.bot, " (bot)"), (a.disabled, " (disabled)")] {
                 if on {
                     n.push_str(word);
                 }
@@ -1087,7 +1108,7 @@ fn command(group: &str, word: &str, rest: &str, ctx: &Context) -> Input {
                 (_, Err(e)) => Input::Say(e),
             }
         }
-        "admin" => Input::AdminShow,
+        "admin" | "reports" => Input::AdminShow,
         "words" | "verify" | "unverify" | "accept" => match contact(rest, ctx) {
             Ok(name) => Input::Engine(match word {
                 "words" => Command::SafetyWords(name),
@@ -1200,11 +1221,71 @@ fn command(group: &str, word: &str, rest: &str, ctx: &Context) -> Input {
             Err(e) => Input::Say(e),
         },
         "turn" => need("the longest turn, as in 90s or 2m"),
-        "make-admin" | "remove-admin" if !rest.is_empty() => admin(AdminRequest::SetAdmin {
+        // Short for server staff NAME admin, and NAME none.
+        "make-admin" | "remove-admin" if !rest.is_empty() => admin(AdminRequest::SetRole {
             name: rest.to_string(),
-            admin: word == "make-admin",
+            role: (word == "make-admin").then_some(ServerRole::Admin),
         }),
         "make-admin" | "remove-admin" => need("the account's name"),
+        "staff" => match rest.rsplit_once(char::is_whitespace) {
+            Some((name, role)) => match role.to_lowercase().as_str() {
+                "none" | "off" => admin(AdminRequest::SetRole {
+                    name: name.trim().to_string(),
+                    role: None,
+                }),
+                word => match ServerRole::named(word) {
+                    Some(role) => admin(AdminRequest::SetRole {
+                        name: name.trim().to_string(),
+                        role: Some(role),
+                    }),
+                    None => need("the account's name and moderator, admin or none"),
+                },
+            },
+            None => need("the account's name and moderator, admin or none"),
+        },
+        "channels" => admin(AdminRequest::Channels),
+        "close" if !rest.is_empty() => Input::Confirm(
+            Command::ServerChannel(ServerChannelAction::Close, rest.to_string()),
+            format!(
+                "Close {rest} for everyone? Its history and settings are deleted on the server, and this cannot be undone."
+            ),
+        ),
+        "close" => need("the channel's name, or its room from server channels"),
+        // server channel-remove NAME from CHANNEL, server channel-allow
+        // NAME in CHANNEL.
+        "channel-remove" | "channel-allow" => {
+            let joiner = if word == "channel-remove" { " from " } else { " in " };
+            let lower = rest.to_lowercase();
+            match lower.rfind(joiner) {
+                Some(at) if at > 0 => {
+                    let name = rest[..at].trim().to_string();
+                    let channel = rest[at + joiner.len()..].trim().to_string();
+                    Input::Engine(Command::ServerChannel(
+                        if word == "channel-remove" {
+                            ServerChannelAction::Remove(name)
+                        } else {
+                            ServerChannelAction::Allow(name)
+                        },
+                        channel,
+                    ))
+                }
+                _ => need(&format!("the account's name, then{joiner}the channel")),
+            }
+        }
+        "block" | "unblock" if !rest.is_empty() => admin(if word == "block" {
+            AdminRequest::BlockName {
+                name: rest.to_string(),
+            }
+        } else {
+            AdminRequest::UnblockName {
+                name: rest.to_string(),
+            }
+        }),
+        "block" | "unblock" => need("the channel name"),
+        "dismiss" => match rest.parse::<i64>() {
+            Ok(id) => admin(AdminRequest::DismissReport { id }),
+            Err(_) => need("the report's number from server reports"),
+        },
         "approve" | "reject" | "approve-bot" | "reject-bot" | "disable" | "enable"
             if !rest.is_empty() =>
         {
@@ -1613,6 +1694,9 @@ fn confirm_moderation(channel: &str, what: &Moderate, ctx: &Context) -> Option<S
             "Ban {who} from {channel}? They are put out and kept out, and the channel moves to a new key."
         ),
         Moderate::Ban(who) => format!("Ban {who} from {channel}? They are put out and kept out."),
+        Moderate::Close => format!(
+            "Close {channel} for everyone? Its history and settings are deleted on the server, and this cannot be undone."
+        ),
         _ => return None,
     })
 }
@@ -1646,7 +1730,21 @@ fn in_channel<'a>(args: &'a str, ctx: &Context) -> (&'a str, Option<&'a str>) {
     }
 }
 
-/// A channel admin's subcommand, with what follows it.
+const STAFF_NEEDED: &str =
+    "Type channel staff followed by the person's address and owner, admin, moderator or none.";
+
+/// Someone put on a channel's staff at `level`, or (`None`) off it.
+fn who_level(what: &str, arg: &str, level: Option<Level>) -> Result<Moderate, String> {
+    if arg.is_empty() {
+        Err(format!(
+            "Type channel {what} followed by the person's address."
+        ))
+    } else {
+        Ok(Moderate::Staff(arg.to_string(), level))
+    }
+}
+
+/// A channel staff subcommand, with what follows it.
 fn moderate(what: &str, arg: &str) -> Result<Moderate, String> {
     let args: Vec<&str> = arg.split_whitespace().collect();
     let who = |make: fn(String) -> Moderate| {
@@ -1672,8 +1770,26 @@ fn moderate(what: &str, arg: &str) -> Result<Moderate, String> {
         "kick" => who(Moderate::Kick),
         "ban" => who(Moderate::Ban),
         "unban" => who(Moderate::Unban),
-        "admin" => who(Moderate::MakeAdmin),
-        "unadmin" => who(Moderate::RemoveAdmin),
+        "close" if !arg.is_empty() => {
+            Err("Type channel close, or channel close followed by the channel's name.".into())
+        }
+        "close" => Ok(Moderate::Close),
+        // Short for channel staff NAME admin, and so on.
+        "owner" | "admin" | "moderator" | "mod" => {
+            let level = Level::named(if what == "mod" { "moderator" } else { what });
+            who_level(what, arg, level)
+        }
+        "unadmin" | "unstaff" => who_level(what, arg, None),
+        "staff" => match arg.rsplit_once(char::is_whitespace) {
+            Some((name, level)) => match level.to_lowercase().as_str() {
+                "none" | "off" | "member" => who_level(what, name.trim(), None),
+                word => match Level::named(word) {
+                    Some(level) => who_level(what, name.trim(), Some(level)),
+                    None => Err(STAFF_NEEDED.into()),
+                },
+            },
+            None => Err(STAFF_NEEDED.into()),
+        },
         "keep" => retention(&args).map(Moderate::History),
         "quality" => channel_quality(arg),
         other => Err(format!(
@@ -2845,13 +2961,14 @@ mod tests {
         }
         assert!(matches!(
             run("server make-admin Sam", None),
-            Input::Engine(Command::Send(ClientMessage::Admin(AdminRequest::SetAdmin { name, admin: true }))) if name == "Sam"
+            Input::Engine(Command::Send(ClientMessage::Admin(AdminRequest::SetRole { name, role: Some(ServerRole::Admin) }))) if name == "Sam"
         ));
         assert!(matches!(
             run("server remove-admin Sam", None),
-            Input::Engine(Command::Send(ClientMessage::Admin(
-                AdminRequest::SetAdmin { admin: false, .. }
-            )))
+            Input::Engine(Command::Send(ClientMessage::Admin(AdminRequest::SetRole {
+                role: None,
+                ..
+            })))
         ));
         assert!(matches!(run("server restart", None), Input::Say(_)));
     }
