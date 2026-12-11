@@ -127,6 +127,11 @@ pub fn allowed(command: &Command) -> bool {
             | Command::SetReadAloud(..)
             | Command::SafetyWords(_)
             | Command::Send(ClientMessage::Admin(_))
+            // Server staff's channel tools, reports, and a channel's staff
+            // for an app's channel settings.
+            | Command::ServerChannel(..)
+            | Command::Report { .. }
+            | Command::ChannelStaff(_)
             // Server invitations (the server decides who may make them) and
             // the list of devices. Changing the password, forgetting a
             // device and signing up stay with the program running Heimdall.

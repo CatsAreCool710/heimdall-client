@@ -179,6 +179,21 @@ pub fn talking_said(
     }
 }
 
+/// What a terminal says at login to someone on the server's staff.
+pub fn staff_greeting(role: ServerRole) -> &'static str {
+    match role {
+        ServerRole::Owner => {
+            "You own this server: type server for its settings, accounts and reports, and help for the staff commands."
+        }
+        ServerRole::Admin => {
+            "You are a server admin: type server for its accounts, sign-ups and reports, and help for the staff commands."
+        }
+        ServerRole::Moderator => {
+            "You are a server moderator: type server reports for reports, server channels for its channels, and help for the staff commands."
+        }
+    }
+}
+
 /// "an owner", "an admin" or "a moderator", of a channel's staff.
 pub fn level_article(level: Level) -> &'static str {
     match level {
