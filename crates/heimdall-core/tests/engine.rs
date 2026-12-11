@@ -329,16 +329,23 @@ async fn logging_in_through_the_web_page() {
     assert!(page.contains("close this tab"), "{page}");
     let token = waiting.await.unwrap().unwrap();
 
+    // The account's first device: logging in through the browser sets up
+    // its keys, as a password login does, and the conversations open.
+    let dir = tempfile::tempdir().unwrap();
     let mut c = Client::start_with(Login {
         server: server.to_string(),
         username: String::new(),
         secret: Secret::Token(token),
         remember_as: None,
-        key_store: None,
+        key_store: Some(dir.path().join("kim.db")),
         keep_trying: false,
     });
     let connected = c.wait(|e| matches!(e, Event::Connected { .. })).await;
     assert!(matches!(&connected, Event::Connected { name, .. } if name == "Kim"));
+    let Event::Lists { contacts, .. } = c.wait(|e| matches!(e, Event::Lists { .. })).await else {
+        unreachable!()
+    };
+    assert_eq!(contacts[0].name, "Echo");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2577,7 +2584,9 @@ async fn asked_to_keep_trying_a_first_connection_waits_for_the_server() {
     });
     kim.wait(|e| *e == Event::Reconnecting).await;
     server.start_again().await;
-    kim.wait(|e| {
+    // A try that came just before the server was back waits its backoff,
+    // with jitter, before the next.
+    kim.wait_up_to(Duration::from_secs(20), |e| {
         assert!(!matches!(e, Event::Closed(_)), "gave up: {e:?}");
         matches!(e, Event::Connected { resumed: false, .. })
     })

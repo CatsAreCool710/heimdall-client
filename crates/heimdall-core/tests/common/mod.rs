@@ -429,9 +429,15 @@ impl Client {
 
     /// Waits for an event matching `want`, returning it.
     pub async fn wait(&mut self, want: impl Fn(&Event) -> bool) -> Event {
+        self.wait_up_to(Duration::from_secs(5), want).await
+    }
+
+    /// As [`Client::wait`], allowing `each` between events: for waits
+    /// that span a reconnect, whose backoff with jitter can pass 5 seconds.
+    pub async fn wait_up_to(&mut self, each: Duration, want: impl Fn(&Event) -> bool) -> Event {
         let mut seen = Vec::new();
         loop {
-            let got = tokio::time::timeout(Duration::from_secs(5), self.events.recv()).await;
+            let got = tokio::time::timeout(each, self.events.recv()).await;
             if let Ok(Some(e @ Event::Lists { .. })) = &got {
                 self.lists = Some(e.clone());
             }

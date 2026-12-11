@@ -38,8 +38,11 @@ pub const NO_WEB_LOGIN: &str =
 /// 8252 asks, and the app listens on one the system picks.
 const LOOPBACK: &str = "http://127.0.0.1/callback";
 /// What first-party apps ask for. The server leaves admin out of the page
-/// for accounts that are not admins.
-const SCOPES: [&str; 3] = ["read", "talk", "admin"];
+/// for accounts that are not admins. `account` makes this app one of the
+/// account's devices, as a password login does: the server trades the
+/// token for a device token at the first login, so the app can set up and
+/// open the account's keys. Other apps ask for less, and may only talk.
+const SCOPES: [&str; 4] = ["read", "talk", "admin", "account"];
 /// How long a browser login waits for the person, unless cancelled.
 pub const BROWSER_WAIT: Duration = Duration::from_secs(15 * 60);
 
@@ -534,7 +537,7 @@ mod tests {
                     }
                     "/oauth/device" => {
                         assert_eq!(get("client_id"), "app-1");
-                        assert_eq!(get("scope"), "read talk admin");
+                        assert_eq!(get("scope"), "read talk admin account");
                         json(
                             serde_json::json!({
                                 "device_code": "secret-device-code",
