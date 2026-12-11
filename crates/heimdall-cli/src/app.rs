@@ -1390,6 +1390,19 @@ fn input_loop(
                 },
             )
         };
+        // An item to delete becomes what deleting it takes.
+        let input = match input {
+            Input::DeleteItem { item, everywhere } => {
+                let s = state.lock();
+                commands::delete_item(
+                    s.shown_of.clone(),
+                    item.of(&s.shown),
+                    everywhere,
+                    commands::staff_of(&s.items, s.shown_of.as_ref()),
+                )
+            }
+            other => other,
+        };
         match input {
             Input::Toggle => toggle(&state, &engine, printer),
             Input::TalkTo(target) => {
@@ -1437,6 +1450,8 @@ fn input_loop(
                 Err(text) => out!("{}", printable(&text)),
             },
             Input::Original(item) => out!("{}", printable(&original(&state.lock(), item))),
+            // Made into what deleting it takes, above.
+            Input::DeleteItem { .. } => {}
             Input::ReportItem { item, reason } => {
                 let command = {
                     let s = state.lock();

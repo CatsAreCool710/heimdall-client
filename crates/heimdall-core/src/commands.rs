@@ -512,6 +512,12 @@ pub enum Input {
         item: Pick,
         reason: String,
     },
+    /// Delete an item of the history last shown from this device, or with
+    /// `everywhere` for everyone (`history delete N [everyone]`).
+    DeleteItem {
+        item: Pick,
+        everywhere: bool,
+    },
     /// Log out for good on this computer.
     Logout,
     /// Ask for the current and the new password, unseen, and change it.
@@ -642,6 +648,25 @@ fn history_item(sub: &str, args: &str) -> Input {
             item,
             reason: text.to_string(),
         },
+        ("delete", Some(item)) if text.is_empty() => Input::DeleteItem {
+            item,
+            everywhere: false,
+        },
+        ("delete", Some(item))
+            if matches!(
+                text.to_lowercase().as_str(),
+                "everyone" | "everywhere" | "for everyone" | "all"
+            ) =>
+        {
+            Input::DeleteItem {
+                item,
+                everywhere: true,
+            }
+        }
+        ("delete", _) => Input::Say(
+            "Type history delete and the number of the item in the history shown (or last) to delete it from this device; add everyone to delete it for everyone."
+                .into(),
+        ),
         ("report", _) => Input::Say(
             "Type history report, the number of the item in the history shown (or last), then why you are reporting it. Its words are copied into the report."
                 .into(),
@@ -705,6 +730,42 @@ pub fn report_item(
         reason: reason.to_string(),
         quoted: Some(found.line()),
     })
+}
+
+/// `history delete N [everyone]`: the command deleting item `found` of the
+/// history of `to`. For everyone it is one's own, or anyone's for a
+/// channel's staff (`staff`), and asked about first.
+pub fn delete_item(
+    to: Option<Target>,
+    found: Result<&crate::history::HistoryItem, String>,
+    everywhere: bool,
+    staff: bool,
+) -> Input {
+    let found = match found {
+        Ok(found) => found,
+        Err(e) => return Input::Say(e),
+    };
+    let Some(conversation) = to else {
+        return Input::Say("Show the conversation's history first: type history.".into());
+    };
+    let command = Command::DeleteItem {
+        conversation: conversation.clone(),
+        id: found.id,
+        everywhere,
+    };
+    if !everywhere {
+        return Input::Engine(command);
+    }
+    if !found.own && !(staff && matches!(conversation, Target::Channel(_))) {
+        return Input::Say(
+            "Only its sender, or a channel's staff, can delete it for everyone.".into(),
+        );
+    }
+    Input::Confirm(
+        command,
+        "Delete this for everyone? The server deletes it, and others' devices stop showing it."
+            .into(),
+    )
 }
 
 /// `history react N EMOJI`: the command for item `found` of the history
@@ -1078,7 +1139,7 @@ Channels: channel create NAME, or channel create private NAME for an invite-only
   channel mute and channel unmute mute or unmute its notifications (messages and nudges). channel voice off (or mute) mutes voice in it; channel voice on (or unmute) unmutes it. channel read on, off or default reads its messages aloud or not, whatever the app setting. channel volume PERCENT sets how loud it plays on every device of your account, 0 to 200, or default; a contact's own volume counts too. channel volume here PERCENT sets it for this computer only; channel volume here account follows the account's again. channel pin and channel unpin put it at the top of the lists or not, on every device; channel pin here and channel unpin here on this device only; channel pin here account follows the account's again.
   channel invites lists channel invites waiting; channel invites join N or decline N answers one; channel invites auto on joins those from verified contacts automatically, auto off has them wait.
 Contacts: contact add ADDRESS, contact remove [NAME], contact words [NAME] shows the safety words, contact verify [NAME], contact unverify [NAME], contact accept [NAME] accepts their new keys. contact requests lists contact requests; contact requests accept N or decline N answers one. contact report NAME REASON tells the server's moderators about someone; channel report NAME REASON does it for someone in the selected channel. contact hear [NAME] says who can hear your conversation. contact mute [NAME] and contact unmute [NAME] mute or unmute their notifications (messages and nudges). contact voice off [NAME] mutes their voice everywhere, channels included; contact voice on [NAME] unmutes it. contact read on, off or default [NAME]. contact volume PERCENT [NAME] sets how loud they play, everywhere, channels too, on every device of your account: 0 to 200, or default. contact volume here PERCENT [NAME] sets it for this computer only; contact volume here account [NAME] follows the account's again. contact pin [NAME] and contact unpin [NAME] put them at the top of the lists or not, on every device; contact pin here [NAME] and contact unpin here [NAME] on this device only; contact pin here account [NAME] follows the account's again. settings set sort added, name, online or recent orders the lists on every device; settings set sort-here does it on this device only, or account to follow the account's.
-History: history [NAME] shows what this device saved, each item with a number. history reply N TEXT answers item N of the history last shown, and history reply last TEXT the newest message from someone else in it; which message it answers is encrypted with the reply. history original N shows the message that item N answers. history react N EMOJI reacts to item N, and the same again removes the reaction. history report N REASON reports whoever sent item N to the server's moderators, with its words copied in as plain text. history emoji WORDS finds emoji by name, with their short codes: a short code such as :thumbsup: becomes the emoji in messages and reactions. history clear [NAME], or history clear all, deletes it from this device. history keep [NAME] DAYS HOURS sets how long the server keeps a conversation's messages and voice; history keep [NAME] off keeps none.
+History: history [NAME] shows what this device saved, each item with a number. history reply N TEXT answers item N of the history last shown, and history reply last TEXT the newest message from someone else in it; which message it answers is encrypted with the reply. history original N shows the message that item N answers. history react N EMOJI reacts to item N, and the same again removes the reaction. history report N REASON reports whoever sent item N to the server's moderators, with its words copied in as plain text. history delete N deletes item N from this device; history delete N everyone deletes it for everyone (your own, or anyone's in a channel where you are staff). history emoji WORDS finds emoji by name, with their short codes: a short code such as :thumbsup: becomes the emoji in messages and reactions. history clear [NAME], or history clear all, deletes it from this device. history keep [NAME] DAYS HOURS sets how long the server keeps a conversation's messages and voice; history keep [NAME] off keeps none.
 Account: account devices lists your logged-in devices; account logout-device N (or forget-device N) logs out number N. account password changes your password and logs out your other devices. account paste asks for a Heimdall link (not shown) and opens it. account link CODE links a new device. account recovery creates a new recovery key. account recover WORDS restores keys on an unlinked device. account startover makes new keys on an unlinked device. account changekeys makes new keys and logs out every other device. account login after a disconnect. account logout forgets this computer's login and keys, after asking.
   account security shows your two-step verification. account totp on sets up an authenticator app; account totp confirm CODE finishes; account totp off CODE turns it off. account backup-codes CODE creates new backup codes. account passkeys lists passkeys; account passkey remove N removes one. account code CODE answers a login that asks for a code. account approve CODE logs in a browser that shows that code.
 Channel staff: channel info lists the staff (owners, admins and moderators) and the rules. Moderators: channel kick NAME removes someone; they can rejoin. Each can end with in CHANNEL.
@@ -1135,6 +1196,16 @@ pub fn highest_level(items: &[Item]) -> Option<Level> {
         .max()
 }
 
+/// Whether this account is on the staff of `to`, a channel in `items`.
+pub fn staff_of(items: &[Item], to: Option<&Target>) -> bool {
+    let Some(Target::Channel(name)) = to else {
+        return false;
+    };
+    items
+        .iter()
+        .any(|i| matches!(i, Item::Channel(c) if c.name == *name && c.level.is_some()))
+}
+
 fn split_word(line: &str) -> (String, &str) {
     match line.split_once(char::is_whitespace) {
         Some((w, r)) => (w.to_lowercase(), r.trim()),
@@ -1154,7 +1225,9 @@ pub fn parse(line: &str, ctx: &Context) -> Input {
         "history" | "hist" => {
             let (sub, args) = split_word(rest);
             match sub.as_str() {
-                "reply" | "original" | "react" | "report" => return history_item(&sub, args),
+                "reply" | "original" | "react" | "report" | "delete" => {
+                    return history_item(&sub, args);
+                }
                 "emoji" => return Input::Say(emoji_lines(args)),
                 "clear" | "keep" | "show" => ("history", sub, args),
                 // history NAME shows that conversation's.
@@ -2711,6 +2784,67 @@ mod tests {
         assert!(report_item(Some(lobby.clone()), Ok(&item(true)), "x").is_err());
         assert!(report_item(Some(lobby.clone()), Ok(&theirs), " ").is_err());
         assert!(report_item(None, Ok(&theirs), "threats").is_err());
+
+        // Deleting: from this device anything; for everyone one's own, or
+        // anyone's in a channel for its staff, asked about first.
+        assert!(matches!(
+            run("history delete 2", None),
+            Input::DeleteItem {
+                item: Pick::Number(2),
+                everywhere: false
+            }
+        ));
+        assert!(matches!(
+            run("history delete last everyone", None),
+            Input::DeleteItem {
+                item: Pick::Last,
+                everywhere: true
+            }
+        ));
+        for line in ["history delete", "history delete 2 later"] {
+            assert!(matches!(run(line, None), Input::Say(_)), "{line}");
+        }
+        let sam = Target::Contact("Sam".into());
+        assert!(matches!(
+            delete_item(Some(sam.clone()), Ok(&theirs), false, false),
+            Input::Engine(Command::DeleteItem {
+                id: 7,
+                everywhere: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            delete_item(Some(sam), Ok(&theirs), true, true),
+            Input::Say(_)
+        ));
+        assert!(matches!(
+            delete_item(Some(lobby.clone()), Ok(&theirs), true, false),
+            Input::Say(_)
+        ));
+        assert!(matches!(
+            delete_item(Some(lobby.clone()), Ok(&theirs), true, true),
+            Input::Confirm(
+                Command::DeleteItem {
+                    everywhere: true,
+                    ..
+                },
+                _
+            )
+        ));
+        assert!(matches!(
+            delete_item(Some(lobby.clone()), Ok(&item(true)), true, false),
+            Input::Confirm(
+                Command::DeleteItem {
+                    everywhere: true,
+                    ..
+                },
+                _
+            )
+        ));
+        assert!(matches!(
+            delete_item(None, Ok(&theirs), false, false),
+            Input::Say(_)
+        ));
     }
 
     #[test]

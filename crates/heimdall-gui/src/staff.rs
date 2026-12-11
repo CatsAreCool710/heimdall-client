@@ -126,6 +126,33 @@ pub(crate) fn new_reports_words(new: usize) -> Option<String> {
     }
 }
 
+/// What to say of sign-ups (`people`) and bots asking to be let in that
+/// were not told of before.
+pub(crate) fn new_requests_words(people: &[String], bots: &[String]) -> Vec<String> {
+    let mut said = Vec::new();
+    match people {
+        [] => {}
+        [one] => said.push(format!(
+            "{one} asks for an account: see Admin, Sign-up requests."
+        )),
+        many => said.push(format!(
+            "{} people ask for an account: see Admin, Sign-up requests.",
+            many.len()
+        )),
+    }
+    match bots {
+        [] => {}
+        [one] => said.push(format!(
+            "The bot {one} asks to be approved: see Admin, Bot requests."
+        )),
+        many => said.push(format!(
+            "{} bots ask to be approved: see Admin, Bot requests.",
+            many.len()
+        )),
+    }
+    said
+}
+
 /// The names in a list of channel names, typed one a line or separated
 /// by commas, each once.
 pub(crate) fn channel_names(typed: &str) -> Vec<String> {
@@ -562,9 +589,29 @@ impl App {
                 "No channel names are blocked.",
             );
         }
-        if let Some(said) = new_reports_words(new)
+        let mut said = Vec::new();
+        if let Some(words) = new_reports_words(new)
             && self.reports_view.is_none()
         {
+            said.push(words);
+        }
+        // Sign-ups and bots wait for admins and owners.
+        if self.role >= Some(ServerRole::Admin) {
+            let people: Vec<String> = admin
+                .pending
+                .iter()
+                .map(|p| p.name.clone())
+                .filter(|n| self.requests_seen.insert(n.clone()))
+                .collect();
+            let bots: Vec<String> = admin
+                .bots
+                .iter()
+                .map(|b| b.name.clone())
+                .filter(|n| self.requests_seen.insert(format!("bot {n}")))
+                .collect();
+            said.extend(new_requests_words(&people, &bots));
+        }
+        for said in said {
             self.say(&said);
         }
     }
@@ -917,6 +964,16 @@ mod tests {
         assert_eq!(told(&mut seen, &[1, 2]), 2);
         assert_eq!(told(&mut seen, &[1, 2, 3]), 1);
         assert_eq!(new_reports_words(0), None);
+        assert!(new_requests_words(&[], &[]).is_empty());
+        let sam = ["Sam".to_string()];
+        assert_eq!(
+            new_requests_words(&sam, &[]),
+            ["Sam asks for an account: see Admin, Sign-up requests."]
+        );
+        let two = ["Sam".to_string(), "Kim".to_string()];
+        let said = new_requests_words(&two, &sam);
+        assert!(said[0].starts_with("2 people ask"));
+        assert!(said[1].starts_with("The bot Sam asks"));
         assert!(new_reports_words(1).unwrap().starts_with("A new report"));
         assert!(new_reports_words(3).unwrap().starts_with("3 new reports"));
     }

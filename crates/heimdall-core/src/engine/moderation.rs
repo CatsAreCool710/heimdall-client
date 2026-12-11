@@ -1013,17 +1013,21 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 "Invite-only: members invite others, and the server does not know its name.".into(),
             );
         }
-        if let Some(r) = self.rooms.get(id) {
+        let kept = self.rooms.get(id).map(|r| r.retention);
+        if let Some(kept) = kept {
             parts.push(format!(
                 "The server keeps {}.",
-                super::describe_retention(&r.retention)
+                super::describe_retention(&kept)
             ));
         }
-        // What the channel may keep at most: the server's own limit.
-        parts.push(format!(
-            "Channels here keep at most {}.",
-            super::describe_retention(&self.server_retention)
-        ));
+        // What the channel may keep at most, the server's own limit: said
+        // only when it keeps less than that.
+        if kept != Some(self.server_retention) {
+            parts.push(format!(
+                "Channels here keep at most {}.",
+                super::describe_retention(&self.server_retention)
+            ));
+        }
         let mut staff: Vec<super::StaffMember> = admins
             .iter()
             .map(|a| super::StaffMember {

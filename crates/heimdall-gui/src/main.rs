@@ -433,6 +433,8 @@ struct App {
     blocked_view: Option<staff::ToolView>,
     /// Reports already told of.
     reports_seen: std::collections::HashSet<i64>,
+    /// Sign-up and bot requests already told of, by name.
+    requests_seen: std::collections::HashSet<String>,
     /// The server's channels, as staff last listed them.
     server_channels: Vec<heimdall_proto::ServerChannel>,
     /// Invitations to channels waiting for an answer.
@@ -1398,6 +1400,7 @@ impl App {
             } => {
                 self.role = role;
                 self.reports_seen.clear();
+                self.requests_seen.clear();
                 self.reconnecting = false;
                 self.address = address;
                 self.server_url = server;
@@ -4854,6 +4857,7 @@ fn main() {
             channels_view: None,
             blocked_view: None,
             reports_seen: std::collections::HashSet::new(),
+            requests_seen: std::collections::HashSet::new(),
             server_channels: Vec::new(),
             invitations: Vec::new(),
             deafened: heimdall_core::audio_settings::get().deafened,

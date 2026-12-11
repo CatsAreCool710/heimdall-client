@@ -1656,6 +1656,15 @@ impl Model {
             Input::Sounds(arg) => return vec![Action::Sounds(arg)],
             Input::Settings(ask) => return self.settings_ask(ask),
             Input::Reply { item, text } => return self.reply(item, text),
+            Input::DeleteItem { item, everywhere } => {
+                let input = commands::delete_item(
+                    self.history_of.clone(),
+                    item.of(&self.history),
+                    everywhere,
+                    commands::staff_of(&self.items, self.history_of.as_ref()),
+                );
+                return self.input_action(input);
+            }
             Input::ReportItem { item, reason } => {
                 match commands::report_item(self.history_of.clone(), item.of(&self.history), &reason)
                 {
