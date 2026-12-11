@@ -335,6 +335,21 @@ pub enum TalkMode {
     LastHeard,
 }
 
+/// Where this device's pushes go ([`Command::PushSubscribe`]). Whoever
+/// has the endpoint can push to the device, so it is never logged.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushTarget {
+    pub endpoint: String,
+    pub p256dh: String,
+    pub auth: String,
+}
+
+impl std::fmt::Debug for PushTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PushTarget([REDACTED])")
+    }
+}
+
 /// From the UI to the engine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Command {
@@ -508,6 +523,15 @@ pub enum Command {
     /// and invisible stay as they are. The app decides when, from how long
     /// nobody has used the computer.
     SetIdle(bool),
+    /// Wake this device by push while it is not connected (UnifiedPush or
+    /// Web Push): `endpoint` from the push distributor, `p256dh` and
+    /// `auth` base64url, as in Web Push. Give it each time the app
+    /// starts, before or after logging in. The engine then watches every
+    /// room it opens, so talk there wakes the device, and the server
+    /// pushes when the inbox gets something. Needs a kept login.
+    PushSubscribe(PushTarget),
+    /// No more pushes to this device.
+    PushUnsubscribe,
     /// Show the safety words to compare with a contact
     /// ([`Event::SafetyWords`]).
     SafetyWords(String),
@@ -755,6 +779,10 @@ pub enum Event {
     /// invitation. Never for a muted conversation, nor while busy. What
     /// it says is said or shown as usual too.
     Notify { title: String, body: String },
+    /// The server's key for push (VAPID, base64url), to give the push
+    /// distributor; `None` when the server sends no pushes. After each
+    /// login.
+    PushKey(Option<String>),
     /// A history item came or changed: a message (`live` when it just
     /// came, to be read out), a turn heard, missed or played.
     Item {
@@ -1663,6 +1691,13 @@ struct Session<'a, M: Mic, S: Speaker> {
     /// This device has been idle for a while ([`Command::SetIdle`]):
     /// shown as away while the account is available.
     idle: bool,
+    /// Where pushes go, once the app asked for them.
+    push: Option<PushTarget>,
+    /// Whether the server sends pushes: it gave a key.
+    push_on: bool,
+    /// Rooms watched for push, and when: set again daily, as the server
+    /// forgets watches not set again for a month.
+    watched: HashMap<String, std::time::Instant>,
     /// Contacts seen online, to say when that changes.
     online: HashSet<String>,
     /// Just after connecting, the contacts there were then, whose coming
@@ -2689,6 +2724,9 @@ async fn session<M: Mic, S: Speaker>(
         saving: None,
         rooms: HashMap::new(),
         idle: false,
+        push: None,
+        push_on: false,
+        watched: HashMap::new(),
         online: HashSet::new(),
         arriving: None,
         arrivals_due: None,
@@ -3481,6 +3519,13 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             self.rooms.remove(&id);
             self.keys.forget(&id);
             self.room_gone(&id);
+            if let Some(watch) = self.watch_id(&id) {
+                self.watched.remove(&id);
+                out.push(room(RoomRequest::Unwatch {
+                    room: id.clone(),
+                    watch,
+                }));
+            }
             out.push(room(RoomRequest::Leave { room: id }));
         }
         for (key, conversation, closable) in want {
@@ -3528,8 +3573,98 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             room: id.to_string(),
             auth_key: r.key.auth_key(),
             proof: r.key.prove(challenge),
-            watch: None,
+            watch: self.watch_id(id),
         }))
+    }
+
+    /// This device's push watch on room `id`: the same each time for the
+    /// same push endpoint, so nothing needs keeping, and nobody else can
+    /// guess it.
+    fn watch_id(&self, id: &str) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let push = self.push.as_ref().filter(|_| self.push_on)?;
+        let mut hash = Sha256::new();
+        hash.update(b"heimdall push watch\0");
+        hash.update(push.endpoint.as_bytes());
+        hash.update(b"\0");
+        hash.update(id.as_bytes());
+        Some(hex::encode(&hash.finalize()[..16]))
+    }
+
+    /// Watches open room `id` for push, unless done in the last day.
+    fn watch_room(&mut self, id: &str) -> Option<Out> {
+        let watch = self.watch_id(id)?;
+        let push = self.push.as_ref()?;
+        if self
+            .watched
+            .get(id)
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(24 * 3600))
+        {
+            return None;
+        }
+        let out = room(RoomRequest::Watch {
+            room: id.to_string(),
+            watch,
+            endpoint: push.endpoint.clone(),
+            p256dh: push.p256dh.clone(),
+            auth: push.auth.clone(),
+        });
+        self.watched
+            .insert(id.to_string(), std::time::Instant::now());
+        Some(out)
+    }
+
+    fn push_subscribe(&mut self, target: PushTarget) -> Vec<Out> {
+        if self.push.as_ref() != Some(&target) {
+            self.watched.clear();
+        }
+        self.push = Some(target);
+        if !self.kept.in_now {
+            // Sent once logged in.
+            return Vec::new();
+        }
+        self.push_now()
+    }
+
+    /// Subscribes the inbox and watches the open rooms.
+    fn push_now(&mut self) -> Vec<Out> {
+        let Some(push) = self.push.clone().filter(|_| self.push_on) else {
+            return Vec::new();
+        };
+        let mut out = vec![account(ClientMessage::PushSubscribe {
+            endpoint: push.endpoint,
+            p256dh: push.p256dh,
+            auth: push.auth,
+        })];
+        let open: Vec<String> = self
+            .rooms
+            .iter()
+            .filter(|(_, r)| r.opened)
+            .map(|(id, _)| id.clone())
+            .collect();
+        out.extend(open.iter().filter_map(|id| self.watch_room(id)));
+        out
+    }
+
+    fn push_unsubscribe(&mut self) -> Vec<Out> {
+        let mut out = Vec::new();
+        if self.kept.in_now && self.push_on && self.push.is_some() {
+            out.push(account(ClientMessage::PushUnsubscribe));
+            let open: Vec<String> = self
+                .rooms
+                .iter()
+                .filter(|(_, r)| r.opened)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in open {
+                if let Some(watch) = self.watch_id(&id) {
+                    out.push(room(RoomRequest::Unwatch { room: id, watch }));
+                }
+            }
+        }
+        self.push = None;
+        self.watched.clear();
+        out
     }
 
     /// The room of a conversation in our lists.
@@ -6160,6 +6295,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 Vec::new()
             }
             Command::SetIdle(idle) => self.set_idle(idle),
+            Command::PushSubscribe(target) => self.push_subscribe(target),
+            Command::PushUnsubscribe => self.push_unsubscribe(),
             Command::SetDisplayName(name) => self.set_display_name(name),
             Command::AskBot(about) => self.ask_bot(about),
             Command::SayListeners(on) => {
@@ -6429,6 +6566,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 server,
                 admin,
                 device_token,
+                push_key,
                 identity,
                 devices,
                 device_list,
@@ -6450,6 +6588,17 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                         one_line(&server, MAX_SERVER_TEXT),
                         one_line(&address, MAX_SERVER_TEXT)
                     ));
+                }
+                self.push_on = push_key.is_some();
+                self.emit(Event::PushKey(push_key));
+                if self.push_on
+                    && let Some(push) = self.push.clone()
+                {
+                    out.push(account(ClientMessage::PushSubscribe {
+                        endpoint: push.endpoint,
+                        p256dh: push.p256dh,
+                        auth: push.auth,
+                    }));
                 }
                 if let Some(token) = device_token {
                     let token = Hidden::new(token);
@@ -6934,6 +7083,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     }
                     out.extend(self.move_unreadable(&id));
                 } else {
+                    // The server keeps watches only for rooms it has.
+                    if epoch.is_some() {
+                        out.extend(self.watch_room(&id));
+                    }
                     out.extend(self.room_state(id.clone(), epoch, commits, group_info));
                     out.extend(self.check_moved(&id));
                 }
@@ -6957,7 +7110,11 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     told: false,
                 },
             )),
-            RoomEvent::Accepted { room: id, epoch } => out.extend(self.room_accepted(id, epoch)),
+            RoomEvent::Accepted { room: id, epoch } => {
+                // Made just now, perhaps: watched once it is.
+                out.extend(self.watch_room(&id));
+                out.extend(self.room_accepted(id, epoch));
+            }
             RoomEvent::Rejected { room: id, reason } => out.extend(self.room_rejected(id, reason)),
             RoomEvent::Committed {
                 room: id,

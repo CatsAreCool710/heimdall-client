@@ -111,6 +111,8 @@ pub fn allowed(command: &Command) -> bool {
             | Command::DeleteItem { .. }
             | Command::React { .. }
             | Command::SetIdle(_)
+            | Command::PushSubscribe { .. }
+            | Command::PushUnsubscribe
             | Command::ClearHistory(_)
             | Command::SetRetention(..)
             | Command::HistoryLimits(_)

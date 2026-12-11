@@ -3076,3 +3076,68 @@ async fn an_idle_device_shows_away_unless_another_is_in_use() {
     laptop.send(Command::SetIdle(false));
     sam_is(&mut kim, Available).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_asks_for_pushes_and_watches_its_rooms_without_a_word() {
+    let server =
+        start_server_configured("example.org", false, false, "[push]\nenabled = true\n").await;
+    let mut kim = Client::start_with(Login {
+        server: server.to_string(),
+        username: "Kim".into(),
+        secret: Secret::Password(PASSWORD.into()),
+        remember_as: Some("Phone".into()),
+        key_store: None,
+        keep_trying: false,
+    });
+    // Before logging in, as a phone does on starting. The key is P-256's
+    // generator point: any valid public key does.
+    let p256dh = hex::decode(
+        "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
+    )
+    .unwrap();
+    kim.send(Command::PushSubscribe(engine::PushTarget {
+        endpoint: "https://push.example.net/up/kim".into(),
+        p256dh: heimdall_proto::to_b64(&p256dh),
+        auth: heimdall_proto::to_b64(&[9; 16]),
+    }));
+    let Event::PushKey(key) = kim.wait(|e| matches!(e, Event::PushKey(_))).await else {
+        unreachable!()
+    };
+    assert!(key.is_some(), "the test server sends pushes");
+    kim.wait(|e| matches!(e, Event::Connected { .. })).await;
+
+    // A contact's room is watched as it opens.
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    befriend(&mut kim, &mut sam).await;
+    sam.send(Command::SendMessage {
+        to: Target::Contact("Kim".into()),
+        text: "one".into(),
+        reply_to: None,
+    });
+    kim.wait(|e| matches!(e, Event::Notify { body, .. } if body == "one"))
+        .await;
+
+    // And no more.
+    kim.send(Command::PushUnsubscribe);
+    sam.send(Command::SendMessage {
+        to: Target::Contact("Kim".into()),
+        text: "two".into(),
+        reply_to: None,
+    });
+    kim.wait(|e| matches!(e, Event::Notify { body, .. } if body == "two"))
+        .await;
+    let said = kim
+        .earlier()
+        .iter()
+        .filter(|e| e.starts_with("Say("))
+        .map(|e| e.to_lowercase())
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Only turning them off is said.
+    assert!(
+        said.matches("push").count() == 1
+            && said.contains("push notifications are off on this device")
+            && !said.contains("error"),
+        "nothing else said about pushes: {said}"
+    );
+}

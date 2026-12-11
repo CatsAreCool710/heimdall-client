@@ -211,13 +211,19 @@ pub async fn start_server_logging(
     } else {
         String::new()
     };
+    // No pushes, unless `extra` turns them on.
+    let push = if extra.contains("[push]") {
+        ""
+    } else {
+        "[push]\nenabled = false\n\n"
+    };
     // A short restart estimate: the apps wait that long before they come
     // back after the server is stopped on purpose.
     std::fs::write(
         &config,
         format!(
             "[server]\ndomain = \"{domain}\"\nbind = \"{addr}\"\nrestart_seconds = 1\n{websocket}\n\
-             [database]\npath = \"heimdall.db\"\n\n[push]\nenabled = false\n\n\
+             [database]\npath = \"heimdall.db\"\n\n{push}\
              [quic]\n{quic}\n\n\
              [logging]\nlevel = \"{level}\"\n{extra}",
             quic = if quic {
@@ -347,6 +353,13 @@ fn own_port() -> u16 {
 }
 
 /// The first part of an event, as text.
+impl Client {
+    /// The start of every event the waits so far took.
+    pub fn earlier(&self) -> &[String] {
+        &self.earlier
+    }
+}
+
 fn start_of(event: &Event) -> String {
     format!("{event:?}").chars().take(120).collect()
 }

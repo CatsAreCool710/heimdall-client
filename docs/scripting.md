@@ -96,6 +96,22 @@ contact request or an invitation, never for a muted conversation nor
 while busy. Messages and reactions sent turn short codes such as
 `:thumbsup:` into emoji.
 
+A phone or another device woken by push (UnifiedPush or Web Push) sends
+`PushSubscribe` each time it starts, before or after logging in, with
+what its push distributor gave it; the login must be kept on the device.
+The engine then watches every room it has, so talk there wakes the
+device while it is not connected, and the server also pushes when the
+inbox gets something. The push names no one and nothing that was said.
+`PushKey` comes after each login with the server's key for the
+distributor, or `null` when the server sends no pushes. Waking needs no
+command: start and log in as usual, and missed turns come as always.
+
+```json
+{"PushSubscribe":{"endpoint":"https://push.example.net/up/abc","p256dh":"BASE64URL","auth":"BASE64URL"}}
+"PushUnsubscribe"
+{"PushKey":"BASE64URL"}
+```
+
 The full list of commands and events is the `Command` and `Event` types
 in `crates/heimdall-core/src/engine.rs`. They are still changing as
 Heimdall develops: do not rely on them staying the same between versions.

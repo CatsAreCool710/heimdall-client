@@ -1901,6 +1901,8 @@ impl Model {
             Event::OwnBot { .. } => {}
             // Said as it comes already; a terminal has no notifications.
             Event::Notify { .. } => {}
+            // For phones: the desktop and terminals do not use push.
+            Event::PushKey(_) => {}
             Event::Audience {
                 conversation,
                 hearers,

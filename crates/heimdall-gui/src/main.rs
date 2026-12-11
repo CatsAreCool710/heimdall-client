@@ -1481,6 +1481,8 @@ impl App {
                 settings::audience_dialog(app, conversation, hearers, online, strangers)
             }),
             Event::Warning(text) => account::soon(move |app| settings::warning_box(app, &text)),
+            // For phones: the desktop does not use push.
+            Event::PushKey(_) => {}
             Event::Notify { title, body } => {
                 if self.notifications && !self.active {
                     notifications::show(&title, &body);
