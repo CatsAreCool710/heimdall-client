@@ -265,6 +265,9 @@ pub async fn start_server_logging(
     server
 }
 
+/// How long a test waits for a login.
+pub const LOGIN_WAIT: Duration = Duration::from_secs(30);
+
 /// Sends three frames when a turn starts and the end marker when it stops,
 /// like the real encoder.
 pub struct FakeMic(pub UnboundedSender<Vec<u8>>);
@@ -438,18 +441,26 @@ impl Client {
             key_store: Some(store.to_path_buf()),
             keep_trying: false,
         });
-        c.wait(|e| matches!(e, Event::Lists { .. })).await;
+        c.wait_logged_in().await;
         c
     }
 
     pub async fn logged_in(server: &str, username: &str) -> Client {
         let mut c = Client::start(server, username, PASSWORD);
-        c.wait(|e| matches!(e, Event::Lists { .. })).await;
+        c.wait_logged_in().await;
         c
     }
 
     pub fn send(&self, command: Command) {
         self.commands.send(command).unwrap();
+    }
+
+    /// Waits for the lists that come once logged in. A login stretches
+    /// the password (OPAQUE, Argon2) on both sides, which on a busy test
+    /// machine running many at once can take longer than other waits.
+    pub async fn wait_logged_in(&mut self) {
+        self.wait_up_to(LOGIN_WAIT, |e| matches!(e, Event::Lists { .. }))
+            .await;
     }
 
     /// Waits for an event matching `want`, returning it.
@@ -522,8 +533,9 @@ impl Client {
     pub async fn wait_all(&mut self, wants: &[&dyn Fn(&Event) -> bool]) -> Vec<Event> {
         let mut found: Vec<Option<Event>> = wants.iter().map(|_| None).collect();
         while found.iter().any(Option::is_none) {
+            // Often the events of a login: given as long as one.
             let event = self
-                .wait(|e| {
+                .wait_up_to(LOGIN_WAIT, |e| {
                     wants
                         .iter()
                         .zip(&found)

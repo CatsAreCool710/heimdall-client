@@ -180,7 +180,7 @@ async fn nothing_secret_is_logged_even_at_trace() {
         key_store: Some(store.clone()),
         keep_trying: false,
     });
-    again.wait(|e| matches!(e, Event::Lists { .. })).await;
+    again.wait_logged_in().await;
     // A wrong password too: what is refused is not logged either.
     let mut wrong = Client::start(&server, "Sam", "not the test password");
     wrong.wait(|e| matches!(e, Event::Closed(_))).await;
@@ -222,7 +222,7 @@ async fn nothing_secret_is_logged_even_at_trace() {
     bo.send(Command::Quit);
     bo.wait(|e| matches!(e, Event::Closed(_))).await;
     let mut bo = Client::start_with(bo_login(Secret::Token(bo_token)));
-    bo.wait(|e| matches!(e, Event::Lists { .. })).await;
+    bo.wait_logged_in().await;
     bo.send(Command::Quit);
     bo.wait(|e| matches!(e, Event::Closed(_))).await;
     drop(bo);

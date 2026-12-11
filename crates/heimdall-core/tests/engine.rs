@@ -39,7 +39,9 @@ async fn login_shows_address_and_echo() {
         matches!(&connected, Event::Connected { name, address, admin: false, .. } if name == "Kim" && address == "Kim@example.org"),
         "{connected:?}"
     );
-    let Event::Lists { channels, contacts } = c.wait(|e| matches!(e, Event::Lists { .. })).await
+    let Event::Lists { channels, contacts } = c
+        .wait_up_to(LOGIN_WAIT, |e| matches!(e, Event::Lists { .. }))
+        .await
     else {
         unreachable!()
     };
@@ -414,7 +416,10 @@ async fn logging_in_through_the_web_page() {
     });
     let connected = c.wait(|e| matches!(e, Event::Connected { .. })).await;
     assert!(matches!(&connected, Event::Connected { name, .. } if name == "Kim"));
-    let Event::Lists { contacts, .. } = c.wait(|e| matches!(e, Event::Lists { .. })).await else {
+    let Event::Lists { contacts, .. } = c
+        .wait_up_to(LOGIN_WAIT, |e| matches!(e, Event::Lists { .. }))
+        .await
+    else {
         unreachable!()
     };
     assert_eq!(contacts[0].name, "Echo");
@@ -1535,7 +1540,7 @@ async fn contacts_online_on_connecting_are_counted_not_each_said() {
         keep_trying: false,
     };
     let mut kim = Client::start_with(kim_login());
-    kim.wait(|e| matches!(e, Event::Lists { .. })).await;
+    kim.wait_logged_in().await;
     let mut sam = Client::logged_in(&server, "Sam").await;
     befriend(&mut kim, &mut sam).await;
     kim.send(Command::Quit);
@@ -1577,7 +1582,7 @@ async fn keys_carry_over_and_logging_out_deletes_them() {
         keep_trying: false,
     };
     let mut kim = Client::start_with(kim_login());
-    kim.wait(|e| matches!(e, Event::Lists { .. })).await;
+    kim.wait_logged_in().await;
     let mut sam = Client::logged_in(&server, "Sam").await;
     let lobby = share_channel(&mut kim, &mut sam, "Lobby").await;
     kim.send(Command::Quit);
@@ -1645,7 +1650,7 @@ async fn messages_and_nudges_between_contacts_and_catching_up() {
     };
     let mut kim = Client::logged_in(&server, "Kim").await;
     let mut sam = Client::start_with(sam_login());
-    sam.wait(|e| matches!(e, Event::Lists { .. })).await;
+    sam.wait_logged_in().await;
     befriend(&mut kim, &mut sam).await;
     let to_sam = Target::Contact("Sam".into());
     let to_kim = Target::Contact("Kim".into());
@@ -1747,7 +1752,7 @@ async fn the_message_of_the_day_is_said_once_until_it_changes() {
     };
     let mut root = Client::logged_in(&server, "Root").await;
     let mut kim = Client::start_with(kim_login());
-    kim.wait(|e| matches!(e, Event::Lists { .. })).await;
+    kim.wait_logged_in().await;
 
     // It changes while Kim is there: said as new.
     root.send(set("Be kind."));
@@ -1819,7 +1824,7 @@ async fn replies_name_what_they_answer_live_after_catching_up_and_once_it_is_del
     };
     let mut kim = Client::logged_in(&server, "Kim").await;
     let mut sam = Client::start_with(sam_login());
-    sam.wait(|e| matches!(e, Event::Lists { .. })).await;
+    sam.wait_logged_in().await;
     befriend(&mut kim, &mut sam).await;
     let to_sam = Target::Contact("Sam".into());
     let to_kim = Target::Contact("Kim".into());
@@ -2026,7 +2031,7 @@ async fn one_account_s_keys_open_in_one_app_at_a_time() {
         keep_trying: false,
     };
     let mut kim = Client::start_with(kim_login());
-    kim.wait(|e| matches!(e, Event::Lists { .. })).await;
+    kim.wait_logged_in().await;
     // A second app on the same keys is turned away, and says why.
     let mut again = Client::start_with(kim_login());
     again
@@ -2036,7 +2041,7 @@ async fn one_account_s_keys_open_in_one_app_at_a_time() {
     kim.send(Command::Quit);
     kim.wait(|e| matches!(e, Event::Closed(_))).await;
     let mut kim = Client::start_with(kim_login());
-    kim.wait(|e| matches!(e, Event::Lists { .. })).await;
+    kim.wait_logged_in().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2054,7 +2059,7 @@ async fn logging_out_deletes_the_keys_when_the_server_ends_the_session() {
         key_store: Some(store.clone()),
         keep_trying: false,
     });
-    kim.wait(|e| matches!(e, Event::Lists { .. })).await;
+    kim.wait_logged_in().await;
     assert!(store.exists());
     kim.send(Command::Send(ClientMessage::ForgetDevice { device: None }));
     kim.wait(|e| matches!(e, Event::Closed(_))).await;
@@ -2139,7 +2144,7 @@ async fn a_removed_contact_back_with_other_keys_is_a_key_change() {
     new_phone.send(Command::StartOver);
     new_phone.wait(|e| *e == Event::Linked).await;
     sam.wait(|e| matches!(e, Event::Closed(_))).await;
-    new_phone.wait(|e| matches!(e, Event::Lists { .. })).await;
+    new_phone.wait_logged_in().await;
     new_phone.send(Command::AddContact("Kim".into()));
 
     // Not taken on trust as someone new: held, as a verified contact's
@@ -2264,7 +2269,7 @@ async fn signing_up_with_an_invitation_from_an_admin() {
     let connected = lee.wait(|e| matches!(e, Event::Connected { .. })).await;
     assert!(matches!(connected, Event::Connected { name, .. } if name == "Lee"));
     // The new account sets up its keys like any first device.
-    lee.wait(|e| matches!(e, Event::Lists { .. })).await;
+    lee.wait_logged_in().await;
 
     // Used up.
     let mut max = Client::start_with(signup_login(&server, "Max", Some(code)));
@@ -2292,7 +2297,7 @@ async fn devices_listed_and_the_password_changed_from_the_app() {
     let Event::DeviceToken(old) = laptop.wait(|e| matches!(e, Event::DeviceToken(_))).await else {
         unreachable!()
     };
-    laptop.wait(|e| matches!(e, Event::Lists { .. })).await;
+    laptop.wait_logged_in().await;
     let mut phone = Client::start_with(remembered("Phone"));
     phone.wait(|e| matches!(e, Event::Connected { .. })).await;
 
@@ -2719,7 +2724,7 @@ async fn settings_are_kept_in_the_vault_and_come_back() {
         keep_trying: false,
     };
     let mut kim = Client::start_with(login());
-    kim.wait(|e| matches!(e, Event::Lists { .. })).await;
+    kim.wait_logged_in().await;
     let lobby = Target::Channel("Lobby".into());
     kim.send(Command::CreateChannel("Lobby".into()));
     kim.wait(|e| *e == Event::Secured(lobby.clone())).await;
@@ -2900,7 +2905,7 @@ async fn a_login_ended_meanwhile_is_not_tried_again() {
         key_store: Some(dir.path().join("kim.db")),
         keep_trying: false,
     });
-    kim.wait(|e| matches!(e, Event::Lists { .. })).await;
+    kim.wait_logged_in().await;
 
     // While the server is down, the account's devices are logged out.
     server.kill();
@@ -2929,7 +2934,7 @@ async fn a_login_kept_for_the_session_only_ends_with_it() {
         key_store: None,
         keep_trying: false,
     });
-    other.wait(|e| matches!(e, Event::Lists { .. })).await;
+    other.wait_logged_in().await;
     // While it is open, it is listed, and says what it is.
     other.send(Command::Send(ClientMessage::ListDevices));
     let Event::Devices(devices) = other
@@ -2978,7 +2983,7 @@ async fn a_fault_in_the_engine_is_said_and_the_session_carries_on() {
         },
         true,
     );
-    kim.wait(|e| matches!(e, Event::Lists { .. })).await;
+    kim.wait_logged_in().await;
 
     // The engine panics when the turn starts.
     kim.send(Command::TalkStart(echo()));
