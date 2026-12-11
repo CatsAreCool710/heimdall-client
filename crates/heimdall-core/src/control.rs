@@ -89,6 +89,7 @@ pub fn allowed(command: &Command) -> bool {
             | Command::PlayMissed(_)
             | Command::PlayItem { .. }
             | Command::PlayAgain
+            | Command::Motd
             | Command::StopPlaying
             | Command::MarkHeard { .. }
             | Command::DeleteItem { .. }

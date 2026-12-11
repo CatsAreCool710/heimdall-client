@@ -416,6 +416,8 @@ pub enum Command {
     },
     /// Play the last turn played again.
     PlayAgain,
+    /// Say the server's message of the day again.
+    Motd,
     StopPlaying,
     /// Mark a voice item heard, or not.
     MarkHeard {
@@ -1465,6 +1467,8 @@ struct Session<'a, M: Mic, S: Speaker> {
     recheck: HashMap<String, tokio::time::Instant>,
     /// Logged out for good: delete the keys when the session ends.
     wipe: bool,
+    /// The server's message of the day, as it last said.
+    motd_now: Option<String>,
     /// Audio for turns not announced yet, with when it came.
     early: Vec<(Instant, Vec<u8>)>,
     /// Our turn's id, for sealing its audio.
@@ -1932,6 +1936,7 @@ async fn session<M: Mic, S: Speaker>(
         refreshing: HashSet::new(),
         recheck: HashMap::new(),
         wipe: false,
+        motd_now: None,
         early: Vec::new(),
         turn: new_turn(),
         warn_at: None,
@@ -4792,6 +4797,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             Command::PlayMissed(of) => self.play_missed(of),
             Command::PlayItem { conversation, id } => self.play_item(conversation, id),
             Command::PlayAgain => self.play_again(),
+            Command::Motd => {
+                self.say_motd();
+                Vec::new()
+            }
             Command::StopPlaying => {
                 self.stop_replay();
                 Vec::new()

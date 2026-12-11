@@ -41,7 +41,11 @@ struct Paged {
 
 impl Paged {
     fn new(frame: &Frame, title: &str, names: &[&str]) -> Paged {
-        let dialog = Dialog::builder(frame, title).build();
+        // Resizable, for large text or a long translation: the pages
+        // grow with it, and it never gets smaller than what fits.
+        let dialog = Dialog::builder(frame, title)
+            .with_style(DialogStyle::DefaultDialogStyle | DialogStyle::ResizeBorder)
+            .build();
         let gap = dialog.from_dip_int(GAP);
         let outer = BoxSizer::builder(Orientation::Vertical).build();
         let row = BoxSizer::builder(Orientation::Horizontal).build();

@@ -274,7 +274,11 @@ fn draw_main(frame: &mut Frame, model: &mut Model) {
         model.list = pane;
         cursor = cursor.or(c);
 
-        let lines: Vec<String> = model.history.iter().map(|i| printable(&i.line())).collect();
+        // Numbered, as `history reply N` and `history original N` count.
+        let lines: Vec<String> = heimdall_core::commands::history_lines(&model.history)
+            .iter()
+            .map(|l| printable(l))
+            .collect();
         let heading = match &model.history_of {
             Some(t) => format!(
                 "History of {}, {}:",

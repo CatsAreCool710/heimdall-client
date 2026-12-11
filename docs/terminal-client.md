@@ -134,7 +134,9 @@ hear](settings.md).
 
 Incoming messages print as lines, such as `Kim in General: on my way`,
 with a sound. Nudges, announcements from the server's admins, and the
-message of the day (at login, and when it changes) print the same way.
+message of the day print the same way. The message of the day prints at
+login only if it changed since this computer last showed it, and when it
+changes while you are logged in; `server motd` shows it again.
 
 Each computer keeps its own history of each conversation: messages, and
 turns heard, sent or missed, sealed with a key only it has.

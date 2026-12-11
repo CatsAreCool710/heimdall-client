@@ -26,6 +26,9 @@ use super::{
     room, unix_now,
 };
 use crate::audio::Tone;
+
+/// Under this name the history remembers the message of the day last said.
+const MOTD_SEEN: &str = "motd";
 use crate::history::{HistoryItem, ItemKind, Kept, NewContent, NewItem, Original};
 
 /// The stream number stored turns play on: apart from rooms' and Echo's.
@@ -353,18 +356,39 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         self.emit(Event::Announcement { text, at });
     }
 
+    /// The server's message of the day, at login or as it changes. At
+    /// login it is said only if it is not the one this device said last:
+    /// it is for reading once, not at every login. [`Command::Motd`] says
+    /// it again.
     pub(super) fn motd(&mut self, motd: Option<String>, login: bool) {
+        use sha2::Digest;
         let motd = motd
             .map(|m| one_line(&m, heimdall_proto::MAX_ANNOUNCEMENT_CHARS))
             .filter(|m| !m.is_empty());
-        if let Some(m) = &motd {
+        let hash = motd
+            .as_ref()
+            .map(|m| heimdall_proto::to_b64(&sha2::Sha256::digest(m.as_bytes())));
+        let known = login && hash.is_some() && self.history.seen(MOTD_SEEN) == hash;
+        if let Some(m) = &motd
+            && !known
+        {
             self.say(if login {
                 format!("Message of the day: {m}")
             } else {
                 format!("New message of the day: {m}")
             });
         }
+        let _ = self.history.set_seen(MOTD_SEEN, hash.as_deref());
+        self.motd_now = motd.clone();
         self.emit(Event::Motd(motd));
+    }
+
+    /// Says the message of the day again.
+    pub(super) fn say_motd(&mut self) {
+        match self.motd_now.clone() {
+            Some(m) => self.say(format!("Message of the day: {m}")),
+            None => self.say("The server has no message of the day."),
+        }
     }
 
     // --- catching up ------------------------------------------------------

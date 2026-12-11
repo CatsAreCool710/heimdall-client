@@ -2020,10 +2020,7 @@ pub(crate) fn on_event(
                 // The history shown follows what comes, so `history reply
                 // last` answers a message that just came.
                 if s.shown_of.as_ref() == Some(&conversation) {
-                    match s.shown.iter_mut().find(|i| i.id == item.id) {
-                        Some(old) => *old = item.clone(),
-                        None => s.shown.push(item.clone()),
-                    }
+                    heimdall_core::history::place(&mut s.shown, item.clone());
                 }
                 live && !item.own && shows_live(&s, &conversation)
             };

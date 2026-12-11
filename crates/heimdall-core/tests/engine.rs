@@ -1682,6 +1682,75 @@ async fn messages_and_nudges_between_contacts_and_catching_up() {
         .await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn the_message_of_the_day_is_said_once_until_it_changes() {
+    let server = start_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("kim.db");
+    let kim_login = || Login {
+        server: server.to_string(),
+        username: "Kim".into(),
+        secret: Secret::Password(PASSWORD.into()),
+        remember_as: None,
+        key_store: Some(store.clone()),
+    };
+    let set = |text: &str| {
+        Command::Send(ClientMessage::Admin(
+            heimdall_proto::AdminRequest::SetMotd {
+                motd: Some(text.into()),
+            },
+        ))
+    };
+    let mut root = Client::logged_in(&server, "Root").await;
+    let mut kim = Client::start_with(kim_login());
+    kim.wait(|e| matches!(e, Event::Lists { .. })).await;
+
+    // It changes while Kim is there: said as new.
+    root.send(set("Be kind."));
+    kim.wait_say("New message of the day: Be kind.").await;
+    kim.send(Command::Quit);
+    kim.wait(|e| matches!(e, Event::Closed(_))).await;
+
+    // Next login on the same device: the same message is not said again,
+    // though the apps still get it...
+    let mut kim = Client::start_with(kim_login());
+    kim.wait(|e| {
+        assert!(
+            !matches!(e, Event::Say(t) if t.contains("essage of the day")),
+            "said again: {e:?}"
+        );
+        *e == Event::Motd(Some("Be kind.".into()))
+    })
+    .await;
+    // ...and asking for it says it.
+    kim.send(Command::Motd);
+    kim.wait_say("Message of the day: Be kind.").await;
+    kim.send(Command::Quit);
+    kim.wait(|e| matches!(e, Event::Closed(_))).await;
+
+    // It changes while Kim is away: said at the next login, once.
+    root.send(set("Be very kind."));
+    root.wait_say("New message of the day: Be very kind.").await;
+    let mut kim = Client::start_with(kim_login());
+    kim.wait_say("Message of the day: Be very kind.").await;
+    kim.send(Command::Quit);
+    kim.wait(|e| matches!(e, Event::Closed(_))).await;
+    let mut kim = Client::start_with(kim_login());
+    kim.wait(|e| {
+        assert!(
+            !matches!(e, Event::Say(t) if t.contains("essage of the day")),
+            "said again: {e:?}"
+        );
+        matches!(e, Event::Motd(Some(_)))
+    })
+    .await;
+
+    // A device that keeps nothing between sessions hears it each time.
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    sam.send(Command::Motd);
+    sam.wait_say("Message of the day: Be very kind.").await;
+}
+
 /// The message an item answers, as this device knows it.
 fn original_of(e: &Event) -> Option<heimdall_core::history::Original> {
     match e {

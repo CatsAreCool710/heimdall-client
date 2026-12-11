@@ -122,8 +122,8 @@ and Control+U clears it.
 - A reply says which message it answers. It reads with a lead-in, such as
   `Kim, 14:06, replying to Sam, "where are you": on my way`, in the
   history and as it comes. `history reply N TEXT` and `history original
-  N` do the same from the command line, by the item's place in the
-  history, counted from 1 at the top.
+  N` do the same from the command line, by the number each line of the
+  history starts with.
 - Turns you missed show in the status line and the history. Enter on one
   plays it; `play`, `play again` and `play stop` work as in
   [the terminal client](terminal-client.md#messages-nudges-and-history).

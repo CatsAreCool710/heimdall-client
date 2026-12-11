@@ -17,7 +17,7 @@ use heimdall_core::engine::{
     self, Command, Event, Handle, InvitationInfo, Login, LoginLink, Moderate, Secret,
     describe_status,
 };
-use heimdall_core::history::{HistoryItem, ItemKind, Original};
+use heimdall_core::history::{HistoryItem, ItemKind, Original, Placed};
 use heimdall_core::links;
 use heimdall_core::logs;
 use heimdall_core::sounds;
@@ -112,6 +112,7 @@ const ID_WHO_HEARS: i32 = 1077;
 const ID_CONVERSATION_SWITCHES: i32 = 1078;
 const ID_MUTE: i32 = 1079;
 const ID_H_ORIGINAL: i32 = 1080;
+const ID_MOTD: i32 = 1081;
 
 /// The space between controls, in device-independent pixels.
 const GAP: i32 = 8;
@@ -1133,15 +1134,10 @@ impl App {
             return;
         }
         let line = item.line();
-        match self.history.iter().position(|i| i.id == item.id) {
-            Some(i) => {
-                self.w.history.set_string(i as u32, &line);
-                self.history[i] = item;
-            }
-            None => {
-                self.w.history.append(&line);
-                self.history.push(item);
-            }
+        match heimdall_core::history::place(&mut self.history, item) {
+            Placed::Changed(i) => self.w.history.set_string(i as u32, &line),
+            Placed::Added => self.w.history.append(&line),
+            Placed::Outside => {}
         }
     }
 
@@ -1795,7 +1791,23 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
                 app.borrow().send(Command::ChangeKeys);
             }
         }
-        ID_LOG_OUT => app.borrow_mut().log_out(),
+        ID_LOG_OUT => {
+            // Logging out of a computer that stays logged in deletes its
+            // keys and history for the account: never on one key press.
+            let wipes = {
+                let a = app.borrow();
+                a.logged_in() && links::saved_token(&a.address).is_some()
+            };
+            if !wipes
+                || confirm(
+                    &frame,
+                    "Log out for good? This computer's encryption keys and history for the account are deleted too, so using the account here again needs another of your devices or your recovery key. To keep them, choose No and close the window instead.",
+                    "Log out",
+                )
+            {
+                app.borrow_mut().log_out();
+            }
+        }
         ID_CHANGE_PASSWORD => account::change_password_dialog(app),
         ID_DEVICES => account::devices_dialog(app),
         ID_SECURITY => account::security_dialog(app),
@@ -1878,6 +1890,14 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
             }
         }
         ID_H_ORIGINAL => app.borrow_mut().go_to_original(),
+        ID_MOTD => {
+            let mut a = app.borrow_mut();
+            if a.logged_in() {
+                a.send(Command::Motd);
+            } else {
+                a.say("Log in first.");
+            }
+        }
         ID_NUDGE | ID_PLAY_MISSED | ID_KEEP | ID_CLEAR_HISTORY => {
             let selected = app.borrow().selected().map(Item::target);
             let Some(target) = selected else {
@@ -2219,7 +2239,7 @@ fn history_menu(app: &Shared) {
                 .append_item(ID_STOP_PLAYING, "&Stop playing\tEscape", "Stop playing")
                 .append_item(
                     ID_H_REPLY,
-                    "Reply in &text",
+                    "Reply in te&xt",
                     "Write a message that answers this turn",
                 )
                 .append_item(
@@ -2801,7 +2821,7 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
         } else {
             channel.append_item(
                 ID_CH_PRIVATE,
-                "Make invite-&only...",
+                "Make in&vite-only...",
                 "Admins: only those invited can join; members move to a new key",
             )
         };
@@ -2852,7 +2872,7 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
         )
         .append_item(
             ID_WHO_HEARS,
-            "Who can &hear\tCtrl+Shift+W",
+            "Who can h&ear\tCtrl+Shift+W",
             "Everyone who can hear the selected conversation, from its encryption, verified or not",
         )
         .append_check_item(
@@ -2893,6 +2913,11 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
         .build();
     let help = Menu::builder()
         .append_item(ID_KEYS, "&Keys\tF1", "List the keys")
+        .append_item(
+            ID_MOTD,
+            "&Message of the day",
+            "Say the server's message of the day again",
+        )
         .build();
     let mut bar = MenuBar::builder()
         .append(file, "&File")
@@ -2925,7 +2950,7 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
             .append_item(
                 ID_ADMIN_MOTD,
                 "&Message of the day...",
-                "Shown to everyone as they log in",
+                "Shown to everyone when they next log in, and again when it changes",
             )
             .append_item(
                 ID_ADMIN_PAGE,
@@ -3240,13 +3265,13 @@ fn main() {
         let server = labelled(
             &login_page,
             &ls,
-            "&Server, only if it cannot be found from your address",
+            "Ser&ver, only if it cannot be found from your address",
             |p| TextCtrl::builder(p).with_size(field_width).build(),
             0,
         );
         server.set_value(&config.read_string("server", ""));
         let remember = CheckBox::builder(&login_page)
-            .with_label("Stay logged in on this &computer")
+            .with_label("Stay logged in on this compute&r")
             .build();
         remember.set_value(config.read_bool("remember", true));
         ls.add(&remember, 0, SizerFlag::All, gap);
@@ -3260,7 +3285,7 @@ fn main() {
         login_row.add(&browser_button, 0, SizerFlag::empty(), 0);
         ls.add_sizer(&login_row, 0, SizerFlag::All, gap);
         let signup_button = Button::builder(&login_page)
-            .with_label("Create a &new account...")
+            .with_label("Create a ne&w account...")
             .build();
         ls.add(&signup_button, 0, SizerFlag::All, gap);
         let login_status = StaticText::builder(&login_page).with_label("").build();

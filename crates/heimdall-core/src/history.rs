@@ -100,6 +100,42 @@ impl Reply {
     }
 }
 
+/// What became of an item given to [`place`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placed {
+    /// It was in the list, at this index, and is replaced.
+    Changed(usize),
+    /// It is new, and now the list's last.
+    Added,
+    /// It is older than everything in the list, so it is left out.
+    Outside,
+}
+
+/// Puts an item that came or changed into `shown`, a conversation's
+/// history as a list shows it, oldest first.
+///
+/// The apps show the newest items of a conversation. An item this device
+/// kept before any of those can still change (a turn is played, or the
+/// message a reply answers is deleted): it is not in the list, and does
+/// not belong at its end as a new one does. A device numbers its items as
+/// it keeps them, so such an item's number is below every one shown.
+pub fn place(shown: &mut Vec<HistoryItem>, item: HistoryItem) -> Placed {
+    if let Some(at) = shown.iter().position(|i| i.id == item.id) {
+        shown[at] = item;
+        return Placed::Changed(at);
+    }
+    if shown
+        .iter()
+        .map(|i| i.id)
+        .min()
+        .is_some_and(|oldest| item.id < oldest)
+    {
+        return Placed::Outside;
+    }
+    shown.push(item);
+    Placed::Added
+}
+
 /// The most characters of a message quoted where a reply is introduced.
 pub const EXCERPT_CHARS: usize = 60;
 
@@ -829,6 +865,35 @@ impl History {
         Ok(())
     }
 
+    /// What this device remembers having shown under `name`.
+    pub fn seen(&mut self, name: &str) -> Option<String> {
+        block(
+            sqlx::query_scalar::<_, String>("SELECT value FROM seen WHERE name = ?")
+                .bind(name)
+                .fetch_optional(&mut self.conn),
+        )
+        .ok()
+        .flatten()
+    }
+
+    /// Remembers `value` as shown under `name`; `None` forgets it.
+    pub fn set_seen(&mut self, name: &str, value: Option<&str>) -> anyhow::Result<()> {
+        match value {
+            Some(value) => block(
+                sqlx::query("INSERT OR REPLACE INTO seen (name, value) VALUES (?, ?)")
+                    .bind(name)
+                    .bind(value)
+                    .execute(&mut self.conn),
+            )?,
+            None => block(
+                sqlx::query("DELETE FROM seen WHERE name = ?")
+                    .bind(name)
+                    .execute(&mut self.conn),
+            )?,
+        };
+        Ok(())
+    }
+
     /// How far this device has caught up with a room's stored text and
     /// voice.
     pub fn cursor(&mut self, room: &str) -> (u64, u64) {
@@ -1157,6 +1222,48 @@ mod tests {
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0], after);
         assert_eq!(h.by_uid("room-a", "uid-2").unwrap().unwrap(), after);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_was_shown_is_remembered_by_name() {
+        let mut h = open().await;
+        assert_eq!(h.seen("motd"), None);
+        h.set_seen("motd", Some("abc")).unwrap();
+        h.set_seen("motd", Some("def")).unwrap();
+        assert_eq!(h.seen("motd").as_deref(), Some("def"));
+        assert_eq!(h.seen("other"), None);
+        h.set_seen("motd", None).unwrap();
+        assert_eq!(h.seen("motd"), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_changed_item_older_than_the_list_shown_stays_out_of_it() {
+        let mut h = open().await;
+        let mut ids = Vec::new();
+        for (uid, at) in [("uid-1", 100), ("uid-2", 200), ("uid-3", 300)] {
+            let Kept::New(item) = h.add(text("room-a", uid, at, "hello")).unwrap() else {
+                panic!()
+            };
+            ids.push(item.id);
+        }
+        // The list shows the two newest.
+        let mut shown = h.items("room-a", 2).unwrap();
+        assert_eq!(shown.len(), 2);
+        // One of them changes: replaced where it is.
+        let second = h.item(ids[1]).unwrap().unwrap();
+        assert_eq!(place(&mut shown, second), Placed::Changed(0));
+        // The oldest, not shown, changes: it does not jump to the end.
+        let first = h.item(ids[0]).unwrap().unwrap();
+        assert_eq!(place(&mut shown, first.clone()), Placed::Outside);
+        assert_eq!(shown.len(), 2);
+        // A new one goes to the end.
+        let Kept::New(new) = h.add(text("room-a", "uid-4", 400, "again")).unwrap() else {
+            panic!()
+        };
+        assert_eq!(place(&mut shown, new.clone()), Placed::Added);
+        assert_eq!(shown.last(), Some(&new));
+        // An empty list takes anything.
+        assert_eq!(place(&mut Vec::new(), first), Placed::Added);
     }
 
     #[test]

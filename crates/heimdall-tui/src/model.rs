@@ -1843,12 +1843,9 @@ impl Model {
                 }
                 if self.history_of.as_ref() == Some(&conversation) {
                     let follow = self.history_pane.at_end(self.history.len());
-                    match self.history.iter_mut().find(|i| i.id == item.id) {
-                        Some(old) => *old = item,
-                        None => self.history.push(item),
-                    }
+                    heimdall_core::history::place(&mut self.history, item);
                     if follow {
-                        self.history_pane.selected = self.history.len() - 1;
+                        self.history_pane.selected = self.history.len().saturating_sub(1);
                     }
                 }
             }

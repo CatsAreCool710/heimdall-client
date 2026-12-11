@@ -349,6 +349,7 @@ Account: account devices lists the devices that stay logged in as you; account f
   account security shows your second factors. account totp on sets up an authenticator app; account totp confirm CODE finishes; account totp off CODE turns it off. account backup-codes CODE makes new backup codes. account passkeys lists passkeys; account passkey remove N removes one. account code CODE answers a login that asks for a code. account approve CODE logs in a browser that shows that code.
 Channel admins: channel limit SECONDS, kick NAME, ban NAME, unban NAME, admin NAME, unadmin NAME, servers open, servers allow DOMAIN..., servers block DOMAIN..., keep DAYS HOURS or keep off, private makes it invite-only, public makes it public; each can end with in CHANNEL. channel welcome TEXT or welcome off sets the chosen channel's welcome message.
 Invitations: server invite create makes a code that lets one person sign up, even when sign-ups are closed; admins may add how many people and how many days, as in server invite create 5 30. server invite list lists those waiting; server invite revoke ID withdraws one. Members may make them only if the server allows it.
+Server: server motd says the server's message of the day again; it is said by itself when you log in only if it changed.
 Server admins: server shows sign-ups and accounts. server signups closed, approval or open. server approve NAME, reject NAME, disable NAME, enable NAME. server announce TEXT tells everyone. server motd TEXT sets the message of the day; server motd off clears it.
 Settings: settings list shows every setting, its value and what it does. settings get NAME; settings set NAME VALUE, as in settings set display-name Sam Jones or settings set say-listeners off.
 Sounds: sounds lists the sound packs. sounds NAME uses one; sounds built-in goes back to the built-in sounds. sounds new NAME makes a pack from the built-in sounds, to change. sounds play plays them all.
@@ -588,7 +589,8 @@ fn command(group: &str, word: &str, rest: &str, ctx: &Context) -> Input {
         "motd" if !rest.is_empty() => admin(AdminRequest::SetMotd {
             motd: Some(rest.to_string()),
         }),
-        "motd" => need("the message of the day, or off"),
+        // On its own, it reads the message again: for everyone.
+        "motd" => Input::Engine(Command::Motd),
         "signups" => match SignupMode::parse(&rest.to_lowercase()) {
             Some(mode) => admin(AdminRequest::SetSignups { mode }),
             None => need("closed, approval or open"),
