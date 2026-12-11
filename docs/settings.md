@@ -32,7 +32,8 @@ Settings:
 | Category | What is in it |
 |----------|---------------|
 | Talking | The talk key; a global talk key that works from any app (none at first); whether you hold it to talk (tap twice quickly to keep talking) or press it to start and stop; say who can hear when you start talking (on by default). |
-| Audio | Microphone, speakers, deafen (also Ctrl+Shift+D), noise suppression, echo cancellation, automatic gain, duplex, other voices while you talk, hearing yourself from your other devices, and voice quality. |
+| Input | Microphone and its volume, hands-free (VOX), noise suppression, echo cancellation, automatic gain, what to do when this device cannot keep up, and voice quality. |
+| Output | Speakers and the volume of everything Heimdall plays, deafen (also Ctrl+Shift+D), duplex, other voices while you talk, hearing yourself from your other devices, syncing volumes, and how fast missed turns play. |
 | Sounds | The sound pack, the sounds volume, and each sound to play, turn on or off, or change (see [sounds](sounds.md)). |
 | Speech | Speak announcements (also Ctrl+Shift+S); read messages out as they come. |
 | History | Most messages and voice turns kept per conversation, and most space in all (10,000, 1,000 and 200 MB unless you change them); clear all history. |
@@ -69,6 +70,10 @@ Enter on one puts `settings set NAME ` on the command line.
 | `vox` | this computer | `on` or `off` |
 | `vox-sensitivity` | this computer | `lowest`, `very-low`, `low`, `medium`, `high` or `very-high` |
 | `vox-hang` | this computer | `500`, `1000`, `1500`, `2000` or `3000` |
+| `mic-volume` | this computer | `0` to `200` (percent; `100` at first) |
+| `output-volume` | this computer | `0` to `100` (percent; `100` at first) |
+| `sound-style` | this computer | a style's name, as `sounds style` lists them |
+| `sounds-volume` | this computer | `0` to `100` (percent) |
 | `replay-speed` | this computer | `100`, `125`, `150`, `175` or `200` |
 | `while-talking` | this computer | `play`, `quieter` or `silent` |
 | `hear-yourself` | this computer | `on` or `off` |
@@ -140,10 +145,21 @@ The microphone, the speakers, deafening, noise suppression, other voices
 while you talk, hearing yourself, syncing volumes, voice quality, the sounds
 volume, which sounds are off, and each conversation's own volume here
 are this computer's, and hold for every Heimdall app on it: the desktop app's
-Settings, Audio and Sounds, or the terminal clients' `audio` and `sounds`
-commands. They are kept in `audio.json` in the data folder. A device that
+Settings, Input, Output and Sounds, or the terminal clients' `audio`,
+`sounds` and `settings` commands. They are kept in `audio.json` in the data folder. A device that
 is not connected is kept and used again when it is back; the system's
 default plays meanwhile.
+
+The microphone volume (`mic-volume`) turns the microphone up or down
+before anything else hears it, up to twice as loud for a quiet one;
+hands-free, noise suppression and the rest work on what it gives. The
+output volume (`output-volume`) is for everything Heimdall plays, voices
+and sounds, under the system's own volume.
+
+The microphone goes through echo cancellation first, then noise
+suppression, then automatic gain, so gain does not lift the noise.
+Hands-free judges the sound after echo cancellation and noise
+suppression, so the speakers and a noisy room open it less.
 
 Deafening stops every voice playing, and the sounds of turns starting and
 ending, until it is turned off; each turn is still said. It stays on when
@@ -165,7 +181,7 @@ headphones, or a microphone at a steady distance, you need neither.
 Echo cancellation, automatic gain and noise suppression take work. On a
 device too slow or too busy for them, what it falls behind by would make
 your voice reach others ever later through a turn. When that happens
-(Settings, Audio, "When this device cannot keep up", or `settings set
+(Settings, Input, "When this device cannot keep up", or `settings set
 when-too-slow`), they are turned off for the rest of that turn and you
 are told, at first (`turn-off`); or kept on, and you are told your voice
 may come late (`warn`); or kept on unsaid (`nothing`), only in the log.
@@ -176,12 +192,12 @@ speakers do not carry them into your microphone. They can play as usual
 instead, or be silent: then what they say while you talk is not played.
 Sounds are never lowered.
 
-Turns you missed can play faster (Settings, Audio, "Play missed turns",
+Turns you missed can play faster (Settings, Output, "Play missed turns",
 or `settings set replay-speed 150`): 1.25 to 2 times as fast, their pitch
 kept, so voices do not sound high. Live voice always plays as it comes.
 
 Duplex is full at first: while you talk, others' voices play as above, and
-sounds play. Half duplex (Settings, Audio, "Duplex", or `settings set
+sounds play. Half duplex (Settings, Output, "Duplex", or `settings set
 duplex half`) cuts off every voice and sound while you talk, until your
 turn is over; what was said meanwhile is not played later. Only your own
 turn's sounds still play: the floor yours or busy, a few seconds left,
@@ -189,7 +205,7 @@ cut off, and letting go.
 
 When you talk from another device of your account, this one says so, as
 in "You're talking in Lobby from another device.", and does not play your
-voice. Turn on "Hear yourself" (the desktop app's Settings, Audio, or
+voice. Turn on "Hear yourself" (the desktop app's Settings, Output, or
 `settings set hear-yourself on`) to hear it here too.
 
 ### Hands-free (VOX)
@@ -222,7 +238,7 @@ Echo cancellation helps it further on speakers.
 ### Voice quality, and weak connections
 
 Your voice goes as constant-size packets, so their sizes say nothing of
-what you say. How clearly it goes (Settings, Audio, "Quality my voice is
+what you say. How clearly it goes (Settings, Input, "Quality my voice is
 sent at", or `settings set quality`) is auto (below) or one of:
 
 - **Ultra low**: Codec2 at 1,600 bit/s, a packet every 120 ms, about
@@ -304,7 +320,7 @@ each contact's own: a channel at 50% and Kim at 150% plays Kim at 75%
 there. Muting does not lower the volume; a volume of 0% does.
 
 A conversation has one volume. While "Sync conversation volumes with my
-other devices" is on (Settings, Audio, or `settings set sync-volumes`; on
+other devices" is on (Settings, Output, or `settings set sync-volumes`; on
 at first), it goes to every device of your account, unless this device
 has its own: in the desktop app's Conversation settings, the volume
 "applies to" all my devices or this device only, and in the terminal

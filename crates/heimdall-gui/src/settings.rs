@@ -393,7 +393,8 @@ pub(crate) fn settings_dialog(app: &Shared) {
         "Settings",
         &[
             "Talking",
-            "Audio",
+            "Input",
+            "Output",
             "Sounds",
             "Speech",
             "Notifications",
@@ -431,60 +432,60 @@ pub(crate) fn settings_dialog(app: &Shared) {
     );
 
     let speak = paged.check(
-        3,
+        4,
         "&Speak announcements through the screen reader (Ctrl+Shift+S)",
         speak,
     );
-    let read = paged.check(3, "&Read messages out as they come", read);
+    let read = paged.check(4, "&Read messages out as they come", read);
     let notify_now = app.borrow().notifications;
     let notify = paged.check(
-        4,
+        5,
         "Show desktop &notifications when Heimdall is not in front",
         notify_now,
     );
     paged.text(
-        4,
+        5,
         "They come for messages, reactions to your messages, nudges, contact requests and invitations: never for a muted conversation, nor while your status is busy.",
     );
     paged.text(
-        3,
+        4,
         "A conversation can have its own: select it, then Conversations, Conversation settings.",
     );
 
-    let audio = audio_page(&paged, 1, app);
-    sounds_page(&paged, 2, app);
+    let audio = audio_page(&paged, 1, 2, app);
+    sounds_page(&paged, 3, app);
 
     paged.text(
-        5,
+        6,
         "How much this computer keeps of your conversations. Older items go first when a limit is reached.",
     );
     let texts = paged.number(
-        5,
+        6,
         "Most &messages per conversation",
         limits.texts,
         1_000_000,
     );
     let turns = paged.number(
-        5,
+        6,
         "Most voice &turns per conversation",
         limits.turns,
         100_000,
     );
     let megabytes = paged.number(
-        5,
+        6,
         "Most &space in all, in megabytes",
         (limits.total_bytes >> 20) as u32,
         100_000,
     );
-    paged.command(5, "C&lear all history...", app, crate::ID_CLEAR_ALL_HISTORY);
+    paged.command(6, "C&lear all history...", app, crate::ID_CLEAR_ALL_HISTORY);
 
     let scripting = paged.check(
-        6,
+        7,
         "&Let scripts and other programs control Heimdall",
         control_socket,
     );
     paged.text(
-        6,
+        7,
         "Scripts and other programs of yours can talk, send messages and follow events while you are logged in.",
     );
 
@@ -500,37 +501,37 @@ pub(crate) fn settings_dialog(app: &Shared) {
         logs::Level::Detailed => 2,
         logs::Level::Everything => 3,
     };
-    let level = paged.choice(7, "Diagnostic &log", &level_names, level_at);
+    let level = paged.choice(8, "Diagnostic &log", &level_names, level_at);
     paged.text(
-        7,
+        8,
         "The log stays on this computer. A detailed log names your conversations, so share it only with someone you trust. Everything is for hunting one bug: it logs every step, grows fast, and goes back to Normal when Heimdall next starts. To send the logs with a bug report, use Help, Save a diagnostic report.",
     );
-    paged.command(7, "Open the log &folder", app, crate::ID_LOG_FOLDER);
+    paged.command(8, "Open the log &folder", app, crate::ID_LOG_FOLDER);
 
     #[cfg(any(windows, target_os = "linux"))]
     let tray_checks = {
         paged.text(
-            9,
+            10,
             "Heimdall can keep running in the notification area, beside the clock, with its window hidden. Starting Heimdall again, or choosing its icon there, brings the window back; File, Quit closes it.",
         );
         (
             paged.check(
-                9,
+                10,
                 "&Closing the window (Alt+F4) puts Heimdall in the notification area",
                 tray.close,
             ),
             paged.check(
-                9,
+                10,
                 "&Minimising puts Heimdall in the notification area",
                 tray.minimize,
             ),
             paged.check(
-                9,
+                10,
                 "&Start in the notification area when the login is saved",
                 tray.start,
             ),
             paged.check(
-                9,
+                10,
                 if cfg!(windows) {
                     "Start Heimdall when I &log in to Windows"
                 } else {
@@ -540,7 +541,7 @@ pub(crate) fn settings_dialog(app: &Shared) {
             ),
         )
     };
-    let sort_here = sort_page(&paged, 8, app);
+    let sort_here = sort_page(&paged, 9, app);
     #[cfg(not(any(windows, target_os = "linux")))]
     let _ = tray;
     let app = app.clone();
@@ -647,12 +648,34 @@ impl AudioPage {
     }
 }
 
-/// Settings, Audio: the microphone, the speakers, deafening, noise
-/// suppression, other voices while you talk, and hearing yourself from
-/// your other devices.
-fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> AudioChoices {
+/// A volume in steps of 10%, and the one set now if it is between them.
+fn volume_choice(paged: &Paged, i: usize, label: &str, now: u16, most: u16) -> (Choice, Vec<u16>) {
+    let mut steps: Vec<u16> = (0..=most).step_by(10).collect();
+    if !steps.contains(&now) {
+        steps.push(now);
+        steps.sort_unstable();
+    }
+    let names: Vec<String> = steps
+        .iter()
+        .map(|v| {
+            if *v == 100 {
+                "100% (as it comes)".to_string()
+            } else {
+                format!("{v}%")
+            }
+        })
+        .collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let at = steps.iter().position(|v| *v == now).unwrap_or(0);
+    (paged.choice(i, label, &names, at), steps)
+}
+
+/// Settings, Input and Output: the microphone and what it goes through,
+/// hands-free and quality on `input`; the speakers, volume, deafening,
+/// duplex and other voices on `output`.
+fn audio_page(paged: &Paged, input: usize, output: usize, _app: &Shared) -> AudioChoices {
     let now = heimdall_core::audio_settings::get();
-    let device = |label: &str, all: Vec<String>, chosen: Option<&str>| {
+    let device = |i: usize, label: &str, all: Vec<String>, chosen: Option<&str>| {
         let (names, values) = device_names(all, chosen);
         let at = values
             .iter()
@@ -665,22 +688,38 @@ fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> AudioChoices {
         }
     };
     let microphone = device(
+        input,
         "&Microphone",
         heimdall_core::audio::input_devices(),
         now.microphone.as_deref(),
     );
+    let (mic_volume, mic_volumes) = volume_choice(
+        paged,
+        input,
+        "Microphone &volume",
+        now.mic_volume,
+        heimdall_core::audio_settings::MAX_MIC_VOLUME,
+    );
     let speakers = device(
+        output,
         "S&peakers",
         heimdall_core::audio::output_devices(),
         now.speakers.as_deref(),
     );
+    let (output_volume, output_volumes) = volume_choice(
+        paged,
+        output,
+        "V&olume of everything Heimdall plays",
+        now.output_volume,
+        heimdall_core::audio_settings::MAX_OUTPUT_VOLUME,
+    );
     let deafen = paged.check(
-        i,
+        output,
         "&Deafen: nobody's voice plays until this is off (Ctrl+Shift+D)",
         now.deafened,
     );
     let when_too_slow = paged.choice(
-        i,
+        input,
         "When this device cannot &keep up with that processing",
         &WhenTooSlow::ALL.map(WhenTooSlow::describe),
         WhenTooSlow::ALL
@@ -689,12 +728,12 @@ fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> AudioChoices {
             .unwrap_or(0),
     );
     let vox = paged.check(
-        i,
+        input,
         "&Hands-free (VOX): talk when I speak, with no key (Ctrl+Shift+H)",
         now.vox,
     );
     let vox_sensitivity = paged.choice(
-        i,
+        input,
         "Hands-free &sensitivity",
         &VoxSensitivity::ALL.map(VoxSensitivity::describe),
         VoxSensitivity::ALL
@@ -708,7 +747,7 @@ fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> AudioChoices {
         .collect();
     let hangs: Vec<&str> = hangs.iter().map(String::as_str).collect();
     let vox_hang = paged.choice(
-        i,
+        input,
         "Hands-free ends your turn &after you stop for",
         &hangs,
         heimdall_core::audio_settings::VOX_HANGS
@@ -717,7 +756,7 @@ fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> AudioChoices {
             .unwrap_or(1),
     );
     let noise = paged.choice(
-        i,
+        input,
         "&Noise suppression, taking background noise out of your microphone",
         &NoiseSuppression::ALL.map(NoiseSuppression::describe),
         NoiseSuppression::ALL
@@ -726,17 +765,17 @@ fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> AudioChoices {
             .unwrap_or(0),
     );
     let echo = paged.check(
-        i,
+        input,
         "&Echo cancellation: take what the speakers play out of the microphone",
         now.echo_cancellation,
     );
     let auto_gain = paged.check(
-        i,
+        input,
         "&Automatic gain: even out how loud your voice is sent",
         now.auto_gain,
     );
     let duplex = paged.choice(
-        i,
+        output,
         "D&uplex",
         &Duplex::ALL.map(Duplex::describe),
         Duplex::ALL
@@ -745,7 +784,7 @@ fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> AudioChoices {
             .unwrap_or(0),
     );
     let while_talking = paged.choice(
-        i,
+        output,
         "&While you talk, other conversations' voices",
         &WhileTalking::ALL.map(WhileTalking::describe),
         WhileTalking::ALL
@@ -754,12 +793,12 @@ fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> AudioChoices {
             .unwrap_or(0),
     );
     let hear_yourself = paged.check(
-        i,
+        output,
         "&Hear yourself when you talk from another device of your account",
         now.hear_yourself,
     );
     let sync_volumes = paged.check(
-        i,
+        output,
         "S&ync conversation volumes with my other devices",
         now.sync_volumes,
     );
@@ -769,7 +808,7 @@ fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> AudioChoices {
         .collect();
     let speeds: Vec<&str> = speeds.iter().map(String::as_str).collect();
     let replay_speed = paged.choice(
-        i,
+        output,
         "&Play missed turns",
         &speeds,
         heimdall_core::audio_settings::REPLAY_SPEEDS
@@ -778,7 +817,7 @@ fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> AudioChoices {
             .unwrap_or(0),
     );
     let quality = paged.choice(
-        i,
+        input,
         "&Quality my voice is sent at",
         &QualityChoice::ALL.map(QualityChoice::describe),
         QualityChoice::ALL
@@ -787,12 +826,16 @@ fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> AudioChoices {
             .unwrap_or(0),
     );
     paged.text(
-        i,
+        output,
         "These hold for every Heimdall app on this computer. A device that is not connected is kept, and used again when it is back; the default plays meanwhile. Each conversation's own volume and voice mute are in Conversations, Conversation settings.",
     );
     AudioChoices {
         microphone,
+        mic_volume,
+        mic_volumes,
         speakers,
+        output_volume,
+        output_volumes,
         deafen,
         when_too_slow,
         vox,
@@ -813,7 +856,11 @@ fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> AudioChoices {
 /// What the Audio page shows, to apply.
 struct AudioChoices {
     microphone: AudioPage,
+    mic_volume: Choice,
+    mic_volumes: Vec<u16>,
     speakers: AudioPage,
+    output_volume: Choice,
+    output_volumes: Vec<u16>,
     deafen: CheckBox,
     when_too_slow: Choice,
     vox: CheckBox,
@@ -933,6 +980,17 @@ fn apply_audio(app: &Shared, audio: &AudioChoices) {
                 .copied()
         })
         .unwrap_or(now.replay_speed);
+    let picked = |c: &Choice, steps: &[u16], was: u16| {
+        c.get_selection()
+            .and_then(|n| steps.get(n as usize).copied())
+            .unwrap_or(was)
+    };
+    next.mic_volume = picked(&audio.mic_volume, &audio.mic_volumes, now.mic_volume);
+    next.output_volume = picked(
+        &audio.output_volume,
+        &audio.output_volumes,
+        now.output_volume,
+    );
     next.when_too_slow = audio
         .when_too_slow
         .get_selection()
@@ -966,6 +1024,8 @@ fn apply_audio(app: &Shared, audio: &AudioChoices) {
             s.vox_sensitivity = next.vox_sensitivity;
             s.when_too_slow = next.when_too_slow;
             s.vox_hang_ms = next.vox_hang_ms;
+            s.mic_volume = next.mic_volume;
+            s.output_volume = next.output_volume;
         });
     }
     let vox = audio.vox.get_value();

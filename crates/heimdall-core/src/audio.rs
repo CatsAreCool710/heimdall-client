@@ -804,7 +804,8 @@ impl ChainConfig {
     }
 }
 
-/// What the microphone goes through, in order: to 48 kHz, echo taken
+/// What the microphone goes through, in order: to 48 kHz at the
+/// microphone volume, echo taken
 /// out, then noise (RNNoise, whose reckoning of speech VOX uses, so it
 /// judges the cleaned sound, not the speakers or the room), then gain,
 /// which comes last so it does not lift the noise for the rest to fight.
@@ -843,6 +844,12 @@ impl MicChain {
     fn push(&mut self, samples: &[f32], out: &mut Vec<f32>, speech: &mut Vec<f32>) {
         let mut fresh = Vec::with_capacity(samples.len() * 3);
         self.resampler.process(samples, &mut fresh);
+        let gain = crate::audio_settings::mic_gain();
+        if gain != 1.0 {
+            for s in &mut fresh {
+                *s = (*s * gain).clamp(-1.0, 1.0);
+            }
+        }
         if let Some(p) = &mut self.echo {
             fresh = p.run(&fresh);
         }
@@ -1797,6 +1804,9 @@ struct Playout {
     hushed: bool,
     /// What was played this buffer, for echo cancellation.
     played: Vec<f32>,
+    /// How much the output volume takes off, 0 (at full volume) to 1:
+    /// read once a buffer.
+    output_cut: f32,
 }
 
 impl Playout {
@@ -1805,6 +1815,7 @@ impl Playout {
         Playout {
             prebuffer: per_ms * PREBUFFER_MS as usize,
             per_ms,
+            output_cut: 1.0 - crate::audio_settings::output_gain(),
             ..Default::default()
         }
     }
@@ -1833,15 +1844,19 @@ impl Playout {
         if starved {
             self.prebuffer = (self.prebuffer * 3 / 2).min(self.per_ms * MOST_PREBUFFER_MS as usize);
         }
-        let sample = self.tones.pop_front().unwrap_or(0.0) + voices * self.ducked.unwrap_or(1.0);
+        let sample = (self.tones.pop_front().unwrap_or(0.0) + voices * self.ducked.unwrap_or(1.0))
+            * (1.0 - self.output_cut);
         if ECHO_REFERENCE.load(Ordering::Relaxed) > 0 {
             self.played.push(sample);
         }
         sample
     }
 
-    /// Once a buffer: what was played goes to echo cancellation.
+    /// Once a buffer: what was played goes to echo cancellation, and the
+    /// output volume is read again.
     fn hand_over_played(&mut self) {
+        // A changed output volume counts from the next buffer.
+        self.output_cut = 1.0 - crate::audio_settings::output_gain();
         if self.played.is_empty() {
             return;
         }
@@ -1904,10 +1919,7 @@ impl Playback {
     #[cfg(target_os = "android")]
     pub fn start() -> anyhow::Result<Self> {
         let rate = SAMPLE_RATE;
-        let shared = Arc::new(Mutex::new(Playout {
-            prebuffer: (rate * PREBUFFER_MS / 1000) as usize,
-            ..Default::default()
-        }));
+        let shared = Arc::new(Mutex::new(Playout::new(rate)));
         let (worker, device_name) = aaudio::playback(shared.clone())?;
         Ok(Playback {
             _running: Running::AAudio(worker),

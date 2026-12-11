@@ -119,6 +119,30 @@ pub const SETTINGS: &[Setting] = &[
         account: false,
     },
     Setting {
+        name: "mic-volume",
+        about: "How loud your microphone is taken, in percent: 100 as it comes, up to 200 for a quiet one.",
+        values: "0 to 200",
+        account: false,
+    },
+    Setting {
+        name: "output-volume",
+        about: "How loud everything Heimdall plays is, voices and sounds, in percent of what the system plays.",
+        values: "0 to 100",
+        account: false,
+    },
+    Setting {
+        name: "sound-style",
+        about: "How the built-in sounds sound; sounds style lists them with what each is like.",
+        values: "a style's name, as sounds style lists them",
+        account: false,
+    },
+    Setting {
+        name: "sounds-volume",
+        about: "How loud sounds play, in percent; voices are not changed by it.",
+        values: "0 to 100",
+        account: false,
+    },
+    Setting {
         name: "replay-speed",
         about: "How fast turns you missed play, in percent, their pitch kept; live voice plays as it comes.",
         values: "100, 125, 150, 175 or 200",
@@ -331,6 +355,10 @@ impl Values {
             "quality" => crate::audio_settings::get().quality.name().into(),
             "duplex" => crate::audio_settings::get().duplex.name().into(),
             "replay-speed" => crate::audio_settings::get().replay_speed.to_string(),
+            "mic-volume" => crate::audio_settings::get().mic_volume.to_string(),
+            "sound-style" => crate::sound_styles::current().name().into(),
+            "sounds-volume" => crate::audio_settings::get().sounds_volume.to_string(),
+            "output-volume" => crate::audio_settings::get().output_volume.to_string(),
             "vox" => shown(crate::audio_settings::get().vox).into(),
             "when-too-slow" => crate::audio_settings::get().when_too_slow.name().into(),
             "vox-sensitivity" => crate::audio_settings::get().vox_sensitivity.name().into(),
@@ -497,6 +525,45 @@ impl Values {
                 crate::audio_settings::update(|s| s.vox_hang_ms = ms).map_err(|e| e.to_string())?;
                 Change::Local(None)
             }
+            "sound-style" => {
+                let style = crate::sound_styles::SoundStyle::named(value).ok_or_else(bad)?;
+                crate::sound_styles::choose(style).map_err(|e| format!("{e:#}"))?;
+                Change::Local(None)
+            }
+            "sounds-volume" => {
+                let percent = value
+                    .trim()
+                    .trim_end_matches('%')
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|v| *v <= crate::audio_settings::MAX_SOUNDS_VOLUME)
+                    .ok_or_else(bad)?;
+                crate::sounds::set_volume(percent).map_err(|e| format!("{e:#}"))?;
+                Change::Local(None)
+            }
+            "mic-volume" | "output-volume" => {
+                let most = if setting.name == "mic-volume" {
+                    crate::audio_settings::MAX_MIC_VOLUME
+                } else {
+                    crate::audio_settings::MAX_OUTPUT_VOLUME
+                };
+                let percent = value
+                    .trim()
+                    .trim_end_matches('%')
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|v| *v <= most)
+                    .ok_or_else(bad)?;
+                crate::audio_settings::update(|s| {
+                    if setting.name == "mic-volume" {
+                        s.mic_volume = percent;
+                    } else {
+                        s.output_volume = percent;
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+                Change::Local(None)
+            }
             "replay-speed" => {
                 let speed = value
                     .trim()
@@ -582,6 +649,15 @@ mod tests {
             Change::Local(Some(Command::SayListeners(false)))
         );
         assert_eq!(v.get("say-listeners").unwrap(), "off");
+        // Other tests play and record meanwhile: set only what they expect.
+        crate::audio_settings::in_memory_only();
+        v.set("mic-volume", "100%").unwrap();
+        assert_eq!(v.get("mic-volume").unwrap(), "100");
+        assert!(v.set("mic-volume", "250").is_err());
+        assert!(v.set("output-volume", "101").is_err());
+        assert!(v.set("output-volume", "loud").is_err());
+        v.set("output-volume", "100").unwrap();
+        assert_eq!(crate::audio_settings::output_gain(), 1.0);
         assert_eq!(
             v.set("sort", "Name").unwrap(),
             Change::Engine(Command::SetSort(SortOrder::Name))

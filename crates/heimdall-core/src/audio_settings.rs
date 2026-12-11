@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,19 @@ fn default_sounds_volume() -> u16 {
 
 fn is_default_sounds_volume(v: &u16) -> bool {
     *v == DEFAULT_SOUNDS_VOLUME
+}
+
+/// The loudest the microphone can be turned up, in percent.
+pub const MAX_MIC_VOLUME: u16 = 200;
+/// The loudest everything Heimdall plays can be, in percent: as it comes.
+pub const MAX_OUTPUT_VOLUME: u16 = 100;
+
+fn hundred() -> u16 {
+    100
+}
+
+fn is_hundred(v: &u16) -> bool {
+    *v == 100
 }
 
 /// Minutes idle before you show as away, unless changed.
@@ -485,6 +498,15 @@ pub struct AudioSettings {
     /// How much noise is taken out of the microphone.
     #[serde(default, skip_serializing_if = "is_default")]
     pub noise_suppression: NoiseSuppression,
+    /// How loud the microphone is taken, in percent, 0 to
+    /// [`MAX_MIC_VOLUME`]: before echo cancellation, noise suppression
+    /// and gain.
+    #[serde(default = "hundred", skip_serializing_if = "is_hundred")]
+    pub mic_volume: u16,
+    /// How loud everything Heimdall plays is, voices and sounds, in
+    /// percent, 0 to [`MAX_OUTPUT_VOLUME`].
+    #[serde(default = "hundred", skip_serializing_if = "is_hundred")]
+    pub output_volume: u16,
     /// Takes what the speakers play out of the microphone (WebRTC's
     /// echo canceller), for talking without headphones while others'
     /// voices play.
@@ -581,6 +603,8 @@ impl Default for AudioSettings {
             vox_hang_ms: 1000,
             sounds_off: BTreeSet::new(),
             sounds_volume: DEFAULT_SOUNDS_VOLUME,
+            mic_volume: 100,
+            output_volume: 100,
             volumes: BTreeMap::new(),
             away_minutes: DEFAULT_AWAY_MINUTES,
             sync_volumes: true,
@@ -657,6 +681,30 @@ fn load() -> AudioSettings {
     }
 }
 
+/// The two volumes, for the audio threads, which must not wait on the
+/// settings' lock: percent, or `u32::MAX` until first read.
+static MIC_VOLUME: AtomicU32 = AtomicU32::new(u32::MAX);
+static OUTPUT_VOLUME: AtomicU32 = AtomicU32::new(u32::MAX);
+
+fn volume(cell: &AtomicU32, read: impl FnOnce(&AudioSettings) -> u16, most: u16) -> f32 {
+    let mut v = cell.load(Ordering::Relaxed);
+    if v == u32::MAX {
+        v = u32::from(read(&get()).min(most));
+        cell.store(v, Ordering::Relaxed);
+    }
+    v as f32 / 100.0
+}
+
+/// What the microphone is multiplied by.
+pub(crate) fn mic_gain() -> f32 {
+    volume(&MIC_VOLUME, |s| s.mic_volume, MAX_MIC_VOLUME)
+}
+
+/// What everything played is multiplied by.
+pub(crate) fn output_gain() -> f32 {
+    volume(&OUTPUT_VOLUME, |s| s.output_volume, MAX_OUTPUT_VOLUME)
+}
+
 /// The choices as they stand.
 pub fn get() -> AudioSettings {
     CURRENT.read().clone()
@@ -671,6 +719,14 @@ pub fn update(change: impl FnOnce(&mut AudioSettings)) -> anyhow::Result<()> {
         if devices != (now.microphone.clone(), now.speakers.clone()) {
             DEVICES_CHANGED.fetch_add(1, Ordering::Relaxed);
         }
+        MIC_VOLUME.store(
+            u32::from(now.mic_volume.min(MAX_MIC_VOLUME)),
+            Ordering::Relaxed,
+        );
+        OUTPUT_VOLUME.store(
+            u32::from(now.output_volume.min(MAX_OUTPUT_VOLUME)),
+            Ordering::Relaxed,
+        );
         now.clone()
     };
     if IN_MEMORY.load(Ordering::Relaxed) {

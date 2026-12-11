@@ -344,7 +344,7 @@ lists them.
 | Mute | Ctrl+Shift+U | A tick box: the selected conversation's messages and nudges make no sound and are not spoken. They are still kept. |
 | Mute voice | | A tick box: the selected conversation's voices do not play, and their turns are not said. A contact's voice is muted everywhere, channels included; a channel's for everyone in it. |
 | Pin to the top | Ctrl+Shift+T | A tick box: the selected conversation stays at the top of its list. This computer's own pin changes if it has one, otherwise the account's. See [pinning and sorting](settings.md#pinning-and-sorting). |
-| Conversation settings... | | Pinned on every device of your account; pinned on this computer: the same as the account's, pinned here, or not pinned here; mute; mute voice; the volume, a slider from 0% to 200%, and whether it applies to all my devices or this device only (only while volumes are synced, in Settings, Audio); and whether its messages are read aloud: on, off, or as the app's setting says. A contact's volume is their voice everywhere, channels included; in a channel, its volume and the talker's multiply. |
+| Conversation settings... | | Pinned on every device of your account; pinned on this computer: the same as the account's, pinned here, or not pinned here; mute; mute voice; the volume, a slider from 0% to 200%, and whether it applies to all my devices or this device only (only while volumes are synced, in Settings, Output); and whether its messages are read aloud: on, off, or as the app's setting says. A contact's volume is their voice everywhere, channels included; in a channel, its volume and the talker's multiply. |
 | Clear activity log | | Empties the activity box. |
 
 Pins, mute, voice, volume and read aloud go to every device of your
