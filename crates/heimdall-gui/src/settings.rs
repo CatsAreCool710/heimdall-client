@@ -661,7 +661,11 @@ impl App {
     /// Whether a live message in `conversation` is read out: its own
     /// switch if it has one, else the app's; never when muted.
     pub(crate) fn reads_aloud(&self, conversation: &Target) -> bool {
-        let found = self.items.iter().find(|i| &i.target() == conversation);
+        let found = self
+            .items
+            .iter()
+            .flatten()
+            .find(|i| &i.target() == conversation);
         let (muted, own) = match found {
             Some(Item::Channel(c)) => (c.muted, c.read_aloud),
             Some(Item::Contact(c)) => (c.muted, c.read_aloud),

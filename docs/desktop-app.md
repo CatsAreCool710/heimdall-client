@@ -58,9 +58,12 @@ Once logged in, the window has, from top to bottom:
 
 1. **The menu bar**: File, Talk, Conversations, Channel, Status, Admin
    (for the server's admins only) and Help.
-2. **Two lists side by side.** On the left, "Conversations (hold ` to
-   talk)", naming your talk key. On the right, "History of the selected
-   conversation". The history list is the wider one.
+2. **Conversations beside their history.** On the left, "Conversations
+   (hold ` to talk)", naming your talk key, with two tabs: Channels and
+   Contacts, each a list. Ctrl+Tab and Ctrl+Shift+Tab move between them;
+   the selected row of the tab shown is the conversation you talk to. It
+   starts on Contacts, with Echo, until you have a channel. On the right,
+   "History of the selected conversation", the wider one.
 3. **A row of buttons**: Talk (in bold), New channel, Add channel, Add
    contact, Remove, Who is online. They wrap onto a second row in a
    narrow window. Each does what the menu item of the same name does.

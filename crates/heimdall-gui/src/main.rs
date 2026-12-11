@@ -138,7 +138,7 @@ const QUIT_ARGUMENT: &str = "--quit";
 const KEYS_HELP: &str = "Ctrl+T starts talking, and Ctrl+T again stops, from anywhere in the window.\n\
 Ctrl+E selects Echo, the test contact that plays back what you say.\n\
 Ctrl+N makes a new channel, public or invite-only. Ctrl+Shift+A adds an existing channel. Ctrl+K adds a contact. Ctrl+Shift+I invites a contact to the selected channel. Ctrl+Shift+J shows invitations waiting.\n\
-Ctrl+D removes the selected conversation. Ctrl+W says who is online in the selected channel. Ctrl+Shift+W lists who can hear the selected conversation, from its encryption, and whether each is verified. Ctrl+Shift+U mutes or unmutes it; Conversations, Mute and read aloud also sets whether its messages are read out. The Applications key or Shift+F10 on the conversation list opens its menu.\n\
+Ctrl+D removes the selected conversation. Ctrl+W says who is online in the selected channel. Ctrl+Shift+W lists who can hear the selected conversation, from its encryption, and whether each is verified. Ctrl+Shift+U mutes or unmutes it; Conversations, Mute and read aloud also sets whether its messages are read out. The Applications key or Shift+F10 on the conversation list opens its menu. Channels and contacts are on two tabs; Ctrl+Tab and Ctrl+Shift+Tab move between them, and the selected row of the tab shown is the one you talk to.\n\
 Ctrl+Shift+V shows the safety words to compare with the selected contact, to verify them.\n\
 Ctrl+M writes a message to the selected conversation. Ctrl+G nudges the selected contact, or the selected channel for its admins.\n\
 Ctrl+P plays the missed turns of the selected conversation; Ctrl+Shift+P plays the last one again; Ctrl+Shift+X stops playing. Ctrl+Shift+R reads the newest unread message.\n\
@@ -249,6 +249,10 @@ fn wake_pump() {
     wxdragon::app::wake_up_idle();
 }
 
+/// The conversation tabs, in order.
+const CHANNELS: usize = 0;
+const CONTACTS: usize = 1;
+
 /// One row of the conversation list.
 #[derive(Clone, PartialEq)]
 enum Item {
@@ -339,7 +343,9 @@ struct Widgets {
     login_page: Panel,
     /// The conversation list's label, which names the talk key.
     list_label: StaticText,
-    list: ListBox,
+    /// The Channels and Contacts tabs, and their lists.
+    tabs: Notebook,
+    lists: [ListBox; 2],
     /// What this computer kept of the selected conversation.
     history: ListBox,
     talk_button: Button,
@@ -354,7 +360,8 @@ struct App {
     /// Counts sessions: events carry the number of the one they are from.
     session: u64,
     events_tx: mpsc::Sender<(u64, Event)>,
-    items: Vec<Item>,
+    /// The rows of each tab: [`CHANNELS`] and [`CONTACTS`].
+    items: [Vec<Item>; 2],
     /// In a talk turn, as far as the UI knows: set at once on a press,
     /// before the engine answers.
     talking: bool,
@@ -527,11 +534,31 @@ impl App {
         self.engine.is_some() && !self.address.is_empty()
     }
 
+    /// The tab shown: [`CHANNELS`] or [`CONTACTS`].
+    fn tab(&self) -> usize {
+        match self.w.tabs.selection() {
+            1 => CONTACTS,
+            _ => CHANNELS,
+        }
+    }
+
+    /// The list of the tab shown.
+    fn list(&self) -> ListBox {
+        self.w.lists[self.tab()]
+    }
+
     fn selected(&self) -> Option<&Item> {
-        self.w
-            .list
+        self.list()
             .get_selection()
-            .and_then(|i| self.items.get(i as usize))
+            .and_then(|i| self.items[self.tab()].get(i as usize))
+    }
+
+    /// Shows a tab, as switching to it would.
+    fn show_tab(&mut self, tab: usize) {
+        if self.tab() != tab {
+            self.w.tabs.change_selection(tab);
+            self.selection_changed();
+        }
     }
 
     fn send(&self, command: Command) {
@@ -951,7 +978,7 @@ impl App {
                 self.set_login_status("");
                 self.show_state();
                 self.w.book.set_selection(1);
-                self.w.list.set_focus();
+                self.list().set_focus();
                 if self.signup.take().is_some() {
                     let text = format!(
                         "Your account {} is made, and you are logged in.",
@@ -1186,8 +1213,10 @@ impl App {
         self.last_unread = None;
         self.solo_on = None;
         self.show_talking();
-        self.items.clear();
-        self.w.list.clear();
+        for (items, list) in self.items.iter_mut().zip(self.w.lists) {
+            items.clear();
+            list.clear();
+        }
         self.status = Status::default();
         self.display_name.clear();
         self.refresh_menus();
@@ -1211,10 +1240,12 @@ impl App {
 
     /// Updates the rows whose counts changed.
     fn relabel(&self) {
-        for (i, item) in self.items.iter().enumerate() {
-            let label = self.row_label(item);
-            if self.w.list.get_string(i as u32).as_deref() != Some(label.as_str()) {
-                self.w.list.set_string(i as u32, &label);
+        for (items, list) in self.items.iter().zip(self.w.lists) {
+            for (i, item) in items.iter().enumerate() {
+                let label = self.row_label(item);
+                if list.get_string(i as u32).as_deref() != Some(label.as_str()) {
+                    list.set_string(i as u32, &label);
+                }
             }
         }
     }
@@ -1315,13 +1346,37 @@ impl App {
 
     fn set_lists(&mut self, channels: Vec<ChannelInfo>, contacts: Vec<ContactInfo>) {
         let keep = self.selected().map(Item::target);
-        self.items = channels
-            .into_iter()
-            .map(Item::Channel)
-            .chain(contacts.into_iter().map(Item::Contact))
-            .collect();
-        let labels: Vec<String> = self.items.iter().map(|i| self.row_label(i)).collect();
-        let list = self.w.list;
+        let first = self.items.iter().all(Vec::is_empty);
+        self.fill(CHANNELS, channels.into_iter().map(Item::Channel).collect());
+        self.fill(CONTACTS, contacts.into_iter().map(Item::Contact).collect());
+        // First fill: Contacts, with Echo, if there are no channels yet.
+        if first && self.items[CHANNELS].is_empty() {
+            self.show_tab(CONTACTS);
+        }
+        let Some(keep) = keep else {
+            return;
+        };
+        if self.selected().map(Item::target).as_ref() != Some(&keep) {
+            // What was selected is gone. Selecting another row instead
+            // could send the next talk somewhere unexpected, such as a
+            // whole channel, so nothing is selected.
+            let list = self.list();
+            if let Some(current) = list.get_selection() {
+                list.set_selection(current, false);
+            }
+            self.say("The conversation you had selected is gone from your lists. Pick another.");
+        }
+    }
+
+    /// Sets one tab's rows, keeping its selection where it can.
+    fn fill(&mut self, tab: usize, items: Vec<Item>) {
+        let list = self.w.lists[tab];
+        let keep = list
+            .get_selection()
+            .and_then(|i| self.items[tab].get(i as usize))
+            .map(Item::target);
+        let labels: Vec<String> = items.iter().map(|i| self.row_label(i)).collect();
+        self.items[tab] = items;
         // Change rows in place where possible so the screen reader is not
         // thrown back to the top of the list on every update.
         let count = list.get_count() as usize;
@@ -1337,8 +1392,9 @@ impl App {
         for i in (labels.len()..count).rev() {
             list.delete(i as u32);
         }
-        let had = keep.is_some();
-        let found = keep.and_then(|t| self.items.iter().position(|i| i.target() == t));
+        let found = keep
+            .as_ref()
+            .and_then(|t| self.items[tab].iter().position(|i| i.target() == *t));
         match found {
             Some(index) => {
                 if list.get_selection() != Some(index as u32) {
@@ -1346,33 +1402,23 @@ impl App {
                 }
             }
             // First fill: start at the top.
-            None if !had => {
-                if !self.items.is_empty() {
-                    list.set_selection(0, true);
-                }
+            None if keep.is_none() && !self.items[tab].is_empty() => {
+                list.set_selection(0, true);
             }
-            // What was selected is gone. Selecting another row instead
-            // could send the next talk somewhere unexpected, such as a
-            // whole channel, so nothing is selected.
-            None => {
-                if let Some(current) = list.get_selection() {
-                    list.set_selection(current, false);
-                }
-                self.say(
-                    "The conversation you had selected is gone from your lists. Pick another.",
-                );
-            }
+            None => {}
         }
     }
 
     fn select_echo(&mut self) {
-        if let Some(i) = self
-            .items
+        if let Some(i) = self.items[CONTACTS]
             .iter()
             .position(|i| matches!(i, Item::Contact(c) if is_echo(&c.name)))
         {
-            self.w.list.set_selection(i as u32, true);
-            self.w.list.set_focus();
+            self.show_tab(CONTACTS);
+            let list = self.w.lists[CONTACTS];
+            list.set_selection(i as u32, true);
+            self.selection_changed();
+            list.set_focus();
             self.speech.focus_moved();
         }
     }
@@ -3555,8 +3601,24 @@ fn main() {
             SizerFlag::Left | SizerFlag::Right | SizerFlag::Top,
             gap,
         );
-        let list = ListBox::builder(&main_page).build();
-        left.add(&list, 1, SizerFlag::Expand | SizerFlag::All, gap);
+        // A tab for channels and one for contacts; Ctrl+Tab moves
+        // between them.
+        let tabs = Notebook::builder(&main_page).build();
+        let conversation_lists = [CHANNELS, CONTACTS].map(|tab| {
+            let panel = Panel::builder(&tabs).build();
+            let sizer = BoxSizer::builder(Orientation::Vertical).build();
+            let list = ListBox::builder(&panel).build();
+            sizer.add(&list, 1, SizerFlag::Expand, 0);
+            panel.set_sizer(sizer, true);
+            let name = if tab == CHANNELS {
+                "Channels"
+            } else {
+                "Contacts"
+            };
+            tabs.add_page(&panel, name, tab == CHANNELS, None);
+            list
+        });
+        left.add(&tabs, 1, SizerFlag::Expand | SizerFlag::All, gap);
         let right = BoxSizer::builder(Orientation::Vertical).build();
         let history = labelled(
             &main_page,
@@ -3624,7 +3686,8 @@ fn main() {
             login_status,
             login_page,
             list_label,
-            list,
+            tabs,
+            lists: conversation_lists,
             history,
             talk_button: talk_button.0,
             activity,
@@ -3636,7 +3699,7 @@ fn main() {
             engine: None,
             session: 0,
             events_tx,
-            items: Vec::new(),
+            items: [Vec::new(), Vec::new()],
             talking: false,
             engine_talking: false,
             talk_scripted: false,
@@ -3755,14 +3818,23 @@ fn main() {
 
         // The Channel menu follows the selection: admin commands only for
         // a channel this device administers.
-        {
-            let app = app.clone();
+        for list in conversation_lists {
+            let changed = app.clone();
             list.on_selection_changed(move |_| {
-                if let Ok(mut a) = app.try_borrow_mut() {
+                if let Ok(mut a) = changed.try_borrow_mut() {
                     a.selection_changed();
                 }
             });
+            list.on_mouse_right_up(|_| account::soon(conversation_menu));
+            release_talk_on(&list, &app);
         }
+        // Another tab is another selected conversation: its history and
+        // menus follow.
+        {
+            let app = app.clone();
+            tabs.on_page_changed(move |_| with_app(&app, App::selection_changed));
+        }
+        release_talk_on(&tabs, &app);
 
         // The mouse does what the keys do: a double-click in the history
         // list is Enter, and a right-click on either list opens the menu
@@ -3770,7 +3842,6 @@ fn main() {
         // is under the pointer, so the click itself selects nothing).
         history.on_item_double_clicked(|_| account::soon(|app| action(app, ID_H_PLAY)));
         history.on_mouse_right_up(|_| account::soon(history_menu));
-        list.on_mouse_right_up(|_| account::soon(conversation_menu));
 
         // Logging in.
         let on_login = {
@@ -3850,7 +3921,7 @@ fn main() {
                 }
                 // The conversation list's menu: the Applications key or
                 // Shift+F10.
-                if a.w.list.has_focus()
+                if a.w.lists.iter().any(|l| l.has_focus())
                     && (code == Some(WXK_WINDOWS_MENU)
                         || (code == Some(WXK_F10) && key.shift_down()))
                 {
@@ -3921,7 +3992,6 @@ fn main() {
         }
         // Key releases only go to the focused control, so every control on
         // the page listens for them.
-        release_talk_on(&list, &app);
         release_talk_on(&history, &app);
         release_talk_on(&activity, &app);
         release_talk_on(&main_page, &app);
