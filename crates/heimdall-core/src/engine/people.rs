@@ -191,9 +191,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     }
 
     /// The status message someone's profile gives, made safe to show.
+    /// None while a newer profile than the one opened is being fetched:
+    /// the old message may be one they took away while offline.
     pub(super) fn status_message_of(&self, address: &str) -> String {
         self.profiles
             .get(address)
+            .filter(|p| p.share.as_ref().is_none_or(|s| s.version <= p.version))
             .map(|p| one_line(&p.profile.status, MAX_STATUS_MESSAGE))
             .unwrap_or_default()
     }
@@ -260,16 +263,14 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         self.vault.profile.share.clone()
     }
 
-    /// Our profile as others are to see it: no status message while
-    /// invisible.
+    /// Our profile as others are to see it. The status message stays
+    /// while invisible: apps never show an offline contact's message, and
+    /// a profile that changed as we vanished would tell the server and
+    /// key holders we went invisible rather than offline.
     fn own_profile(&self) -> Profile {
         Profile {
             display_name: self.vault.profile.display_name.clone(),
-            status: if self.invisible() {
-                String::new()
-            } else {
-                self.vault.status.message.clone()
-            },
+            status: self.vault.status.message.clone(),
         }
     }
 
@@ -633,11 +634,62 @@ fn bump(v: &mut super::Vault) {
     });
 }
 
-/// Whether a status change changes what the profile says, or whether it
-/// shows: then the profile needs a new version.
+/// Whether a status change changes what the profile says: then the
+/// profile needs a new version. Going invisible or coming back does not,
+/// so it cannot be told from going offline.
 pub(super) fn status_bump(v: &mut super::Vault, before: &heimdall_proto::Status) {
-    let shown = |s: &heimdall_proto::Status| s.availability != Availability::Invisible;
-    if v.status.message != before.message || shown(&v.status) != shown(before) {
+    if v.status.message != before.message {
         bump(v);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use heimdall_proto::Status;
+
+    use super::*;
+
+    /// Going invisible or coming back leaves the profile as it was, so the
+    /// server and key holders cannot tell it from going offline; a new
+    /// message is a new version.
+    #[test]
+    fn going_invisible_leaves_the_profile_alone() {
+        let mut v = super::super::Vault::default();
+        v.profile.share = Some(ProfileShare::generate(3));
+        v.status = Status {
+            availability: Availability::Available,
+            message: "at the bench".into(),
+        };
+        let version = |v: &super::super::Vault| v.profile.share.as_ref().unwrap().version;
+
+        let before = std::mem::replace(
+            &mut v.status,
+            Status {
+                availability: Availability::Invisible,
+                message: "at the bench".into(),
+            },
+        );
+        status_bump(&mut v, &before);
+        assert_eq!(version(&v), 3);
+
+        let before = std::mem::replace(
+            &mut v.status,
+            Status {
+                availability: Availability::Available,
+                message: "at the bench".into(),
+            },
+        );
+        status_bump(&mut v, &before);
+        assert_eq!(version(&v), 3);
+
+        let before = std::mem::replace(
+            &mut v.status,
+            Status {
+                availability: Availability::Available,
+                message: "back soon".into(),
+            },
+        );
+        status_bump(&mut v, &before);
+        assert_eq!(version(&v), 4);
     }
 }

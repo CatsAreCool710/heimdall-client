@@ -82,7 +82,8 @@ Invisible shows you as offline to your contacts, with no status message,
 and leaves you out of the online counts. Talking or writing still shows
 you for that moment. It does not hide everything: the server still knows
 you are connected, and the members of your conversations still see that
-you are in them and count you among those who can hear.
+you are in them and count you among those who can hear. Your profile is
+not changed, so going invisible looks the same as going offline.
 
 ## Who can hear
 
