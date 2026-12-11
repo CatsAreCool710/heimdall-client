@@ -19,8 +19,15 @@ const SIGNUPS: [(SignupMode, &str); 3] = [
 /// Longest turn choices, in seconds.
 const TURNS: [u32; 8] = [15, 30, 60, 90, 120, 180, 300, 600];
 
-/// A label, then its control, so screen readers pair them.
-fn labelled<W: WxWidget>(dialog: &Dialog, sizer: &BoxSizer, label: &str, control: W) -> W {
+/// A label, then its control, made in that order: screen readers name a
+/// control by the text made just before it, so making the control first
+/// gave each one the label of the field before.
+fn labelled<W: WxWidget>(
+    dialog: &Dialog,
+    sizer: &BoxSizer,
+    label: &str,
+    make: impl FnOnce(&Dialog) -> W,
+) -> W {
     let gap = dialog.from_dip_int(crate::GAP);
     let text = StaticText::builder(dialog).with_label(label).build();
     sizer.add(
@@ -29,8 +36,7 @@ fn labelled<W: WxWidget>(dialog: &Dialog, sizer: &BoxSizer, label: &str, control
         SizerFlag::Left | SizerFlag::Right | SizerFlag::Top,
         gap,
     );
-    // After its label, so the tab order follows.
-    control.move_after_in_tab_order(&text);
+    let control = make(dialog);
     sizer.add(&control, 0, SizerFlag::Expand | SizerFlag::All, gap);
     control
 }
@@ -43,11 +49,12 @@ fn number(
     min: u32,
     max: u32,
 ) -> SpinCtrl {
-    let spin = SpinCtrl::builder(dialog)
-        .with_range(min as i32, max as i32)
-        .with_initial_value(value.clamp(min, max) as i32)
-        .build();
-    labelled(dialog, sizer, label, spin)
+    labelled(dialog, sizer, label, |d| {
+        SpinCtrl::builder(d)
+            .with_range(min as i32, max as i32)
+            .with_initial_value(value.clamp(min, max) as i32)
+            .build()
+    })
 }
 
 /// Asks for the server's settings, starting from `now`; what changed, or
@@ -63,11 +70,8 @@ pub fn ask(parent: &Frame, now: &ServerSettings) -> Option<SettingsChange> {
         TextCtrlStyle::empty(),
     );
     name.set_value(now.name.as_deref().unwrap_or_default());
-    let signups = labelled(
-        &dialog,
-        &sizer,
-        "Who may &sign up",
-        Choice::builder(&dialog)
+    let signups = labelled(&dialog, &sizer, "Who may &sign up", |d| {
+        Choice::builder(d)
             .with_choices(SIGNUPS.iter().map(|(_, l)| l.to_string()).collect())
             .with_selection(
                 SIGNUPS
@@ -75,8 +79,8 @@ pub fn ask(parent: &Frame, now: &ServerSettings) -> Option<SettingsChange> {
                     .position(|(m, _)| *m == now.signups)
                     .map(|i| i as u32),
             )
-            .build(),
-    );
+            .build()
+    });
     let mut turns = TURNS.to_vec();
     if !turns.contains(&now.talk_seconds) {
         turns.push(now.talk_seconds);
@@ -86,20 +90,22 @@ pub fn ask(parent: &Frame, now: &ServerSettings) -> Option<SettingsChange> {
         &dialog,
         &sizer,
         "&Longest turn anywhere on the server (channels may set shorter)",
-        Choice::builder(&dialog)
-            .with_choices(
-                turns
-                    .iter()
-                    .map(|s| heimdall_proto::duration_words(*s))
-                    .collect(),
-            )
-            .with_selection(
-                turns
-                    .iter()
-                    .position(|s| *s == now.talk_seconds)
-                    .map(|i| i as u32),
-            )
-            .build(),
+        |d| {
+            Choice::builder(d)
+                .with_choices(
+                    turns
+                        .iter()
+                        .map(|s| heimdall_proto::duration_words(*s))
+                        .collect(),
+                )
+                .with_selection(
+                    turns
+                        .iter()
+                        .position(|s| *s == now.talk_seconds)
+                        .map(|i| i as u32),
+                )
+                .build()
+        },
     );
     let h = now.history;
     let text_days = number(
