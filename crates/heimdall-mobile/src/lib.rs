@@ -119,10 +119,19 @@ pub fn key_store_path(address: String) -> Option<String> {
     links::key_store(&address).map(|p| p.to_string_lossy().into_owned())
 }
 
-/// A saved device token for an address, as [`start_session`] takes it.
+/// Whether this phone stays logged in to an address: a device token is
+/// saved for it, to log in with [`LoginSecret::Saved`]. The token itself
+/// never leaves the engine.
 #[uniffi::export]
-pub fn saved_token(address: String) -> Option<String> {
-    links::saved_token(&address).map(|t| t.expose().to_string())
+pub fn has_saved_login(address: String) -> bool {
+    links::saved_token(&address).is_some()
+}
+
+/// Logs out of an address on this phone for good: its saved token is
+/// forgotten. Its keys stay, so logging in again is the same device.
+#[uniffi::export]
+pub fn forget_saved_login(address: String) {
+    links::forget_token(&address);
 }
 
 // ---------------------------------------------------------------------------
@@ -152,9 +161,13 @@ pub enum LoginSecret {
     Password {
         password: String,
     },
-    /// A saved device token, or a login link's one-time token.
-    Token {
-        token: String,
+    /// The device token saved for `username` when it last logged in
+    /// with `remember_as` ([`has_saved_login`]).
+    Saved,
+    /// A `heimdall://login?...` link from the account page; its address
+    /// and server are used when `username` and `server` are empty.
+    Link {
+        link: String,
     },
     /// Make the account first, then log in.
     Signup {
@@ -164,39 +177,110 @@ pub enum LoginSecret {
     },
 }
 
-impl From<LoginInfo> for engine::Login {
-    fn from(l: LoginInfo) -> Self {
-        engine::Login {
-            server: l.server,
-            username: l.username,
-            secret: match l.secret {
-                LoginSecret::Password { password } => {
-                    engine::Secret::Password(Hidden::new(password))
-                }
-                LoginSecret::Token { token } => engine::Secret::Token(Hidden::new(token)),
-                LoginSecret::Signup {
-                    password,
-                    invite,
-                    note,
-                } => engine::Secret::Signup {
-                    password: Hidden::new(password),
-                    invite,
-                    note,
-                },
+impl TryFrom<LoginInfo> for engine::Login {
+    type Error = String;
+
+    fn try_from(l: LoginInfo) -> Result<Self, String> {
+        let (mut server, mut username) = (l.server, l.username);
+        let secret = match l.secret {
+            LoginSecret::Password { password } => engine::Secret::Password(Hidden::new(password)),
+            LoginSecret::Saved => match links::saved_token(&username) {
+                Some(token) => engine::Secret::Token(token),
+                None => return Err(format!("This phone is not logged in to {username}.")),
             },
+            LoginSecret::Link { link } => {
+                let Some(link) = engine::parse_login_link(&link) else {
+                    return Err("That is not a login link.".into());
+                };
+                if username.is_empty() {
+                    username = link.address;
+                }
+                if server.is_empty() {
+                    server = link.server;
+                }
+                engine::Secret::Token(link.token)
+            }
+            LoginSecret::Signup {
+                password,
+                invite,
+                note,
+            } => engine::Secret::Signup {
+                password: Hidden::new(password),
+                invite,
+                note,
+            },
+        };
+        Ok(engine::Login {
+            server,
+            username,
+            secret,
             remember_as: l.remember_as,
             key_store: l.key_store.map(Into::into),
             keep_trying: l.keep_trying,
+        })
+    }
+}
+
+/// Keeps device tokens in the engine, as the desktop app does: a new one
+/// is saved once logged in (the address is known then), and replaces the
+/// saved one when the password changes; a saved login the server turns
+/// down for good is forgotten. [`Event::DeviceToken`] is not passed on, so
+/// a token never reaches the app's code or its logs.
+struct Tokens {
+    /// The address a saved token logged in with, to forget if refused.
+    saved_login: Option<String>,
+    /// A token that came before `Connected` said the address.
+    pending: Option<Hidden>,
+    address: Option<String>,
+}
+
+impl Tokens {
+    /// What to pass on to the app, if anything.
+    fn filter(&mut self, event: Event) -> Option<Event> {
+        match event {
+            Event::DeviceToken(token) => match &self.address {
+                Some(address) if links::saved_token(address).is_some() => {
+                    save(address, &token).map(Event::Say)
+                }
+                Some(_) => None,
+                None => {
+                    self.pending = Some(token);
+                    None
+                }
+            },
+            Event::Connected { ref address, .. } => {
+                self.address = Some(address.clone());
+                if let Some(token) = self.pending.take()
+                    && let Some(problem) = save(address, &token)
+                {
+                    tracing::warn!("{problem}");
+                }
+                Some(event)
+            }
+            Event::LoginRefused(engine::Refusal::Invalid) => {
+                if let Some(address) = self.saved_login.take().or_else(|| self.address.clone()) {
+                    links::forget_token(&address);
+                }
+                Some(event)
+            }
+            other => Some(other),
         }
     }
 }
 
-/// What a `heimdall://login?...` link holds.
+/// Saves a token; says why not if it could not be.
+fn save(address: &str, token: &Hidden) -> Option<String> {
+    links::save_token(address, token)
+        .err()
+        .map(|e| format!("Could not save the login on this phone: {e}"))
+}
+
+/// What a `heimdall://login?...` link is for, to show before using it
+/// ([`LoginSecret::Link`]). Its token stays in the engine.
 #[derive(uniffi::Record)]
 pub struct LoginLinkInfo {
     pub address: String,
     pub server: String,
-    pub token: String,
 }
 
 /// Reads a login link; null if it is not one.
@@ -205,7 +289,6 @@ pub fn parse_login_link(link: String) -> Option<LoginLinkInfo> {
     engine::parse_login_link(&link).map(|l| LoginLinkInfo {
         address: l.address,
         server: l.server,
-        token: l.token.expose().to_string(),
     })
 }
 
@@ -297,11 +380,25 @@ pub fn start_session(
 ) -> Arc<Session> {
     let (commands_tx, commands_rx) = unbounded_channel();
     let (packets_tx, packets_rx) = unbounded_channel();
-    let login: engine::Login = login.into();
+    let saved_login = matches!(login.secret, LoginSecret::Saved).then(|| login.username.clone());
+    let login = engine::Login::try_from(login);
     let spawned = std::thread::Builder::new()
         .name("heimdall-engine".into())
         .spawn(move || {
-            let mut notify = move |event: Event| send_event(&*events, &event);
+            let mut tokens = Tokens {
+                saved_login,
+                pending: None,
+                address: None,
+            };
+            let mut notify = move |event: Event| {
+                if let Some(event) = tokens.filter(event) {
+                    send_event(&*events, &event);
+                }
+            };
+            let login = match login {
+                Ok(login) => login,
+                Err(e) => return notify(Event::Closed(e)),
+            };
             // Multi-threaded: the key store blocks in place for its database.
             let runtime = match tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -427,6 +524,44 @@ impl VoiceDecoder {
 mod tests {
     use super::*;
 
+    #[derive(Default)]
+    struct MemorySafe(Mutex<std::collections::HashMap<String, String>>);
+
+    impl KeySafe for MemorySafe {
+        fn get(&self, name: String) -> Result<Option<String>, MobileError> {
+            Ok(self.0.lock().get(&name).cloned())
+        }
+        fn set(&self, name: String, value: String) -> Result<(), MobileError> {
+            self.0.lock().insert(name, value);
+            Ok(())
+        }
+        fn delete(&self, name: String) -> Result<(), MobileError> {
+            self.0.lock().remove(&name);
+            Ok(())
+        }
+    }
+
+    /// The data folder and safe are set once per process, as [`setup`]
+    /// does: the tests that use them share one of each, one at a time.
+    fn app() -> (
+        parking_lot::MutexGuard<'static, ()>,
+        &'static std::path::Path,
+        Arc<MemorySafe>,
+    ) {
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        static APP: std::sync::OnceLock<(tempfile::TempDir, Arc<MemorySafe>)> =
+            std::sync::OnceLock::new();
+        let guard = ONE_AT_A_TIME.lock();
+        let (dir, safe) = APP.get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let safe = Arc::new(MemorySafe::default());
+            links::use_data_dir(dir.path().to_path_buf());
+            links::use_key_safe(Arc::new(SafeBridge(safe.clone())));
+            (dir, safe)
+        });
+        (guard, dir.path(), safe.clone())
+    }
+
     #[test]
     fn commands_are_the_control_sockets_json() {
         let (tx, mut rx) = unbounded_channel();
@@ -483,30 +618,12 @@ mod tests {
 
     #[test]
     fn storage_check_uses_the_apps_safe() {
-        #[derive(Default)]
-        struct MemorySafe(Mutex<std::collections::HashMap<String, String>>);
-        impl KeySafe for MemorySafe {
-            fn get(&self, name: String) -> Result<Option<String>, MobileError> {
-                Ok(self.0.lock().get(&name).cloned())
-            }
-            fn set(&self, name: String, value: String) -> Result<(), MobileError> {
-                self.0.lock().insert(name, value);
-                Ok(())
-            }
-            fn delete(&self, name: String) -> Result<(), MobileError> {
-                self.0.lock().remove(&name);
-                Ok(())
-            }
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let safe = Arc::new(MemorySafe::default());
-        links::use_data_dir(dir.path().to_path_buf());
-        links::use_key_safe(Arc::new(SafeBridge(safe.clone())));
+        let (_one, dir, safe) = app();
         let said = check_storage().unwrap();
         assert!(said.starts_with("The encrypted history works"), "{said}");
         // The key went to the safe, never to a file, and is gone again.
         assert!(safe.0.lock().is_empty());
-        let keys = dir.path().join("keys");
+        let keys = dir.join("keys");
         let left: Vec<_> = std::fs::read_dir(&keys)
             .map(|d| d.flatten().map(|e| e.file_name()).collect())
             .unwrap_or_default();
@@ -516,5 +633,59 @@ mod tests {
     #[test]
     fn login_links_are_read() {
         assert!(parse_login_link("https://example.org".into()).is_none());
+        let link = "heimdall://login?address=kim%40example.org&server=wss%3A%2F%2Fheimdall.example.org&token=abc";
+        let info = parse_login_link(link.into()).expect("a login link");
+        assert_eq!(info.address, "kim@example.org");
+        let login = engine::Login::try_from(LoginInfo {
+            server: String::new(),
+            username: String::new(),
+            secret: LoginSecret::Link { link: link.into() },
+            remember_as: None,
+            key_store: None,
+            keep_trying: false,
+        })
+        .expect("a login");
+        assert_eq!(login.username, "kim@example.org");
+        assert_eq!(login.server, info.server);
+    }
+
+    #[test]
+    fn tokens_stay_in_the_engine() {
+        let (_one, _, safe) = app();
+        let address = "kim@example.org";
+        let mut tokens = Tokens {
+            saved_login: None,
+            pending: None,
+            address: None,
+        };
+        assert!(
+            tokens
+                .filter(Event::DeviceToken(Hidden::new("t1")))
+                .is_none()
+        );
+        assert!(!has_saved_login(address.into()));
+        let connected = Event::Connected {
+            name: "kim".into(),
+            address: address.into(),
+            server: "wss://heimdall.example.org".into(),
+            admin: false,
+            quic: true,
+            web: true,
+            resumed: false,
+        };
+        assert!(tokens.filter(connected).is_some());
+        assert!(has_saved_login(address.into()));
+        // A new password's token replaces it.
+        assert!(
+            tokens
+                .filter(Event::DeviceToken(Hidden::new("t2")))
+                .is_none()
+        );
+        assert_eq!(links::saved_token(address).unwrap().expose(), "t2");
+        // A saved login the server turns down for good is forgotten.
+        let refused = Event::LoginRefused(engine::Refusal::Invalid);
+        assert!(tokens.filter(refused).is_some());
+        assert!(!has_saved_login(address.into()));
+        assert!(safe.0.lock().is_empty());
     }
 }
