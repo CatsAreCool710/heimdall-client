@@ -741,6 +741,8 @@ pub struct Session {
 pub fn start_session(login: LoginInfo, events: Arc<dyn EventSink>) -> Arc<Session> {
     let (commands_tx, commands_rx) = unbounded_channel();
     let (packets_tx, packets_rx) = unbounded_channel();
+    // Hands-free talking: the microphone says when it hears a voice.
+    let voice_tx = commands_tx.clone();
     let saved_login = matches!(login.secret, LoginSecret::Saved).then(|| login.username.clone());
     let login = engine::Login::try_from(login);
     let spawned = std::thread::Builder::new()
@@ -778,6 +780,13 @@ pub fn start_session(login: LoginInfo, events: Arc<dyn EventSink>) -> Arc<Sessio
                     .ok(),
                 packets: packets_tx,
             };
+            // As the desktop's microphone: a voice heard or gone goes to the
+            // engine, which starts and ends hands-free turns when VOX is on.
+            if let Some(m) = &mic.mic {
+                m.on_voice(move |speaking| {
+                    let _ = voice_tx.send(Command::VoiceHeard(speaking));
+                });
+            }
             let mut speaker = Speakers::start()
                 .inspect_err(|e| tracing::warn!("no speakers: {e:#}"))
                 .ok();
