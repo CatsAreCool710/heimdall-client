@@ -9,7 +9,7 @@ There are two downloads, made by `scripts\package-windows.ps1` (see
 - `heimdall-VERSION-windows-portable.zip`, a portable copy.
 
 Both include `nvdaControllerClient64.dll` and `SAAPI64.dll`, which let the
-app speak through NVDA and other screen readers, and their licences in a
+app speak through your screen reader, and their licenses in a
 `licenses` folder: NVDA's controller client (LGPL 2.1) and Tolk (LGPL 3).
 
 ### The installer
@@ -17,7 +17,7 @@ app speak through NVDA and other screen readers, and their licences in a
 The installer installs for the current user only, without administrator
 rights, into `%LOCALAPPDATA%\Programs\Heimdall`, with a Start menu
 shortcut, an optional desktop shortcut and an entry in Installed apps.
-It can also start Heimdall when you log in to Windows, off at first;
+It can also start Heimdall when you log in to Windows, off by default;
 the app's File, Settings, Window changes that later, as do Settings,
 Apps, Startup and Task Manager.
 
@@ -43,7 +43,7 @@ and run it. There is no need to uninstall first.
   desktop shortcut you removed is not put back.
 - If Heimdall is running, Setup asks before it closes it: OK closes
   Heimdall, Cancel leaves it running and stops Setup. Closing it this way
-  is the same as File, Quit, so a talk turn in progress ends. If Heimdall
+  is the same as File, Quit, so any talking in progress stops. If Heimdall
   has not closed after 15 seconds (a dialog may be open in it), Setup
   asks you to close it yourself, then choose Retry.
 - The program files are replaced. Your settings, encryption keys,
@@ -76,7 +76,7 @@ first runs.
 The zip holds a `Heimdall` folder to run from anywhere, a USB stick say.
 Its `data` folder, beside `heimdall.exe`, is what makes it portable:
 
-- everything is kept in `data`: settings, keys, history, sound packs,
+- everything is saved in `data`: settings, keys, history, sound packs,
   logs, and the saved login, which is a file there instead of in the
   Credential Manager;
 - it writes nothing to the registry, so `heimdall://` links do not open
@@ -148,9 +148,9 @@ sudo apt install libgtk-3-0 libasound2 libspeechd2 libssl3
 ```
 
 To stay logged in, a Secret Service keyring (GNOME Keyring, KWallet) must
-be running; without one, the login is kept in a file only you can read.
+be running; without one, the login is saved in a file only you can read.
 
-### Where things are kept on Linux
+### Where things are saved on Linux
 
 | What | Where |
 |------|-------|

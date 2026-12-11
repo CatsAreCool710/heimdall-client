@@ -24,8 +24,9 @@ history. Read the "Very experimental" section of the
 - [The desktop app](desktop-app.md): the login window, the main window
   and what is where in it, talking, the history list and replies, every
   menu and dialog with its shortcut, verifying contacts, and settings.
-- [Logging in](logging-in.md): servers, passwords, login and invitation
-  links, logging in through the browser, second factors, and new devices.
+- [Logging in](logging-in.md): servers, passwords, login links and invite
+  links, logging in through the browser, two-step verification, and new
+  devices.
 - [Keys and devices](keys-and-devices.md): safety words and verifying
   contacts, the recovery key, linking devices, changing keys, starting
   over, and logging devices out.
@@ -33,11 +34,12 @@ history. Read the "Very experimental" section of the
   one-shot commands, messages and history, and running it in the
   background.
 - [The terminal UI](tui.md): `heimdall-tui`, its screen and keys.
-- [Scripting and the control socket](scripting.md): working Heimdall from
-  scripts and other programs.
+- [Scripting and the control socket](scripting.md): controlling Heimdall
+  from scripts and other programs.
 - [Settings, profiles and who can hear](settings.md): the Account and
   Settings dialogs and the `settings` commands, display names, being
-  invisible, who can hear a conversation, mute and read aloud.
+  invisible, who can hear a conversation, mute notifications, mute voice,
+  volume and read aloud.
 - [Sounds and sound packs](sounds.md).
 - [Troubleshooting](troubleshooting.md): logs and common problems.
 

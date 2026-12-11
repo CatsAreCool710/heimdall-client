@@ -19,15 +19,14 @@ The first version of the apps:
 - A Windows installer (NSIS, for the current user, no administrator rights)
   and a portable zip that keeps all its data in its own folder, both
   built by CI.
-- The talk key can be changed (Options, Talk key); keys the screen reader
-  needs are refused.
+- The push-to-talk key can be changed (File, Settings, Talking,
+  Push-to-talk key); keys the screen reader needs are refused.
 - Connections over QUIC first, so lost audio is skipped instead of
   stalling and phones keep the connection across networks, falling back
   to the WebSocket when UDP is blocked.
-- heimdall-cli, a terminal client for Linux in the spirit of barnard:
-  plain lines for console screen readers, F1 to talk, F10 to quit.
+- heimdall-cli, a terminal client for Linux made for console screen
+  readers: plain lines, F1 to talk, F10 to quit.
   `--browser` logs in by allowing it on the server's web page instead of
-  typing the password into the terminal (OAuth with PKCE, in
-  heimdall-core for every front end).
+  typing the password into the terminal (shared by every Heimdall app).
 - A Windows build script that finds the build tools, a Linux script for
   the build dependencies, and an Arch package.

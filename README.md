@@ -17,7 +17,7 @@ private or to reach anyone when it matters. It's written with AI help; see
 ## Layout
 
 - `crates/heimdall-core`: what every client shares: the engine
-  (connections, encryption, talk turns, moderation), audio, saved logins
+  (connections, encryption, talking, moderation), audio, saved logins
   and the diagnostic log.
 - `crates/heimdall-gui`: the desktop app for Windows and Linux, made with
   native controls (wxWidgets through wxDragon) so screen readers work with
@@ -55,7 +55,7 @@ Log in with your address (`kim@example.org`) and password; the app finds
 the server from the address. The window then lists your conversations on
 the left, channels first and then contacts, with the history of the
 selected one beside it, a row of buttons, and an activity log of
-everything the app announced. Echo, a test contact, is there at first: talk
+everything the app announced. Echo, a test contact, is in your list by default: talk
 to it and it plays back what you said. Remove it when you're done with it;
 adding a contact named echo brings it back.
 
@@ -63,8 +63,8 @@ adding a contact named echo brings it back.
   conversation and let go to stop, or press Ctrl+T to start and again to
   stop.
 - Ctrl+M writes a message. Enter on a message in the history list replies
-  to it, and Enter on a voice turn plays it.
-- Ctrl+N makes a channel, Ctrl+Shift+A adds one, Ctrl+K adds a contact.
+  to it, and Enter on a voice message plays it.
+- Ctrl+N creates a channel, Ctrl+Shift+A joins one, Ctrl+K adds a contact.
 - File, Account holds what goes with your account to every device; File,
   Settings (Ctrl+comma) holds what this computer does.
 - F1 lists the keys.
@@ -96,8 +96,8 @@ can see are in the protocol repository:
 ## How Heimdall is made
 
 Much of Heimdall's code and documentation is written with AI coding tools,
-mainly Claude, directed by its maintainer, a programmer who uses a screen
-reader every day. The maintainer reviews the AI's changes before they go in,
+directed by its maintainer, a programmer who uses a screen reader every
+day. The maintainer reviews the AI's changes before they go in,
 and changes are formatted, linted and tested on Windows and Linux before
 they're committed. Security-sensitive parts are built on established
 libraries (OpenMLS, SFrame, OPAQUE, WebAuthn, SQLCipher and others) rather
@@ -111,20 +111,20 @@ reader, please report it.
 If software made with AI isn't for you, that's completely fine, and no hard
 feelings.
 
-## Licence
+## License
 
 The desktop app, terminal client and terminal UI are free software under
 the GNU Affero General Public License, version 3 only
 ([LICENSE](LICENSE)). You may use, change and share them. If you share a
 changed version, or let people use a changed one over a network, you
-must offer them its source code under the same licence.
+must offer them its source code under the same license.
 
 The engine, `crates/heimdall-core` and `crates/heimdall-mobile`, and the
 protocol crates are under
 the Apache License, version 2.0
 ([crates/heimdall-core/LICENSE](crates/heimdall-core/LICENSE)), so
 anyone may build their own app on them, keeping the copyright and
-licence notices.
+license notices.
 
 ## Contributing
 

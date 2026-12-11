@@ -7,11 +7,11 @@ with a sound pack.
 
 | Style | What it sounds like |
 |-------|---------------------|
-| Dispatch radio (the default) | A business radio: a quick high talk permit, a low bonk when someone else is talking, and a data burst as someone starts |
+| Dispatch radio (the default) | A business radio: a quick high go-ahead tone, a low busy tone when someone else is talking, and a data burst as someone starts |
 | Handheld radio | A walkie-talkie: a chirp to talk, a roger beep as you let go, and a squelch tail as others stop |
 | Digital radio | A digital radio: short chirps, and a warbled squawk as others start and stop |
 | Soft | Gentle plucks and tones, with no radio sounds |
-| Classic beeps | Plain beeps, as Heimdall first had |
+| Classic beeps | Plain beeps, Heimdall's original sounds |
 
 The radio styles have their own sounds for talking and changing
 conversations, and use Soft's for the rest: messages, contacts and the like.
@@ -21,7 +21,7 @@ plays the style's.
 
 In the terminal clients, `sounds style` lists the styles and `sounds style
 NAME` chooses one (by name or the start of it: `sounds style hand`). The
-choice is kept for every Heimdall app on this computer.
+choice is saved for every Heimdall app on this computer.
 
 The sounds are made by `tools/sounds/render_sounds.py`; none is a recording.
 
@@ -70,12 +70,12 @@ In the terminal clients:
 | `sounds NAME` | Uses a pack. |
 | `sounds built-in` | Goes back to the built-in sounds. |
 | `sounds new NAME` | Makes a pack from the built-in sounds. |
-| `sounds play` | Plays every sound in turn. |
+| `sounds play` | Plays every sound, one after another. |
 | `sounds show` | Lists each sound, numbered: on or off, the pack's own or built in. |
 | `sounds play N` | Plays one, even when it is off. N is its number, its file name or the start of what it is for. |
 | `sounds off N`, `sounds on N` | Turns one off or on. |
 | `sounds set N FILE` | Copies your file into the pack in use as that sound. |
-| `sounds reset N` | Takes the pack's own file out, so the built-in sound plays. |
+| `sounds reset N` | Removes the pack's own file, so the built-in sound plays. |
 | `sounds volume PERCENT` | How loud sounds play, 0 to 100, or `default` for 50. Voices are not changed. |
 
 In the desktop app, all of this is on the Sounds page of its settings.
@@ -84,8 +84,8 @@ In the desktop app, all of this is on the Sounds page of its settings.
 
 A sound turned off does not play in any Heimdall app on this computer,
 whatever the pack. Playing it on purpose (`sounds play N`, or Play in the
-desktop app) still plays it, to hear what it is. Deafening also keeps the
-sounds of others' turns starting and ending from playing.
+desktop app) still plays it, to hear what it is. Deafen also silences the
+sounds of others starting and stopping.
 
 ## The sounds
 
@@ -94,11 +94,11 @@ sounds of others' turns starting and ending from playing.
 | `granted` | You can talk |
 | `own_end` | You stop talking |
 | `busy` | You cannot talk: someone else is, or it was refused |
-| `cut_off` | Your turn is ended for you: time limit, admin or room |
-| `time_warning` | Five seconds of your turn are left |
-| `deafened` | You deafen this device |
-| `undeafened` | You undeafen it |
-| `channel_changed` | You choose another conversation to talk to |
+| `cut_off` | You are cut off: talk time limit, an admin interrupts, or the conversation closes |
+| `time_warning` | Five seconds of talk time left |
+| `deafened` | You deafen |
+| `undeafened` | You undeafen |
+| `channel_changed` | You select another conversation to talk to |
 | `incoming_start` | Someone starts talking |
 | `incoming_end` | Someone stops talking |
 | `connected` | Logged in |
@@ -108,10 +108,10 @@ sounds of others' turns starting and ending from playing.
 | `invitation` | Someone invites you to a channel |
 | `contact_request` | Someone asks to add you as a contact |
 | `keys_changed` | A contact's keys changed |
-| `message` | A text message comes |
+| `message` | A text message arrives |
 | `reply` | Someone answers one of your messages, in place of `message` |
 | `reaction` | Someone reacts to one of your messages |
 | `message_sent` | Your text message is sent |
 | `nudge` | Someone nudges you |
-| `missed` | Turns you missed wait to be played |
+| `missed` | Missed voice messages are waiting |
 | `announcement` | An announcement from the server's admins |

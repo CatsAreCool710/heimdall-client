@@ -1,8 +1,8 @@
 # Logging in
 
 This page covers logging in with every Heimdall app: finding the server,
-passwords, `heimdall://` links, logging in through the browser, second
-factors, and what happens on a new device. The desktop app's login window
+passwords, `heimdall://` links, logging in through the browser, two-step
+verification, and what happens on a new device. The desktop app's login window
 is described briefly here, and in full in [the desktop app](desktop-app.md).
 
 ## Your address and the server
@@ -50,13 +50,13 @@ app logs in by itself next time:
 
 - the desktop app keeps it in the system's credential store (Windows
   Credential Manager, or the Secret Service on Linux) when "Stay logged in
-  on this computer" is ticked;
+  on this computer" is checked;
 - the terminal clients keep it in the keyring, or, where there is none, as
   on a server or a plain console, in a file only you can read under
-  `~/.local/share/heimdall/tokens/`; `--no-remember` keeps nothing;
+  `~/.local/share/heimdall/tokens/`; `--no-remember` saves nothing;
 - a portable copy keeps it in its `data` folder.
 
-Logging out for good (File, Log out in the desktop app; `account logout`
+Logging out (File, Log out in the desktop app; `account logout`
 in the terminal clients) gives the token back and deletes this computer's
 keys for the account. You can also log out any device from another one,
 or from the server's account web page; see
@@ -70,9 +70,9 @@ heimdall-cli --server 127.0.0.1:7373 login kim@heimdall.test
 heimdall-cli --no-remember login kim@example.org
 ```
 
-`heimdall-cli login` asks for the password without showing it, and keeps
+`heimdall-cli login` asks for the password without showing it, and saves
 the login. From then on `heimdall-cli` on its own, or with just your
-address, logs in with the kept login. See
+address, logs in with the saved login. See
 [the terminal client](terminal-client.md#logging-in).
 
 ### In the terminal UI
@@ -81,26 +81,25 @@ address, logs in with the kept login. See
 filled in; type the password, or Enter to use the saved login. See
 [the terminal UI](tui.md#the-login-screen).
 
-## Making an account
+## Creating an account
 
-Whether you can make an account depends on the server: sign-ups may be
+Whether you can create an account depends on the server: sign-ups may be
 open, need an admin's approval, or be closed, in which case you need an
-invitation. Each app asks for the address you want, the password twice
-(checked before anything is sent), an invitation's code or link if you
-have one, and a note for the server's admins.
+invite. Each app asks for the address you want, the password twice
+(checked before anything is sent), an invite code or link if you have
+one, and a note for the server's admins.
 
 Then one of three things happens: you are logged in; the account waits
 for an admin to approve it, and the app says so (log in once it is
 approved); or the server says why not, such as sign-ups closed, the name
-taken, or the invitation used up.
+taken, or the invite used up.
 
 ```sh
 heimdall-cli account signup kim@example.org
 heimdall-cli account signup --invite
 ```
 
-With `--invite`, `heimdall-cli` asks for the invitation without showing
-it. In the terminal UI, F2 on the login screen signs up; in the desktop
+With `--invite`, `heimdall-cli` asks for the invite without showing it. In the terminal UI, F2 on the login screen signs up; in the desktop
 app, Create a new account on the login window.
 
 ## Heimdall links
@@ -109,17 +108,17 @@ Three kinds of `heimdall://` link:
 
 | Link | What it does |
 |------|--------------|
-| A login link, `heimdall://login?...` | Logs the app in as its account. Made on the server's account web page, with "Make a login link"; works once, within ten minutes. It works like a password. |
-| An invitation, `heimdall://invite?...` | Opens signing up, with the server and the invitation filled in. It works like a password until used up. |
-| A channel link, `heimdall://channel/...` | Adds the channel; for an invite-only channel, lets you join it. |
+| A login link, `heimdall://login?...` | Logs the app in as its account. Made on the server's account web page, with "Get a login link"; works once, within ten minutes. It works like a password. |
+| An invite link, `heimdall://invite?...` | Opens sign-up with the server and invite code filled in. It works like a password until used up. |
+| A channel link, `heimdall://channel/...` | Joins the channel; for an invite-only channel, lets you join it. |
 
 Since any web page can open a link, the apps always ask before using a
 login link, naming the address and the server's host, and say if it would
-replace the login this computer keeps or end the current session. Links
+replace the saved login or end the current session. Links
 that would connect without encryption to anything but this computer or
 the local network are refused.
 
-Login links and invitations are never shown, kept in history or logged,
+Login links and invite links are never shown, saved in history or logged,
 and never taken on a shell's command line, where its history and other
 programs would see them. Instead:
 
@@ -130,14 +129,14 @@ programs would see them. Instead:
   clipboard.
 - **Terminal client:** paste a link wherever it asks for your address, or
   use `heimdall-cli login --link`, which asks for it without showing it.
-  Once logged in, `account paste` asks for a link unseen. A login link or
-  invitation typed on the input line shows as stars and is kept out of
-  its history.
+  Once logged in, `account paste` asks for a link without showing it. A
+  login link or invite link typed on the input line shows as stars and is
+  kept out of its history.
 - **Terminal UI:** paste a link at the address on the login screen, or
   use `account paste` on the command line.
 
-A channel link pasted before you are logged in is kept, and the channel
-added once you are.
+A channel link pasted before you are logged in is saved, and the channel
+joined once you are.
 
 ## Logging in through the browser
 
@@ -149,33 +148,33 @@ a server without them says so, and you log in with your password.
 - **On another device, with a code.** The app shows a web address and a
   short code. Open the address on any device, a phone say, log in, type
   the code and approve the app. The code works for 15 minutes.
-  - `heimdall-cli --browser login kim@example.org`; Control+C gives up.
+  - `heimdall-cli --browser login kim@example.org`; Control+C cancels.
   - F3 on the terminal UI's login screen; with a desktop, the browser
-    opens too. Escape gives up.
+    opens too. Escape cancels.
   - The desktop app offers this as "Show a code to approve on another
     device".
 - **In the browser on this computer** (desktop app only). The server's
-  page opens; log in and allow Heimdall, and the browser hands back to
-  the app by itself.
+  page opens; log in and allow Heimdall; the browser then returns you to
+  the app.
 
 The app then shows on your account web page, where you can log it out.
-With `--no-remember`, `heimdall-cli` gives its login back when you quit.
+With `--no-remember`, `heimdall-cli` logs out when you quit.
 
-## Second factors
+## Two-step verification
 
 If your account has an authenticator app or passkeys turned on, logging
 in with the password then asks for a code: the 6-digit code from your
 authenticator app, or one of your backup codes. A wrong code is asked for
-again; the third wrong one ends the login.
+again; after the third wrong one, the login attempt ends.
 
 - The terminal client asks for it; `account code CODE` also answers.
 - The terminal UI asks on its command line, without showing it; Escape
-  gives up the login.
-- The desktop app asks in a dialog; Cancel gives up.
+  cancels the login.
+- The desktop app asks in a dialog; Cancel cancels the login.
 
 With passkeys only, use a backup code, or log in through the browser,
-where the passkey works. Turning second factors on and off, and new backup
-codes, are in [login security](keys-and-devices.md#login-security).
+where the passkey works. Turning two-step verification on and off, and
+new backup codes, are in [login security](keys-and-devices.md#login-security).
 
 ## On a new device
 
@@ -188,7 +187,7 @@ you have three choices:
    In the terminal clients, `account link CODE`; in the desktop app, File,
    Link a device (Ctrl+Shift+L). The keys go across encrypted, so the
    server cannot read them.
-2. **Recover** with your recovery key, the twelve words you wrote down:
+2. **Recover** with your recovery key, the 12 words you wrote down:
    in `heimdall-cli`, type `account recover` on the new device and give
    the words when asked (they are not shown); in the terminal UI, type
    `account recover` followed by the words. The desktop app offers the
@@ -201,7 +200,7 @@ See [keys and devices](keys-and-devices.md).
 
 ## When a login ends
 
-The app says why a session ended. A login that is no longer good (the
+The app says why a session ended. A login that is no longer valid (the
 password was changed, the device was logged out, the account was disabled
 or deleted) is forgotten, and you log in again with your password. If the
 server cannot be reached for now, or there have been too many attempts,
@@ -211,8 +210,8 @@ longer each time.
 
 Once you are logged in, every app keeps the session through a lost
 connection or a server restart, and logs in again by itself with the
-login it kept. If you did not tick "Stay logged in on this computer"
-(or its like in the terminal clients), nothing is saved on the computer
+login it saved. If you did not check "Stay logged in on this computer"
+(or used `--no-remember` in the terminal clients), nothing is saved on the computer
 and you are still not asked for the password again: the app holds a
 login for that session in memory only, never on disk. It shows in your
 devices list as this computer's name with "(until it closes)", and is
