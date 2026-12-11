@@ -68,6 +68,9 @@ pub(crate) enum Link {
         inc: FramedRead<quinn::RecvStream, LengthDelimitedCodec>,
         /// When audio last went as a datagram.
         last_audio: Option<tokio::time::Instant>,
+        /// The server closed the connection: what it sent before that is
+        /// still read from the stream, then the link is over.
+        over: bool,
     },
     Ws {
         tx: SplitSink<Ws, Message>,
@@ -178,6 +181,7 @@ async fn connect_quic(websocket: &str, doc: &QuicDoc) -> anyhow::Result<Link> {
         out: FramedWrite::new(send, codec()),
         inc: FramedRead::new(recv, codec()),
         last_audio: None,
+        over: false,
     })
 }
 
@@ -242,23 +246,29 @@ impl Link {
                     Err(e) => Some(Err(e.to_string())),
                 };
             },
-            Link::Quic { conn, inc, .. } => loop {
+            Link::Quic {
+                conn, inc, over, ..
+            } => loop {
                 tokio::select! {
                     // Audio that has arrived goes first: the message ending
                     // a turn is sent after its audio, and must not be taken
                     // ahead of it when both are waiting.
                     biased;
-                    d = conn.read_datagram() => return match d {
-                        Ok(d) => Some(Ok(Frame::Binary(d.to_vec()))),
+                    d = conn.read_datagram(), if !*over => match d {
+                        Ok(d) => return Some(Ok(Frame::Binary(d.to_vec()))),
                         // The connection is over: closed by the server, or
-                        // broken.
+                        // broken. What the server sent before closing (why
+                        // it closed, say) may still wait in the stream, and
+                        // is read first.
                         Err(
                             quinn::ConnectionError::ApplicationClosed(_)
                             | quinn::ConnectionError::LocallyClosed,
-                        ) => None,
-                        Err(e) => Some(Err(e.to_string())),
+                        ) => *over = true,
+                        Err(e) => return Some(Err(e.to_string())),
                     },
                     f = inc.next() => return match f? {
+                        // Nothing more in a stream whose connection closed.
+                        Err(_) if *over => None,
                         Ok(f) => match f.split_first() {
                             Some((&FRAME_TEXT, body)) => match std::str::from_utf8(body) {
                                 Ok(t) => Some(Ok(Frame::Text(t.to_string()))),
