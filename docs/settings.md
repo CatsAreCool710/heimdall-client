@@ -32,7 +32,7 @@ Settings:
 | Category | What is in it |
 |----------|---------------|
 | Talking | The talk key; a global talk key that works from any app (none at first); whether you hold it to talk (tap twice quickly to keep talking) or press it to start and stop; say who can hear when you start talking (on by default). |
-| Audio | Microphone, speakers, deafen (also Ctrl+Shift+D), and hearing yourself from your other devices. |
+| Audio | Microphone, speakers, deafen (also Ctrl+Shift+D), noise suppression, other voices while you talk, and hearing yourself from your other devices. |
 | Sounds | The sound pack, the sounds volume, and each sound to play, turn on or off, or change (see [sounds](sounds.md)). |
 | Speech | Speak announcements (also Ctrl+Shift+S); read messages out as they come. |
 | History | Most messages and voice turns kept per conversation, and most space in all (10,000, 1,000 and 200 MB unless you change them); clear all history. |
@@ -61,6 +61,8 @@ Enter on one puts `settings set NAME ` on the command line.
 | `sort` | account | `added`, `name`, `online` or `recent` |
 | `sort-here` | this computer | `added`, `name`, `online` or `recent`, or `account` |
 | `say-listeners` | this computer | `on` or `off` |
+| `noise-suppression` | this computer | `off`, `low`, `medium` or `high` |
+| `while-talking` | this computer | `play`, `quieter` or `silent` |
 | `hear-yourself` | this computer | `on` or `off` |
 | `sounds` | this computer | a pack's name, or `built-in` |
 | `history-messages` | this computer | a number |
@@ -124,7 +126,8 @@ comes back once the check is done, usually within a few seconds.
 
 ## Audio on this computer
 
-The microphone, the speakers, deafening, hearing yourself, the sounds volume, which sounds
+The microphone, the speakers, deafening, noise suppression, other voices
+while you talk, hearing yourself, the sounds volume, which sounds
 are off, and each conversation's own volume here are this computer's, and hold for every Heimdall app on it: the desktop app's
 Settings, Audio and Sounds, or the terminal clients' `audio` and `sounds`
 commands. They are kept in `audio.json` in the data folder. A device that
@@ -134,6 +137,18 @@ default plays meanwhile.
 Deafening stops every voice playing, and the sounds of turns starting and
 ending, until it is turned off; each turn is still said. It stays on when
 Heimdall starts again.
+
+Noise suppression takes background noise out of your microphone before
+your voice is sent, with RNNoise, a neural network made for speech. It is
+off at first. Low takes some out and keeps a little of the room, so
+voices sound natural; Medium takes out as much as it can; High does that
+and also silences the gaps between words. It works best on steady noise
+like fans, hum and traffic. Your voice goes out 10 ms later with it on.
+
+While you talk, other conversations' voices play quieter at first, so
+speakers do not carry them into your microphone. They can play as usual
+instead, or be silent: then what they say while you talk is not played.
+Sounds are never lowered.
 
 When you talk from another device of your account, this one says so, as
 in "You're talking in Lobby from another device.", and does not play your

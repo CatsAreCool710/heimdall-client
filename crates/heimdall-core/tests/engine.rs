@@ -64,7 +64,7 @@ async fn echo_round_trip() {
     let voice: Vec<&str> = played
         .iter()
         .map(String::as_str)
-        .filter(|p| !p.starts_with("tone"))
+        .filter(|p| !p.starts_with("tone") && !p.starts_with("duck"))
         .collect();
     assert_eq!(
         voice,
@@ -370,7 +370,11 @@ async fn quic_first_and_the_websocket_without_it() {
         c.wait(|e| matches!(e, Event::Talking { on: false, .. }))
             .await;
         c.wait_say("Echo done").await;
-        let voice = c.played().iter().filter(|p| !p.starts_with("tone")).count();
+        let voice = c
+            .played()
+            .iter()
+            .filter(|p| !p.starts_with("tone") && !p.starts_with("duck"))
+            .count();
         assert!(voice >= 3, "with QUIC {quic}: {:?}", c.played());
     }
 }
@@ -1431,7 +1435,7 @@ async fn contacts_online_on_connecting_are_counted_not_each_said() {
             !matches!(e, Event::Say(t) if t.contains("Sam is online")),
             "said one by one: {e:?}"
         );
-        matches!(e, Event::Say(t) if t == "1 contact online.")
+        matches!(e, Event::Say(t) if t == "2 contacts online.")
     })
     .await;
     assert!(

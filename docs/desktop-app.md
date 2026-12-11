@@ -86,7 +86,8 @@ server say "Not connected. Reconnecting.". See
 [troubleshooting](troubleshooting.md#connection-lost-reconnecting).
 
 Just after logging in, or reconnecting, your contacts who are online are
-counted in one sentence, as in "2 contacts online.", with no sound. After
+counted in one sentence, as in "2 contacts online.", with no sound; Echo
+counts while it is on your list. After
 that, each contact coming online or going is said, with a sound.
 
 Tab goes through them in that order: conversations, history, buttons,
@@ -435,7 +436,7 @@ the Account dialog.
 | Category | What is in it |
 |----------|---------------|
 | Talking | Talk key; the global talk key (none at first); when the talk key is pressed: hold to talk with a double tap to keep talking, or press to start and stop; "Say who can hear when I talk". |
-| Audio | Microphone and Speakers, each "The system's default" or one by name; "Deafen"; "Hear yourself when you talk from another device of your account", off at first. They hold for every Heimdall app on this computer, and change at once. |
+| Audio | Microphone and Speakers, each "The system's default" or one by name; "Deafen"; "Noise suppression": off (at first), low, medium or high; "While you talk, other conversations' voices": play as usual, play quieter (at first) or silent; "Hear yourself when you talk from another device of your account", off at first. See [audio on this computer](settings.md#audio-on-this-computer). They hold for every Heimdall app on this computer, and change at once. |
 | Sounds | The sound pack, and each sound to play, turn on or off, or change. See [the Sounds page](#the-sounds-page). |
 | Speech | "Speak announcements through the screen reader"; "Read messages out as they come". |
 | History | Most messages per conversation (10,000 at first), most voice turns per conversation (1,000), most space in all (200 megabytes); Clear all history. |

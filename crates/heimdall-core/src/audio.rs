@@ -380,6 +380,8 @@ pub struct MicEncoder {
     encoder: Encoder,
     input_rate: u32,
     resampler: Resampler,
+    /// Takes out noise, when it is on; read again at each turn's start.
+    denoiser: Option<Denoiser>,
     pending: Vec<f32>,
 }
 
@@ -390,13 +392,20 @@ impl MicEncoder {
             encoder: new_encoder(),
             input_rate,
             resampler: Resampler::new(input_rate, SAMPLE_RATE),
+            denoiser: Denoiser::new(crate::audio_settings::get().noise_suppression),
             pending: Vec::with_capacity(FRAME_SAMPLES * 4),
         }
     }
 
     /// Takes samples; returns the frames now complete, in order.
     pub fn push(&mut self, samples: &[f32]) -> Vec<Vec<u8>> {
-        self.resampler.process(samples, &mut self.pending);
+        match &mut self.denoiser {
+            Some(d) => {
+                self.resampler.process(samples, &mut d.raw);
+                d.run(&mut self.pending);
+            }
+            None => self.resampler.process(samples, &mut self.pending),
+        }
         let mut frames = Vec::new();
         while self.pending.len() >= FRAME_SAMPLES {
             frames.extend(self.encode());
@@ -405,21 +414,29 @@ impl MicEncoder {
         frames
     }
 
-    /// Ends a turn: what is left, padded with silence to a whole frame.
-    pub fn flush(&mut self) -> Option<Vec<u8>> {
-        if self.pending.is_empty() {
-            return None;
+    /// Ends a turn: what is left, padded with silence to whole frames.
+    /// Usually one frame or none; two when the denoiser held some back.
+    pub fn flush(&mut self) -> Vec<Vec<u8>> {
+        if let Some(d) = &mut self.denoiser {
+            d.drain(&mut self.pending);
         }
-        self.pending.resize(FRAME_SAMPLES, 0.0);
-        let frame = self.encode();
-        self.pending.clear();
-        frame
+        let mut frames = Vec::new();
+        while !self.pending.is_empty() {
+            if self.pending.len() < FRAME_SAMPLES {
+                self.pending.resize(FRAME_SAMPLES, 0.0);
+            }
+            frames.extend(self.encode());
+            self.pending.drain(..FRAME_SAMPLES);
+        }
+        frames
     }
 
-    /// Starts afresh for a new turn.
+    /// Starts afresh for a new turn, with the noise suppression the
+    /// settings say now.
     pub fn reset(&mut self) {
         self.pending.clear();
         self.resampler = Resampler::new(self.input_rate, SAMPLE_RATE);
+        self.denoiser = Denoiser::new(crate::audio_settings::get().noise_suppression);
         let _ = self.encoder.reset();
     }
 
@@ -435,6 +452,121 @@ impl MicEncoder {
                 None
             }
         }
+    }
+}
+
+/// Scales RNNoise's 16-bit-range samples to and from ours.
+const PCM_SCALE: f32 = 32_768.0;
+
+/// Takes noise out of the microphone with RNNoise, 10 ms at a time. Its
+/// output comes one frame (10 ms) after its input.
+struct Denoiser {
+    level: crate::audio_settings::NoiseSuppression,
+    state: Box<nnnoiseless::DenoiseState<'static>>,
+    /// Resampled input not yet a whole frame.
+    raw: Vec<f32>,
+    /// The frame before, as it came: what Low mixes back in, in step
+    /// with the denoised output.
+    dry: Vec<f32>,
+    /// How much of the voice High lets through now, 0 to 1; it eases
+    /// between frames so the gate does not click.
+    open: f32,
+    /// Frames since High last heard speech.
+    quiet_frames: u32,
+    /// Whether any sound came in: if none did, there is nothing held back.
+    fed: bool,
+}
+
+impl Denoiser {
+    /// Speech this likely, by RNNoise's reckoning, opens High's gate.
+    const SPEECH: f32 = 0.5;
+    /// High keeps its gate open this many frames (300 ms) after speech,
+    /// so the ends of words are not cut.
+    const HANG_FRAMES: u32 = 30;
+    /// How much of the original sound Low mixes back in.
+    const LOW_DRY: f32 = 0.3;
+
+    fn new(level: crate::audio_settings::NoiseSuppression) -> Option<Self> {
+        use crate::audio_settings::NoiseSuppression;
+        if level == NoiseSuppression::Off {
+            return None;
+        }
+        Some(Denoiser {
+            level,
+            state: nnnoiseless::DenoiseState::new(),
+            raw: Vec::with_capacity(nnnoiseless::DenoiseState::FRAME_SIZE * 4),
+            dry: vec![0.0; nnnoiseless::DenoiseState::FRAME_SIZE],
+            open: 0.0,
+            quiet_frames: Self::HANG_FRAMES,
+            fed: false,
+        })
+    }
+
+    /// Denoises every whole frame in `raw` into `out`.
+    fn run(&mut self, out: &mut Vec<f32>) {
+        use crate::audio_settings::NoiseSuppression;
+        const N: usize = nnnoiseless::DenoiseState::FRAME_SIZE;
+        let mut input = [0.0f32; N];
+        let mut output = [0.0f32; N];
+        while self.raw.len() >= N {
+            self.fed = true;
+            for (i, s) in input.iter_mut().zip(self.raw.drain(..N)) {
+                *i = s * PCM_SCALE;
+            }
+            let speech = self.state.process_frame(&mut output, &input);
+            let start = out.len();
+            out.extend(output.iter().map(|s| s / PCM_SCALE));
+            match self.level {
+                NoiseSuppression::Low => {
+                    for (o, d) in out[start..].iter_mut().zip(&self.dry) {
+                        *o = *o * (1.0 - Self::LOW_DRY) + d * Self::LOW_DRY;
+                    }
+                }
+                NoiseSuppression::High => {
+                    if speech >= Self::SPEECH {
+                        self.quiet_frames = 0;
+                    } else {
+                        self.quiet_frames = self.quiet_frames.saturating_add(1);
+                    }
+                    let target = if self.quiet_frames <= Self::HANG_FRAMES {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    let from = self.open;
+                    for (k, o) in out[start..].iter_mut().enumerate() {
+                        let t = (k + 1) as f32 / N as f32;
+                        *o *= from + (target - from) * t;
+                    }
+                    self.open = target;
+                }
+                _ => {}
+            }
+            // The frame just in, for Low to mix with the next output.
+            for (d, i) in self.dry.iter_mut().zip(&input) {
+                *d = i / PCM_SCALE;
+            }
+        }
+    }
+
+    /// The end of a turn: the last part frame, padded with silence, and
+    /// the frame held back, into `out`.
+    fn drain(&mut self, out: &mut Vec<f32>) {
+        const N: usize = nnnoiseless::DenoiseState::FRAME_SIZE;
+        let rest = self.raw.len();
+        if rest == 0 && !self.fed {
+            return;
+        }
+        if rest > 0 {
+            self.raw.resize(N, 0.0);
+        }
+        // One more frame of silence brings out the one held back.
+        self.raw.resize(self.raw.len() + N, 0.0);
+        self.run(out);
+        // Only what came in, and what was held back, goes out: not the
+        // padding.
+        let padding = if rest > 0 { N - rest } else { 0 };
+        out.truncate(out.len() - padding);
     }
 }
 
@@ -461,10 +593,10 @@ fn encoder_thread(
             }
             Chunk::Flush(ended) if ended != turn => {}
             Chunk::Flush(_) => {
-                if let Some(frame) = encoder.flush()
-                    && packets.send(frame).is_err()
-                {
-                    return;
+                for frame in encoder.flush() {
+                    if packets.send(frame).is_err() {
+                        return;
+                    }
                 }
                 if packets.send(Vec::new()).is_err() {
                     return;
@@ -692,21 +824,24 @@ struct Playout {
     voices: HashMap<u32, VoiceStream>,
     prebuffer: usize,
     tones: VecDeque<f32>,
+    /// While you talk, what every voice is multiplied by, so speakers do
+    /// not carry them into your microphone; `None` when you are not.
+    ducked: Option<f32>,
 }
 
 impl Playout {
     /// Next output sample: tones plus every playing voice.
     fn next_sample(&mut self) -> f32 {
-        let mut s = self.tones.pop_front().unwrap_or(0.0);
+        let mut voices = 0.0;
         for v in self.voices.values_mut() {
             if v.buffering && (v.samples.len() >= self.prebuffer || v.ended) {
                 v.buffering = false;
             }
             if !v.buffering {
-                s += v.samples.pop_front().unwrap_or(0.0);
+                voices += v.samples.pop_front().unwrap_or(0.0);
             }
         }
-        s
+        self.tones.pop_front().unwrap_or(0.0) + voices * self.ducked.unwrap_or(1.0)
     }
 
     fn drop_finished(&mut self) {
@@ -827,6 +962,12 @@ impl Playback {
         }
     }
 
+    /// While you talk, every voice plays at `gain`; `None` when you stop.
+    /// A gain of 0 drops what they say meanwhile.
+    pub fn duck(&self, gain: Option<f32>) {
+        self.shared.lock().ducked = gain.map(|g| g.clamp(0.0, 1.0));
+    }
+
     /// The incoming talk turn ended: play what is left, then the end tone.
     pub fn voice_ended(&self, stream: u32) {
         let settings = crate::audio_settings::get();
@@ -912,6 +1053,10 @@ impl crate::engine::Speaker for Speakers {
 
     fn voice_gain(&mut self, stream: u32, gain: f32) {
         self.playback.set_gain(stream, gain);
+    }
+
+    fn duck(&mut self, gain: Option<f32>) {
+        self.playback.duck(gain);
     }
 }
 
@@ -1066,7 +1211,59 @@ mod tests {
             assert_eq!(decoder.decode(seq as u32, frame).len(), FRAME_SAMPLES);
         }
         encoder.reset();
-        assert!(encoder.flush().is_none(), "a reset turn has nothing left");
+        assert!(encoder.flush().is_empty(), "a reset turn has nothing left");
+    }
+
+    #[test]
+    fn noise_suppression_takes_noise_out_and_keeps_every_sample() {
+        use crate::audio_settings::NoiseSuppression;
+        const N: usize = nnnoiseless::DenoiseState::FRAME_SIZE;
+        // Steady noise: pink, like a fan or rushing air, a second of it,
+        // from a fixed pseudo-random seed.
+        let mut seed = 1u32;
+        let (mut b0, mut b1, mut b2) = (0.0f32, 0.0f32, 0.0f32);
+        let hiss: Vec<f32> = (0..SAMPLE_RATE as usize)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let white = (seed >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0;
+                b0 = 0.99765 * b0 + white * 0.099_046;
+                b1 = 0.963 * b1 + white * 0.296_516_4;
+                b2 = 0.57 * b2 + white * 1.052_691_3;
+                (b0 + b1 + b2 + white * 0.1848) * 0.01
+            })
+            .collect();
+        let loudness = |s: &[f32]| s.iter().map(|x| x * x).sum::<f32>() / s.len() as f32;
+        let mut quietest = f32::MAX;
+        for level in [
+            NoiseSuppression::Low,
+            NoiseSuppression::Medium,
+            NoiseSuppression::High,
+        ] {
+            let mut d = Denoiser::new(level).unwrap();
+            let mut out = Vec::new();
+            // In odd-sized pieces, as a microphone gives them.
+            for piece in hiss.chunks(333) {
+                d.raw.extend_from_slice(piece);
+                d.run(&mut out);
+            }
+            d.drain(&mut out);
+            // Every sample out, plus the one frame it comes late by.
+            assert_eq!(out.len(), hiss.len() + N, "{level:?}");
+            let after = loudness(&out[SAMPLE_RATE as usize / 2..]);
+            let before = loudness(&hiss[SAMPLE_RATE as usize / 2..]);
+            eprintln!("LEVEL {level:?}: {after} of {before}");
+            assert!(
+                after <= quietest * 1.01,
+                "{level:?} is no stronger than the one before"
+            );
+            quietest = after;
+        }
+        assert!(Denoiser::new(NoiseSuppression::Off).is_none());
+        // Nothing in, nothing out.
+        let mut d = Denoiser::new(NoiseSuppression::Medium).unwrap();
+        let mut out = Vec::new();
+        d.drain(&mut out);
+        assert!(out.is_empty());
     }
 
     #[test]
@@ -1267,5 +1464,42 @@ mod tests {
         p.drop_finished();
         assert!(!p.voices.contains_key(&2));
         assert!(p.voices.contains_key(&1), "stream 1 has not ended yet");
+    }
+
+    #[test]
+    fn while_you_talk_voices_are_lowered_but_sounds_are_not() {
+        let mut p = Playout::default();
+        p.voices.insert(
+            1,
+            VoiceStream {
+                samples: [0.4, 0.4, 0.4].into_iter().collect(),
+                buffering: false,
+                ended: false,
+                gain: 1.0,
+            },
+        );
+        p.tones.extend([0.2, 0.2, 0.2]);
+        assert!((p.next_sample() - 0.6).abs() < 1e-6);
+        p.ducked = Some(0.25);
+        assert!((p.next_sample() - (0.2 + 0.1)).abs() < 1e-6);
+        // Silent: the voice is gone, and so is what it said meanwhile.
+        p.ducked = Some(0.0);
+        assert!((p.next_sample() - 0.2).abs() < 1e-6);
+        assert!(p.voices[&1].samples.is_empty());
+    }
+
+    #[test]
+    fn a_denoised_turn_sends_every_sample() {
+        use crate::audio_settings::NoiseSuppression;
+        // 50 ms at 48 kHz, and the 10 ms RNNoise holds back: 60 ms, so
+        // three 20 ms frames.
+        let mut encoder = MicEncoder::new(SAMPLE_RATE);
+        encoder.denoiser = Denoiser::new(NoiseSuppression::Medium);
+        let tone: Vec<f32> = (0..2_400).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
+        let mut frames = encoder.push(&tone);
+        frames.extend(encoder.flush());
+        assert_eq!(frames.len(), 3);
+        encoder.reset();
+        assert!(encoder.flush().is_empty(), "a reset turn has nothing left");
     }
 }

@@ -71,6 +71,18 @@ pub const SETTINGS: &[Setting] = &[
         account: false,
     },
     Setting {
+        name: "noise-suppression",
+        about: "How much background noise RNNoise takes out of your microphone.",
+        values: "off, low, medium or high",
+        account: false,
+    },
+    Setting {
+        name: "while-talking",
+        about: "What other conversations' voices do while you talk.",
+        values: "play, quieter or silent",
+        account: false,
+    },
+    Setting {
         name: "hear-yourself",
         about: "Play your own voice here when you talk from another device of your account.",
         values: "on or off",
@@ -253,6 +265,8 @@ impl Values {
             "sort-here" => self.sort_here.map_or("account", SortOrder::name).into(),
             "say-listeners" => shown(self.say_listeners).into(),
             "hear-yourself" => shown(crate::audio_settings::get().hear_yourself).into(),
+            "noise-suppression" => crate::audio_settings::get().noise_suppression.name().into(),
+            "while-talking" => crate::audio_settings::get().while_talking.name().into(),
             "sounds" => self.sounds.clone().unwrap_or_else(|| "built-in".into()),
             "history-messages" => self.history.texts.to_string(),
             "history-turns" => self.history.turns.to_string(),
@@ -342,6 +356,19 @@ impl Values {
                         Some(SortOrder::named(value).ok_or_else(bad)?)
                     };
                 Change::Engine(Command::SetLocalSort(self.sort_here))
+            }
+            "noise-suppression" => {
+                let level =
+                    crate::audio_settings::NoiseSuppression::named(value).ok_or_else(bad)?;
+                crate::audio_settings::update(|s| s.noise_suppression = level)
+                    .map_err(|e| e.to_string())?;
+                Change::Local(None)
+            }
+            "while-talking" => {
+                let what = crate::audio_settings::WhileTalking::named(value).ok_or_else(bad)?;
+                crate::audio_settings::update(|s| s.while_talking = what)
+                    .map_err(|e| e.to_string())?;
+                Change::Local(None)
             }
             "hear-yourself" => {
                 let on = on_off(value).ok_or_else(bad)?;

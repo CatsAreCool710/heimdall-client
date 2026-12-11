@@ -893,6 +893,10 @@ pub trait Speaker {
     /// How loud to play an incoming turn, from its start: 1.0 as it
     /// comes. Speakers that cannot change it ignore it.
     fn voice_gain(&mut self, _stream: u32, _gain: f32) {}
+    /// While you talk, how loud every voice plays, from 0.0 (not at all,
+    /// and what is said meanwhile is dropped) to 1.0 (as usual); `None`
+    /// once you stop. Speakers that cannot change it ignore it.
+    fn duck(&mut self, _gain: Option<f32>) {}
     /// Opens the speakers chosen in [`crate::audio_settings`] in place of
     /// these. Says which they are, or why there are none.
     fn reopen(&mut self) -> Result<String, String> {
@@ -3225,7 +3229,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         if self.arriving.take().is_none() {
             return;
         }
-        self.say(online_count_text(self.online.len()));
+        // Echo, the test contact, is always online while it is listed.
+        let echo = usize::from(!self.vault.echo_removed);
+        self.say(online_count_text(self.online.len() + echo));
     }
 
     /// Says when contacts come online or go.
@@ -4858,6 +4864,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
         self.warn_at = None;
         self.talk = Talk::Idle;
+        self.speaker.duck(None);
         self.held.clear();
         self.talk_to = None;
         self.talk_target = None;
@@ -5195,6 +5202,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         self.talk_to = Some(source);
         self.turn = turn;
         self.mic.begin_turn();
+        let while_talking = crate::audio_settings::get().while_talking;
+        if while_talking != crate::audio_settings::WhileTalking::Play {
+            self.speaker.duck(Some(while_talking.gain()));
+        }
         self.talk = Talk::Requesting;
         self.asked_at = Some(tokio::time::Instant::now());
         self.seq = 0;
@@ -7125,6 +7136,9 @@ impl Speaker for OptionalSpeakers {
     fn voice_gain(&mut self, stream: u32, gain: f32) {
         self.0.voice_gain(stream, gain);
     }
+    fn duck(&mut self, gain: Option<f32>) {
+        self.0.duck(gain);
+    }
     fn reopen(&mut self) -> Result<String, String> {
         // The old ones let go of their device first.
         self.0 = None;
@@ -7192,6 +7206,11 @@ impl<T: Speaker> Speaker for Option<T> {
     fn voice_gain(&mut self, stream: u32, gain: f32) {
         if let Some(s) = self {
             s.voice_gain(stream, gain);
+        }
+    }
+    fn duck(&mut self, gain: Option<f32>) {
+        if let Some(s) = self {
+            s.duck(gain);
         }
     }
     fn reopen(&mut self) -> Result<String, String> {

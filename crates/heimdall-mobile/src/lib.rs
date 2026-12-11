@@ -491,8 +491,9 @@ impl VoiceEncoder {
         self.0.lock().push(&samples)
     }
 
-    /// Ends the turn: the last frame, padded with silence, if any.
-    pub fn flush(&self) -> Option<Vec<u8>> {
+    /// Ends the turn: the last frames, padded with silence; one or none,
+    /// or two when noise suppression held some back.
+    pub fn flush(&self) -> Vec<Vec<u8>> {
         self.0.lock().flush()
     }
 
@@ -606,7 +607,7 @@ mod tests {
             .collect();
         let frames = encoder.push(tone);
         assert_eq!(frames.len(), 2);
-        assert!(encoder.flush().is_none());
+        assert!(encoder.flush().is_empty());
         let decoder = VoiceDecoder::new(SAMPLE_RATE);
         for (seq, frame) in frames.into_iter().enumerate() {
             assert_eq!(

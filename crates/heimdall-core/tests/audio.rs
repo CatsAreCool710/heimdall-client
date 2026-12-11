@@ -157,3 +157,41 @@ async fn your_other_device_says_your_turn_but_does_not_play_it() {
     heimdall_core::audio_settings::update(|s| s.hear_yourself = false).unwrap();
     assert!(heard > 0, "{:?}", phone.played());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn other_voices_are_lowered_or_silent_while_you_talk() {
+    use heimdall_core::audio_settings::WhileTalking;
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    let echo = Target::Contact("Echo".into());
+    let ducks = |c: &Client| {
+        c.played()
+            .into_iter()
+            .filter(|p| p.starts_with("duck"))
+            .collect::<Vec<_>>()
+    };
+    let talk = async |kim: &mut Client| {
+        kim.send(Command::TalkStart(echo.clone()));
+        kim.wait(is_talking).await;
+        kim.send(Command::TalkStop);
+        kim.wait(is_talking).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    };
+
+    // Quieter at first, and back as usual once the turn is over.
+    talk(&mut kim).await;
+    assert_eq!(ducks(&kim), ["duck 0.25", "duck off"]);
+    for (setting, then) in [(WhileTalking::Silent, "duck 0"), (WhileTalking::Play, "")] {
+        heimdall_core::audio_settings::update(|s| s.while_talking = setting).unwrap();
+        let before = ducks(&kim).len();
+        talk(&mut kim).await;
+        let now = ducks(&kim)[before..].to_vec();
+        let want: Vec<&str> = [then, "duck off"]
+            .into_iter()
+            .filter(|d| !d.is_empty())
+            .collect();
+        assert_eq!(now, want, "{setting:?}");
+    }
+    heimdall_core::audio_settings::update(|s| s.while_talking = WhileTalking::default()).unwrap();
+}

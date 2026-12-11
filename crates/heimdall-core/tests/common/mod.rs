@@ -312,6 +312,12 @@ impl Speaker for FakeSpeaker {
     fn voice_gain(&mut self, _stream: u32, gain: f32) {
         self.0.lock().unwrap().push(format!("gain {gain}"));
     }
+    fn duck(&mut self, gain: Option<f32>) {
+        self.0.lock().unwrap().push(match gain {
+            Some(g) => format!("duck {g}"),
+            None => "duck off".into(),
+        });
+    }
 }
 
 /// A local port for one test's server, which no other test gets.

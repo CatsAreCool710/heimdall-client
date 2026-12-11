@@ -8,6 +8,7 @@
 //! warnings.
 
 use heimdall_core::audio::Tone;
+use heimdall_core::audio_settings::{NoiseSuppression, WhileTalking};
 use heimdall_core::engine::{self, Command, Hearer};
 use heimdall_core::history::Limits;
 use heimdall_core::logs;
@@ -442,7 +443,7 @@ pub(crate) fn settings_dialog(app: &Shared) {
         "A conversation can have its own: select it, then Conversations, Conversation settings.",
     );
 
-    let (microphone, speakers, deafen, hear_yourself) = audio_page(&paged, 1, app);
+    let audio = audio_page(&paged, 1, app);
     sounds_page(&paged, 2, app);
 
     paged.text(
@@ -527,11 +528,7 @@ pub(crate) fn settings_dialog(app: &Shared) {
     let _ = tray;
     let app = app.clone();
     paged.run(move || {
-        apply_audio(&app, &microphone, &speakers, &deafen);
-        let hear = hear_yourself.get_value();
-        if hear != heimdall_core::audio_settings::get().hear_yourself {
-            let _ = heimdall_core::audio_settings::update(|s| s.hear_yourself = hear);
-        }
+        apply_audio(&app, &audio);
         sort_here.apply(&app);
         let mut a = app.borrow_mut();
         #[cfg(any(windows, target_os = "linux"))]
@@ -619,13 +616,10 @@ impl AudioPage {
     }
 }
 
-/// Settings, Audio: the microphone, the speakers, deafening, and hearing
-/// yourself from your other devices.
-fn audio_page(
-    paged: &Paged,
-    i: usize,
-    _app: &Shared,
-) -> (AudioPage, AudioPage, CheckBox, CheckBox) {
+/// Settings, Audio: the microphone, the speakers, deafening, noise
+/// suppression, other voices while you talk, and hearing yourself from
+/// your other devices.
+fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> AudioChoices {
     let now = heimdall_core::audio_settings::get();
     let device = |label: &str, all: Vec<String>, chosen: Option<&str>| {
         let (names, values) = device_names(all, chosen);
@@ -654,6 +648,24 @@ fn audio_page(
         "&Deafen: nobody's voice plays until this is off (Ctrl+Shift+D)",
         now.deafened,
     );
+    let noise = paged.choice(
+        i,
+        "&Noise suppression, taking background noise out of your microphone",
+        &NoiseSuppression::ALL.map(NoiseSuppression::describe),
+        NoiseSuppression::ALL
+            .iter()
+            .position(|n| *n == now.noise_suppression)
+            .unwrap_or(0),
+    );
+    let while_talking = paged.choice(
+        i,
+        "&While you talk, other conversations' voices",
+        &WhileTalking::ALL.map(WhileTalking::describe),
+        WhileTalking::ALL
+            .iter()
+            .position(|w| *w == now.while_talking)
+            .unwrap_or(0),
+    );
     let hear_yourself = paged.check(
         i,
         "&Hear yourself when you talk from another device of your account",
@@ -663,7 +675,24 @@ fn audio_page(
         i,
         "These hold for every Heimdall app on this computer. A device that is not connected is kept, and used again when it is back; the default plays meanwhile. Each conversation's own volume and voice mute are in Conversations, Conversation settings.",
     );
-    (microphone, speakers, deafen, hear_yourself)
+    AudioChoices {
+        microphone,
+        speakers,
+        deafen,
+        noise,
+        while_talking,
+        hear_yourself,
+    }
+}
+
+/// What the Audio page shows, to apply.
+struct AudioChoices {
+    microphone: AudioPage,
+    speakers: AudioPage,
+    deafen: CheckBox,
+    noise: Choice,
+    while_talking: Choice,
+    hear_yourself: CheckBox,
 }
 
 /// A sort order as the choices list it.
@@ -723,8 +752,34 @@ fn sort_page(paged: &Paged, i: usize, app: &Shared) -> SortPage {
 
 /// Takes what the Audio page says: through the engine when logged in, so
 /// the devices change at once; otherwise kept for when it starts.
-fn apply_audio(app: &Shared, microphone: &AudioPage, speakers: &AudioPage, deafen: &CheckBox) {
+fn apply_audio(app: &Shared, audio: &AudioChoices) {
+    let AudioChoices {
+        microphone,
+        speakers,
+        deafen,
+        ..
+    } = audio;
     let now = heimdall_core::audio_settings::get();
+    // Read at each turn's start: kept, and that is all.
+    let noise = audio
+        .noise
+        .get_selection()
+        .and_then(|n| NoiseSuppression::ALL.get(n as usize).copied())
+        .unwrap_or(now.noise_suppression);
+    let while_talking = audio
+        .while_talking
+        .get_selection()
+        .and_then(|n| WhileTalking::ALL.get(n as usize).copied())
+        .unwrap_or(now.while_talking);
+    let hear = audio.hear_yourself.get_value();
+    if (noise, while_talking, hear) != (now.noise_suppression, now.while_talking, now.hear_yourself)
+    {
+        let _ = heimdall_core::audio_settings::update(|s| {
+            s.noise_suppression = noise;
+            s.while_talking = while_talking;
+            s.hear_yourself = hear;
+        });
+    }
     let (mic, out, deaf) = (microphone.chosen(), speakers.chosen(), deafen.get_value());
     let a = app.borrow();
     let online = a.logged_in();

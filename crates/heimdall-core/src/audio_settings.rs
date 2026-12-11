@@ -1,6 +1,6 @@
 //! This computer's audio choices, shared by every Heimdall app on it: the
-//! microphone and speakers to use, whether you are deafened, and which
-//! sounds are turned off. Kept in `audio.json` in the app's data folder;
+//! microphone and speakers to use, whether you are deafened, noise
+//! suppression, and which sounds are turned off. Kept in `audio.json` in the app's data folder;
 //! without a data folder they last until the app closes.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,6 +27,119 @@ fn is_default_sounds_volume(v: &u16) -> bool {
     *v == DEFAULT_SOUNDS_VOLUME
 }
 
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
+/// How much background noise is taken out of your microphone before your
+/// voice is sent: with RNNoise, a neural network made for speech.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoiseSuppression {
+    /// As the microphone hears it.
+    #[default]
+    Off,
+    /// Some noise taken out, with some of the room kept so voices sound
+    /// natural.
+    Low,
+    /// As much noise as RNNoise takes out.
+    Medium,
+    /// That, and silence between words.
+    High,
+}
+
+impl NoiseSuppression {
+    pub const ALL: [NoiseSuppression; 4] = [
+        NoiseSuppression::Off,
+        NoiseSuppression::Low,
+        NoiseSuppression::Medium,
+        NoiseSuppression::High,
+    ];
+
+    /// The word the terminal clients take.
+    pub fn name(self) -> &'static str {
+        match self {
+            NoiseSuppression::Off => "off",
+            NoiseSuppression::Low => "low",
+            NoiseSuppression::Medium => "medium",
+            NoiseSuppression::High => "high",
+        }
+    }
+
+    /// For a list of choices.
+    pub fn describe(self) -> &'static str {
+        match self {
+            NoiseSuppression::Off => "Off",
+            NoiseSuppression::Low => "Low: some noise out, the room kept",
+            NoiseSuppression::Medium => "Medium: as much noise out as it can",
+            NoiseSuppression::High => "High: that, and silence between words",
+        }
+    }
+
+    pub fn named(word: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|n| n.name().eq_ignore_ascii_case(word.trim()))
+    }
+}
+
+/// What other conversations' voices do while you talk, so speakers do not
+/// carry them into your microphone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WhileTalking {
+    /// They play as usual.
+    Play,
+    /// They play quieter.
+    #[default]
+    Quieter,
+    /// They do not play until you let go; what they said meanwhile is
+    /// not played afterwards.
+    Silent,
+}
+
+impl WhileTalking {
+    pub const ALL: [WhileTalking; 3] = [
+        WhileTalking::Play,
+        WhileTalking::Quieter,
+        WhileTalking::Silent,
+    ];
+
+    /// The word the terminal clients take.
+    pub fn name(self) -> &'static str {
+        match self {
+            WhileTalking::Play => "play",
+            WhileTalking::Quieter => "quieter",
+            WhileTalking::Silent => "silent",
+        }
+    }
+
+    /// For a list of choices.
+    pub fn describe(self) -> &'static str {
+        match self {
+            WhileTalking::Play => "Play as usual",
+            WhileTalking::Quieter => "Play quieter",
+            WhileTalking::Silent => "Silent",
+        }
+    }
+
+    pub fn named(word: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|n| n.name().eq_ignore_ascii_case(word.trim()))
+    }
+
+    /// What voices are multiplied by while you talk.
+    pub fn gain(self) -> f32 {
+        match self {
+            WhileTalking::Play => 1.0,
+            // About 12 dB down: still heard, too quiet to carry.
+            WhileTalking::Quieter => 0.25,
+            WhileTalking::Silent => 0.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioSettings {
     /// The microphone by name, as [`crate::audio::input_devices`] lists
@@ -44,6 +157,12 @@ pub struct AudioSettings {
     /// your account; off, that device's turns are only said.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hear_yourself: bool,
+    /// How much noise is taken out of the microphone.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub noise_suppression: NoiseSuppression,
+    /// What other conversations' voices do while you talk.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub while_talking: WhileTalking,
     /// Sounds that do not play, by [`Tone::name`].
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub sounds_off: BTreeSet<String>,
@@ -68,6 +187,8 @@ impl Default for AudioSettings {
             speakers: None,
             deafened: false,
             hear_yourself: false,
+            noise_suppression: NoiseSuppression::default(),
+            while_talking: WhileTalking::default(),
             sounds_off: BTreeSet::new(),
             sounds_volume: DEFAULT_SOUNDS_VOLUME,
             volumes: BTreeMap::new(),
