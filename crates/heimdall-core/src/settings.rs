@@ -89,6 +89,18 @@ pub const SETTINGS: &[Setting] = &[
         account: false,
     },
     Setting {
+        name: "sync-volumes",
+        about: "Conversations' volumes follow your account on every device, unless this device has its own. Off, volumes set here stay here, and the account's do not count here.",
+        values: "on or off",
+        account: false,
+    },
+    Setting {
+        name: "low-data",
+        about: "Send your voice in fewer, smaller packets, about 19 kbit/s instead of 46, for slow or costly connections. Others hear it a little later and a little less clear.",
+        values: "on or off",
+        account: false,
+    },
+    Setting {
         name: "sounds",
         about: "The sound pack.",
         values: "a pack's name, or built-in",
@@ -267,6 +279,8 @@ impl Values {
             "hear-yourself" => shown(crate::audio_settings::get().hear_yourself).into(),
             "noise-suppression" => crate::audio_settings::get().noise_suppression.name().into(),
             "while-talking" => crate::audio_settings::get().while_talking.name().into(),
+            "sync-volumes" => shown(crate::audio_settings::get().sync_volumes).into(),
+            "low-data" => shown(crate::audio_settings::get().low_data).into(),
             "sounds" => self.sounds.clone().unwrap_or_else(|| "built-in".into()),
             "history-messages" => self.history.texts.to_string(),
             "history-turns" => self.history.turns.to_string(),
@@ -374,6 +388,17 @@ impl Values {
                 let on = on_off(value).ok_or_else(bad)?;
                 crate::audio_settings::update(|s| s.hear_yourself = on)
                     .map_err(|e| e.to_string())?;
+                Change::Local(None)
+            }
+            "sync-volumes" => {
+                let on = on_off(value).ok_or_else(bad)?;
+                crate::audio_settings::update(|s| s.sync_volumes = on)
+                    .map_err(|e| e.to_string())?;
+                Change::Local(None)
+            }
+            "low-data" => {
+                let on = on_off(value).ok_or_else(bad)?;
+                crate::audio_settings::update(|s| s.low_data = on).map_err(|e| e.to_string())?;
                 Change::Local(None)
             }
             "say-listeners" => {

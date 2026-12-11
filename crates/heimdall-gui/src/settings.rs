@@ -699,6 +699,16 @@ fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> AudioChoices {
         "&Hear yourself when you talk from another device of your account",
         now.hear_yourself,
     );
+    let sync_volumes = paged.check(
+        i,
+        "S&ync conversation volumes with my other devices",
+        now.sync_volumes,
+    );
+    let low_data = paged.check(
+        i,
+        "&Low data: send my voice in fewer, smaller packets, for slow or costly connections",
+        now.low_data,
+    );
     paged.text(
         i,
         "These hold for every Heimdall app on this computer. A device that is not connected is kept, and used again when it is back; the default plays meanwhile. Each conversation's own volume and voice mute are in Conversations, Conversation settings.",
@@ -710,6 +720,8 @@ fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> AudioChoices {
         noise,
         while_talking,
         hear_yourself,
+        sync_volumes,
+        low_data,
     }
 }
 
@@ -721,6 +733,8 @@ struct AudioChoices {
     noise: Choice,
     while_talking: Choice,
     hear_yourself: CheckBox,
+    sync_volumes: CheckBox,
+    low_data: CheckBox,
 }
 
 /// A sort order as the choices list it.
@@ -800,12 +814,22 @@ fn apply_audio(app: &Shared, audio: &AudioChoices) {
         .and_then(|n| WhileTalking::ALL.get(n as usize).copied())
         .unwrap_or(now.while_talking);
     let hear = audio.hear_yourself.get_value();
-    if (noise, while_talking, hear) != (now.noise_suppression, now.while_talking, now.hear_yourself)
+    let (sync, low) = (audio.sync_volumes.get_value(), audio.low_data.get_value());
+    if (noise, while_talking, hear, sync, low)
+        != (
+            now.noise_suppression,
+            now.while_talking,
+            now.hear_yourself,
+            now.sync_volumes,
+            now.low_data,
+        )
     {
         let _ = heimdall_core::audio_settings::update(|s| {
             s.noise_suppression = noise;
             s.while_talking = while_talking;
             s.hear_yourself = hear;
+            s.sync_volumes = sync;
+            s.low_data = low;
         });
     }
     let (mic, out, deaf) = (microphone.chosen(), speakers.chosen(), deafen.get_value());
@@ -1190,9 +1214,14 @@ pub(crate) fn conversation_dialog(app: &Shared) {
         .build();
     voice.set_value(voice_muted);
     sizer.add(&voice, 0, SizerFlag::All, gap);
+    // One volume. While volumes are synced, it is the account's, on
+    // every device, or this device's own; otherwise this device's.
+    let synced = heimdall_core::audio_settings::get().sync_volumes;
+    let here = local_volume.is_some() || !synced;
+    let shown_volume = local_volume.unwrap_or(if synced { volume } else { 100 });
     let volume_label = StaticText::builder(&dialog)
         .with_label(&format!(
-            "&Volume of {voices}, on every device of your account"
+            "&Volume of {voices}, in percent: 100 plays it as it comes"
         ))
         .build();
     sizer.add(
@@ -1201,51 +1230,32 @@ pub(crate) fn conversation_dialog(app: &Shared) {
         SizerFlag::Left | SizerFlag::Right | SizerFlag::Top,
         gap,
     );
-    // Steps of 10%, and the volumes set now if they are between them.
-    let mut levels: Vec<u16> = (0..=heimdall_proto::MAX_VOLUME).step_by(10).collect();
-    for v in std::iter::once(volume).chain(local_volume) {
-        if !levels.contains(&v) {
-            levels.push(v);
-        }
-    }
-    levels.sort_unstable();
-    let level_names: Vec<String> = levels
-        .iter()
-        .map(|v| {
-            if *v == 100 {
-                "100% (as it comes)".to_string()
-            } else {
-                format!("{v}%")
-            }
-        })
-        .collect();
-    let volume_choice = Choice::builder(&dialog)
-        .with_choices(level_names.clone())
-        .with_selection(levels.iter().position(|v| *v == volume).map(|n| n as u32))
+    let volume_slider = Slider::builder(&dialog)
+        .with_min_value(0)
+        .with_max_value(i32::from(heimdall_proto::MAX_VOLUME))
+        .with_value(i32::from(shown_volume))
         .build();
-    sizer.add(&volume_choice, 0, SizerFlag::Expand | SizerFlag::All, gap);
-    let local_label = StaticText::builder(&dialog)
-        .with_label("Volume on this &computer only")
-        .build();
-    sizer.add(
-        &local_label,
-        0,
-        SizerFlag::Left | SizerFlag::Right | SizerFlag::Top,
-        gap,
-    );
-    // First "as the account", then the same steps; the account's volume
-    // as chosen above is the one it follows.
-    let mut local_names = vec!["The same as the account's".to_string()];
-    local_names.extend(level_names.iter().cloned());
-    let local_choice = Choice::builder(&dialog)
-        .with_choices(local_names)
-        .with_selection(Some(
-            local_volume
-                .and_then(|l| levels.iter().position(|v| *v == l))
-                .map_or(0, |n| n as u32 + 1),
-        ))
-        .build();
-    sizer.add(&local_choice, 0, SizerFlag::Expand | SizerFlag::All, gap);
+    sizer.add(&volume_slider, 0, SizerFlag::Expand | SizerFlag::All, gap);
+    let applies = synced.then(|| {
+        let label = StaticText::builder(&dialog)
+            .with_label("The volume &applies to")
+            .build();
+        sizer.add(
+            &label,
+            0,
+            SizerFlag::Left | SizerFlag::Right | SizerFlag::Top,
+            gap,
+        );
+        let choice = Choice::builder(&dialog)
+            .with_choices(vec![
+                "All my devices".to_string(),
+                "This device only".to_string(),
+            ])
+            .with_selection(Some(u32::from(here)))
+            .build();
+        sizer.add(&choice, 0, SizerFlag::Expand | SizerFlag::All, gap);
+        choice
+    });
     let label = StaticText::builder(&dialog)
         .with_label(&format!("&Read {its} messages aloud"))
         .build();
@@ -1319,19 +1329,17 @@ pub(crate) fn conversation_dialog(app: &Shared) {
         if wanted != read_aloud {
             a.send(Command::SetReadAloud(target.clone(), wanted));
         }
-        if let Some(chosen) = volume_choice
-            .get_selection()
-            .and_then(|n| levels.get(n as usize))
-            && *chosen != volume
-        {
-            a.send(Command::SetVolume(target.clone(), *chosen));
-        }
-        let local = local_choice
-            .get_selection()
-            .and_then(|n| (n as usize).checked_sub(1))
-            .and_then(|n| levels.get(n).copied());
-        if local != local_volume {
-            a.send(Command::SetLocalVolume(target, local));
+        let chosen = u16::try_from(volume_slider.value().max(0)).unwrap_or(100);
+        let everywhere = applies.is_some_and(|c| c.get_selection() == Some(0));
+        if everywhere {
+            if chosen != volume {
+                a.send(Command::SetVolume(target.clone(), chosen));
+            }
+            if local_volume.is_some() {
+                a.send(Command::SetLocalVolume(target, None));
+            }
+        } else if local_volume != Some(chosen) && (synced || chosen != shown_volume) {
+            a.send(Command::SetLocalVolume(target, Some(chosen)));
         }
     }
     dialog.destroy();

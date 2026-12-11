@@ -787,20 +787,24 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
         let name = target_name(&target).to_string();
         let account_volume = self.prefs(&target).volume.unwrap_or(100);
+        let synced = crate::audio_settings::get().sync_volumes;
         self.say(match percent {
-            Some(p) => format!(
+            Some(p) if synced => format!(
                 "{name}: volume {p}% on this computer, whatever your account says ({account_volume}%)."
             ),
-            None => format!("{name}: volume as your account says, {account_volume}%."),
+            Some(p) => format!("{name}: volume {p}% on this computer."),
+            None if synced => format!("{name}: volume as your account says, {account_volume}%."),
+            None => format!("{name}: volume 100% on this computer."),
         });
         self.lists_changed();
     }
 
     /// How loud a conversation plays here, in percent: this computer's
-    /// own volume, or else the account's.
+    /// own volume, or else the account's, while volumes are synced.
     fn volume_here(&self, target: &Target) -> u16 {
+        let synced = crate::audio_settings::get().sync_volumes;
         self.local_volume(target)
-            .or(self.prefs(target).volume)
+            .or(self.prefs(target).volume.filter(|_| synced))
             .unwrap_or(100)
     }
 

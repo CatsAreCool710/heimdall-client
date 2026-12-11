@@ -64,6 +64,8 @@ Enter on one puts `settings set NAME ` on the command line.
 | `noise-suppression` | this computer | `off`, `low`, `medium` or `high` |
 | `while-talking` | this computer | `play`, `quieter` or `silent` |
 | `hear-yourself` | this computer | `on` or `off` |
+| `sync-volumes` | this computer | `on` or `off` |
+| `low-data` | this computer | `on` or `off` |
 | `sounds` | this computer | a pack's name, or `built-in` |
 | `history-messages` | this computer | a number |
 | `history-turns` | this computer | a number |
@@ -127,8 +129,9 @@ comes back once the check is done, usually within a few seconds.
 ## Audio on this computer
 
 The microphone, the speakers, deafening, noise suppression, other voices
-while you talk, hearing yourself, the sounds volume, which sounds
-are off, and each conversation's own volume here are this computer's, and hold for every Heimdall app on it: the desktop app's
+while you talk, hearing yourself, syncing volumes, low data, the sounds
+volume, which sounds are off, and each conversation's own volume here
+are this computer's, and hold for every Heimdall app on it: the desktop app's
 Settings, Audio and Sounds, or the terminal clients' `audio` and `sounds`
 commands. They are kept in `audio.json` in the data folder. A device that
 is not connected is kept and used again when it is back; the system's
@@ -154,6 +157,26 @@ When you talk from another device of your account, this one says so, as
 in "You're talking in Lobby from another device.", and does not play your
 voice. Turn on "Hear yourself" (the desktop app's Settings, Audio, or
 `settings set hear-yourself on`) to hear it here too.
+
+### Low data, and weak connections
+
+Your voice goes as constant-size packets, so their sizes say nothing of
+what you say. As they come:
+
+- **Usually**: a packet every 20 ms at 24 kbit/s, about 46 kbit/s with
+  the packets' own headers.
+- **Low data** (Settings, Audio, "Low data", or `settings set low-data
+  on`): a packet every 60 ms at 12 kbit/s, about 19 kbit/s in all. For a
+  slow or costly connection; others hear you 40 ms later, a little less
+  clear. It is how this computer sends: what you hear is as each talker
+  sends it. Off at first.
+
+Either way each packet carries a rough copy of the one before, so one
+lost on the way is rebuilt from the next, and a voice waits a moment
+before it plays, to ride out packets that come unevenly. That wait is
+0.2 seconds at first; when a voice runs dry, it grows, up to 0.8
+seconds, and it comes back down over turns that play smoothly. Turns you
+missed are only downloaded when you play them.
 
 The sounds volume is how loud Heimdall's sounds play, from 0% to 100% of
 the sound file; it is 50% at first. It does not change voices.
@@ -195,9 +218,13 @@ channels too. A channel's volume is everyone in it, and multiplies with
 each contact's own: a channel at 50% and Kim at 150% plays Kim at 75%
 there. Muting does not lower the volume; a volume of 0% does.
 
-That volume goes to every device of your account. A computer can also
-have its own for a conversation, which counts there instead of the
-account's, until it is set back to "the same as the account's": the
-desktop app's "Volume on this computer only", or `contact volume here`
-and `channel volume here` in the terminal clients. It is kept in that
-computer's `audio.json`, for each account apart.
+A conversation has one volume. While "Sync conversation volumes with my
+other devices" is on (Settings, Audio, or `settings set sync-volumes`; on
+at first), it goes to every device of your account, unless this device
+has its own: in the desktop app's Conversation settings, the volume
+"applies to" all my devices or this device only, and in the terminal
+clients `contact volume here` and `channel volume here` set this device's
+own, `here account` follows the account's again. With syncing off, the
+account's volumes do not count on this device, and every volume set here
+stays here. This device's own are kept in its `audio.json`, for each
+account apart.

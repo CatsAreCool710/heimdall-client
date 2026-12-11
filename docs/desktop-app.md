@@ -339,11 +339,11 @@ lists them.
 | Mute | Ctrl+Shift+U | A tick box: the selected conversation's messages and nudges make no sound and are not spoken. They are still kept. |
 | Mute voice | | A tick box: the selected conversation's voices do not play, and their turns are not said. A contact's voice is muted everywhere, channels included; a channel's for everyone in it. |
 | Pin to the top | Ctrl+Shift+T | A tick box: the selected conversation stays at the top of its list. This computer's own pin changes if it has one, otherwise the account's. See [pinning and sorting](settings.md#pinning-and-sorting). |
-| Conversation settings... | | Pinned on every device of your account; pinned on this computer: the same as the account's, pinned here, or not pinned here; mute; mute voice; the volume on every device of your account, 0% to 200%; the volume on this computer only, which counts here instead of the account's unless it is "The same as the account's"; and whether its messages are read aloud: on, off, or as the app's setting says. A contact's volume is their voice everywhere, channels included; in a channel, its volume and the talker's multiply. |
+| Conversation settings... | | Pinned on every device of your account; pinned on this computer: the same as the account's, pinned here, or not pinned here; mute; mute voice; the volume, a slider from 0% to 200%, and whether it applies to all my devices or this device only (only while volumes are synced, in Settings, Audio); and whether its messages are read aloud: on, off, or as the app's setting says. A contact's volume is their voice everywhere, channels included; in a channel, its volume and the talker's multiply. |
 | Clear activity log | | Empties the activity box. |
 
 Pins, mute, voice, volume and read aloud go to every device of your
-account; the pin and volume on this computer only stay on this computer.
+account; the pin and volume for this device only stay on this device.
 
 ### Channel
 
@@ -471,7 +471,7 @@ the Account dialog.
 | Category | What is in it |
 |----------|---------------|
 | Talking | Talk key; the global talk key (none at first); when the talk key is pressed: hold to talk with a double tap to keep talking, or press to start and stop; "Say who can hear when I talk". |
-| Audio | Microphone and Speakers, each "The system's default" or one by name; "Deafen"; "Noise suppression": off (at first), low, medium or high; "While you talk, other conversations' voices": play as usual, play quieter (at first) or silent; "Hear yourself when you talk from another device of your account", off at first. See [audio on this computer](settings.md#audio-on-this-computer). They hold for every Heimdall app on this computer, and change at once. |
+| Audio | Microphone and Speakers, each "The system's default" or one by name; "Deafen"; "Noise suppression": off (at first), low, medium or high; "While you talk, other conversations' voices": play as usual, play quieter (at first) or silent; "Hear yourself when you talk from another device of your account", off at first; "Sync conversation volumes with my other devices", on at first; "Low data", off at first. See [audio on this computer](settings.md#audio-on-this-computer). They hold for every Heimdall app on this computer, and change at once. |
 | Sounds | The sound pack, and each sound to play, turn on or off, or change. See [the Sounds page](#the-sounds-page). |
 | Speech | "Speak announcements through the screen reader"; "Read messages out as they come". |
 | Notifications | "Show desktop notifications when Heimdall is not in front", on at first. See [messages and nudges](#messages-and-nudges). |

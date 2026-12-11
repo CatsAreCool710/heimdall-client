@@ -96,6 +96,10 @@ jobs:
         shell: pwsh
         env:
           HEIMDALL_SERVER: ${{ github.workspace }}\heimdall-server\target\debug\heimdall-server.exe
+          # Each engine test starts its own server and clients. All at
+          # once on the runner's few cores, a slow day starves some past
+          # their waits; four at a time keeps them in time.
+          RUST_TEST_THREADS: 4
 
   windows-package:
     name: Windows installer and portable zip

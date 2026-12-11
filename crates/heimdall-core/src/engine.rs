@@ -989,7 +989,11 @@ pub fn online_count_text(online: usize) -> String {
 /// computer's own, ", volume 80% here"; nothing as
 /// it comes.
 pub fn volume_words(volume: Option<u16>, local: Option<u16>) -> String {
+    // Not synced: the account's does not count here.
+    let volume = volume.filter(|_| crate::audio_settings::get().sync_volumes);
     match (local, volume) {
+        (Some(v), None) if v != 100 => format!(", volume {v}%"),
+        (Some(_), None) => String::new(),
         (Some(v), _) => format!(", volume {v}% here"),
         (None, Some(v)) if v != 100 => format!(", volume {v}%"),
         _ => String::new(),
@@ -6358,7 +6362,13 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             }
             Command::SetVolume(to, percent) => {
                 let percent = percent.min(heimdall_proto::MAX_VOLUME);
-                self.set_prefs(to, move |p| p.volume = (percent != 100).then_some(percent))
+                if crate::audio_settings::get().sync_volumes {
+                    self.set_prefs(to, move |p| p.volume = (percent != 100).then_some(percent))
+                } else {
+                    // Not synced: it stays on this computer.
+                    self.set_local_volume(to, (percent != 100).then_some(percent));
+                    Vec::new()
+                }
             }
             Command::SafetyWords(name) => {
                 let Some(c) = self.contact(&name).cloned() else {

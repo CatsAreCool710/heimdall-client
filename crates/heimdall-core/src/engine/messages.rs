@@ -36,7 +36,7 @@ use crate::history::{
 
 /// The stream number stored turns play on: apart from rooms' and Echo's.
 pub(super) const REPLAY_STREAM: u32 = u32::MAX - 1;
-/// Opus frames are 20 ms.
+/// The shortest Opus packets the apps send: 20 ms.
 const FRAME: Duration = Duration::from_millis(20);
 /// How far ahead of playback frames go to the speakers.
 const LEAD: Duration = Duration::from_millis(300);
@@ -1499,7 +1499,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             };
             self.speaker.voice_frame(REPLAY_STREAM, r.pushed, &frame);
             r.pushed += 1;
-            r.next += FRAME;
+            r.next += crate::audio::packet_duration(&frame);
         }
         if !r.frames.is_empty() || r.next > now {
             return Vec::new();

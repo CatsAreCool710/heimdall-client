@@ -42,6 +42,14 @@ fn is_default_away_minutes(v: &u32) -> bool {
     *v == DEFAULT_AWAY_MINUTES
 }
 
+fn yes() -> bool {
+    true
+}
+
+fn is_yes(v: &bool) -> bool {
+    *v
+}
+
 /// How a choice of [`AWAY_MINUTES`] reads.
 pub fn away_words(minutes: u32) -> String {
     match minutes {
@@ -209,6 +217,15 @@ pub struct AudioSettings {
         skip_serializing_if = "is_default_away_minutes"
     )]
     pub away_minutes: u32,
+    /// Conversations' volumes follow the account, on every device of it,
+    /// unless this computer has its own; off, only this computer's count
+    /// here, and a volume set here stays here.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub sync_volumes: bool,
+    /// Send voice in fewer, smaller packets: about 19 kbit/s instead of
+    /// 46, for slow or costly connections, a little later and less clear.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub low_data: bool,
 }
 
 impl Default for AudioSettings {
@@ -224,6 +241,8 @@ impl Default for AudioSettings {
             sounds_volume: DEFAULT_SOUNDS_VOLUME,
             volumes: BTreeMap::new(),
             away_minutes: DEFAULT_AWAY_MINUTES,
+            sync_volumes: true,
+            low_data: false,
         }
     }
 }
