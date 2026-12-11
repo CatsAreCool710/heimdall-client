@@ -337,6 +337,7 @@ starts. See [troubleshooting](troubleshooting.md#logs).
 | `audio devices` | Lists the microphones and speakers there are, numbered. |
 | `audio microphone N`, `audio speakers N` | Uses that one, by number, by part of its name, or `default`. They change at once. |
 | `audio deafen` | Deafens you, so nobody's voice plays, or hears everyone again. `audio deafen on` and `off` go one way only. Each turn is still said. |
+| `audio vox` | Turns hands-free on or off: your turn starts when you speak and ends once you stop. `audio vox on` and `off` go one way only. See [hands-free](settings.md#hands-free-vox). |
 
 These hold for every Heimdall app on this computer, and deafening stays
 on when Heimdall starts again. See [settings](settings.md#audio-on-this-computer).

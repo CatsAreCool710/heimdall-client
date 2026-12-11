@@ -256,6 +256,12 @@ impl TurnGate {
         self.active.load(Ordering::Relaxed) != 0
     }
 
+    /// Whether the microphone's sound is wanted: in a turn, or while VOX
+    /// listens for you to speak. Kept on this computer either way.
+    fn wanted(&self) -> bool {
+        self.is_open() || crate::audio_settings::vox_on()
+    }
+
     /// Ends `turn` if it is still the one being sent.
     fn close(&self, turn: u64) -> bool {
         turn != 0
@@ -330,7 +336,11 @@ pub struct Capture {
     gate: Arc<TurnGate>,
     chunks: std_mpsc::Sender<Chunk>,
     pub device_name: String,
+    voice: VoiceHook,
 }
+
+/// Told when VOX hears you start speaking (true) and stop (false).
+type VoiceHook = Arc<Mutex<Option<Box<dyn Fn(bool) + Send>>>>;
 
 impl Capture {
     /// Starts the default microphone. Each encoded 20 ms Opus packet is sent
@@ -339,9 +349,13 @@ impl Capture {
     pub fn start(packets: tokio::sync::mpsc::UnboundedSender<Vec<u8>>) -> anyhow::Result<Self> {
         let gate = Arc::new(TurnGate::default());
         let (chunks_tx, chunks_rx) = std_mpsc::channel();
+        let voice = VoiceHook::default();
         std::thread::Builder::new()
             .name("opus-encoder".into())
-            .spawn(move || encoder_thread(SAMPLE_RATE, chunks_rx, packets))
+            .spawn({
+                let voice = voice.clone();
+                move || encoder_thread(SAMPLE_RATE, chunks_rx, packets, voice)
+            })
             .context("starting encoder thread")?;
         let (worker, device_name) = aaudio::capture(gate.clone(), chunks_tx.clone())?;
         Ok(Capture {
@@ -349,6 +363,7 @@ impl Capture {
             gate,
             chunks: chunks_tx,
             device_name,
+            voice,
         })
     }
 
@@ -358,18 +373,23 @@ impl Capture {
         if use_openal() {
             let gate = Arc::new(TurnGate::default());
             let (chunks_tx, chunks_rx) = std_mpsc::channel();
+            let voice = VoiceHook::default();
             let wanted = crate::audio_settings::get().microphone;
             match openal::capture(gate.clone(), chunks_tx.clone(), wanted) {
                 Ok((worker, device_name)) => {
                     std::thread::Builder::new()
                         .name("opus-encoder".into())
-                        .spawn(move || encoder_thread(SAMPLE_RATE, chunks_rx, packets))
+                        .spawn({
+                            let voice = voice.clone();
+                            move || encoder_thread(SAMPLE_RATE, chunks_rx, packets, voice)
+                        })
                         .context("starting encoder thread")?;
                     return Ok(Capture {
                         _running: Running::OpenAl(worker),
                         gate,
                         chunks: chunks_tx,
                         device_name,
+                        voice,
                     });
                 }
                 Err(e) => tracing::info!("microphone through OpenAL: {e:#}; trying ALSA"),
@@ -398,10 +418,14 @@ impl Capture {
 
         let gate = Arc::new(TurnGate::default());
         let (chunks_tx, chunks_rx) = std_mpsc::channel();
+        let voice = VoiceHook::default();
 
         std::thread::Builder::new()
             .name("opus-encoder".into())
-            .spawn(move || encoder_thread(rate, chunks_rx, packets))
+            .spawn({
+                let voice = voice.clone();
+                move || encoder_thread(rate, chunks_rx, packets, voice)
+            })
             .context("starting encoder thread")?;
 
         let stream = match format {
@@ -418,7 +442,14 @@ impl Capture {
             gate,
             chunks: chunks_tx,
             device_name,
+            voice,
         })
+    }
+
+    /// With VOX on, `heard` is told when you start speaking and when you
+    /// stop: the engine starts and ends a turn on it.
+    pub fn on_voice(&self, heard: impl Fn(bool) + Send + 'static) {
+        *self.voice.lock() = Some(Box::new(heard));
     }
 
     /// Starts a turn, sent at `quality`.
@@ -465,7 +496,7 @@ where
     let stream = device.build_input_stream(
         config,
         move |data: &[T], _: &cpal::InputCallbackInfo| {
-            if !gate.is_open() {
+            if !gate.wanted() {
                 return;
             }
             let mono: Vec<f32> = data
@@ -824,6 +855,110 @@ impl Drop for Processor {
     }
 }
 
+/// How much of the moment before VOX heard you goes at the start of its
+/// turn, in ms.
+const VOX_PREROLL_MS: usize = 300;
+
+/// VOX: whether you are speaking, from RNNoise's reckoning of each 10 ms
+/// (the noise suppressor's own model).
+struct VoxDetector {
+    resampler: Resampler,
+    state: Box<nnnoiseless::DenoiseState<'static>>,
+    raw: Vec<f32>,
+    gate: VoxGate,
+    config: (crate::audio_settings::VoxSensitivity, u16),
+}
+
+impl VoxDetector {
+    fn new(
+        device_rate: u32,
+        sensitivity: crate::audio_settings::VoxSensitivity,
+        hang_ms: u16,
+    ) -> Self {
+        VoxDetector {
+            resampler: Resampler::new(device_rate, SAMPLE_RATE),
+            state: nnnoiseless::DenoiseState::new(),
+            raw: Vec::new(),
+            gate: VoxGate::new(sensitivity.speech(), hang_ms),
+            config: (sensitivity, hang_ms),
+        }
+    }
+
+    fn config(&self) -> (crate::audio_settings::VoxSensitivity, u16) {
+        self.config
+    }
+
+    fn speaking(&self) -> bool {
+        self.gate.speaking
+    }
+
+    /// Takes the microphone's samples; says when you start (true) or
+    /// stop (false) speaking.
+    fn push(&mut self, samples: &[f32]) -> Vec<bool> {
+        const N: usize = nnnoiseless::DenoiseState::FRAME_SIZE;
+        self.resampler.process(samples, &mut self.raw);
+        let mut heard = Vec::new();
+        let mut input = [0.0f32; N];
+        let mut output = [0.0f32; N];
+        while self.raw.len() >= N {
+            for (i, s) in input.iter_mut().zip(self.raw.drain(..N)) {
+                *i = s * PCM_SCALE;
+            }
+            let speech = self.state.process_frame(&mut output, &input);
+            heard.extend(self.gate.frame(speech));
+        }
+        heard
+    }
+}
+
+/// When VOX opens and closes, from how likely each 10 ms is speech: open
+/// after a few likely frames in a row, closed once it has been quiet for
+/// the hang time.
+struct VoxGate {
+    threshold: f32,
+    hang_frames: u32,
+    likely: u32,
+    quiet: u32,
+    speaking: bool,
+}
+
+impl VoxGate {
+    /// Frames of likely speech in a row (30 ms) before VOX opens, so a
+    /// click or a cough does not.
+    const START_FRAMES: u32 = 3;
+
+    fn new(threshold: f32, hang_ms: u16) -> Self {
+        VoxGate {
+            threshold,
+            hang_frames: u32::from(hang_ms) / 10,
+            likely: 0,
+            quiet: 0,
+            speaking: false,
+        }
+    }
+
+    /// One frame's chance of speech; a change, if there is one.
+    fn frame(&mut self, speech: f32) -> Option<bool> {
+        let likely = speech >= self.threshold;
+        if likely {
+            self.likely += 1;
+            self.quiet = 0;
+        } else {
+            self.likely = 0;
+            self.quiet += 1;
+        }
+        if !self.speaking && self.likely >= Self::START_FRAMES {
+            self.speaking = true;
+            return Some(true);
+        }
+        if self.speaking && self.quiet >= self.hang_frames {
+            self.speaking = false;
+            return Some(false);
+        }
+        None
+    }
+}
+
 /// Scales RNNoise's 16-bit-range samples to and from ours.
 const PCM_SCALE: f32 = 32_768.0;
 
@@ -943,17 +1078,68 @@ fn encoder_thread(
     device_rate: u32,
     chunks: std_mpsc::Receiver<Chunk>,
     packets: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    voice: VoiceHook,
 ) {
     let mut encoder = MicEncoder::new(device_rate);
     let mut turn = 0;
+    // Whether a turn's sound is being encoded.
+    let mut sending = false;
+    let mut vox: Option<VoxDetector> = None;
+    let mut vox_checked: Option<std::time::Instant> = None;
+    // The moment before VOX heard you, sent at the start of its turn so
+    // the first word is whole. Never sent for a turn VOX did not start.
+    let preroll_most = device_rate as usize * VOX_PREROLL_MS / 1000;
+    let mut preroll: std::collections::VecDeque<f32> = std::collections::VecDeque::new();
+    let tell = |on: bool| {
+        if let Some(heard) = &*voice.lock() {
+            heard(on);
+        }
+    };
 
     while let Ok(chunk) = chunks.recv() {
         match chunk {
             Chunk::Reset(new, quality) => {
                 turn = new;
+                sending = true;
                 encoder.reset(quality);
+                let heard = vox.as_ref().is_some_and(VoxDetector::speaking);
+                let early: Vec<f32> = preroll.drain(..).collect();
+                if heard {
+                    for frame in encoder.push(&early) {
+                        if packets.send(frame).is_err() {
+                            return;
+                        }
+                    }
+                }
             }
             Chunk::Samples(samples) => {
+                // VOX's settings are looked at about once a second.
+                if vox_checked.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1)) {
+                    vox_checked = Some(std::time::Instant::now());
+                    let settings = crate::audio_settings::get();
+                    let wanted = settings
+                        .vox
+                        .then_some((settings.vox_sensitivity, settings.vox_hang_ms));
+                    if vox.as_ref().map(VoxDetector::config) != wanted {
+                        if vox.take().is_some_and(|v| v.speaking()) {
+                            tell(false);
+                        }
+                        vox = wanted.map(|(s, h)| VoxDetector::new(device_rate, s, h));
+                    }
+                }
+                if let Some(v) = &mut vox {
+                    for heard in v.push(&samples) {
+                        tell(heard);
+                    }
+                }
+                if !sending {
+                    if vox.is_some() {
+                        preroll.extend(&samples);
+                        let over = preroll.len().saturating_sub(preroll_most);
+                        preroll.drain(..over);
+                    }
+                    continue;
+                }
                 for frame in encoder.push(&samples) {
                     if packets.send(frame).is_err() {
                         return;
@@ -962,6 +1148,7 @@ fn encoder_thread(
             }
             Chunk::Flush(ended) if ended != turn => {}
             Chunk::Flush(_) => {
+                sending = false;
                 for frame in encoder.flush() {
                     if packets.send(frame).is_err() {
                         return;
@@ -1977,7 +2164,9 @@ mod tests {
     fn the_encoder_ignores_an_old_turns_end() {
         let (chunks, rx) = std_mpsc::channel();
         let (packets, mut out) = tokio::sync::mpsc::unbounded_channel();
-        let encoder = std::thread::spawn(move || encoder_thread(SAMPLE_RATE, rx, packets));
+        let encoder = std::thread::spawn(move || {
+            encoder_thread(SAMPLE_RATE, rx, packets, VoiceHook::default())
+        });
         chunks.send(Chunk::Reset(1, Quality::Standard)).unwrap();
         chunks.send(Chunk::Reset(2, Quality::Standard)).unwrap();
         chunks
@@ -2244,6 +2433,29 @@ mod tests {
         drop(p);
         // Both off: nothing is done.
         assert!(Processor::new(&Default::default()).is_none());
+    }
+
+    #[test]
+    fn vox_opens_on_speech_not_a_click_and_closes_after_the_hang() {
+        let mut g = VoxGate::new(0.75, 500);
+        // A click: two likely frames.
+        assert_eq!(g.frame(0.9), None);
+        assert_eq!(g.frame(0.9), None);
+        assert_eq!(g.frame(0.1), None);
+        // Speech.
+        assert_eq!(g.frame(0.9), None);
+        assert_eq!(g.frame(0.8), None);
+        assert_eq!(g.frame(0.95), Some(true));
+        // A pause shorter than the hang keeps it open.
+        for _ in 0..40 {
+            assert_eq!(g.frame(0.2), None);
+        }
+        assert_eq!(g.frame(0.9), None);
+        for _ in 0..49 {
+            assert_eq!(g.frame(0.0), None);
+        }
+        assert_eq!(g.frame(0.0), Some(false));
+        assert_eq!(g.frame(0.0), None);
     }
 
     #[test]

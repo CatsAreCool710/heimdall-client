@@ -145,6 +145,41 @@ async fn talk_goes_to_the_chosen_conversation_or_whoever_talked_last() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn hands_free_talks_while_you_speak_but_never_ends_a_key_turn() {
+    let server = start_server().await;
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    kim.send(Command::Select(Some(echo())));
+    kim.wait(|e| matches!(e, Event::TalkTargets { .. })).await;
+
+    // Off: speaking starts nothing.
+    kim.send(Command::SetVox(false));
+    kim.wait(|e| matches!(e, Event::Vox(false))).await;
+    kim.send(Command::VoiceHeard(true));
+    kim.send(Command::VoiceHeard(false));
+
+    // On: a turn while you speak.
+    kim.send(Command::SetVox(true));
+    kim.wait(|e| matches!(e, Event::Vox(true))).await;
+    kim.wait_say("Hands-free on").await;
+    kim.send(Command::VoiceHeard(true));
+    assert_eq!(kim.wait(is_talking).await, talking(true, &echo()));
+    kim.send(Command::VoiceHeard(false));
+    assert_eq!(kim.wait(is_talking).await, talking(false, &echo()));
+    kim.wait_say("Echo done").await;
+
+    // A turn of the talk key's: speaking and stopping leave it on.
+    kim.send(Command::TalkToggle);
+    assert_eq!(kim.wait(is_talking).await, talking(true, &echo()));
+    kim.send(Command::VoiceHeard(true));
+    kim.send(Command::VoiceHeard(false));
+    kim.send(Command::TalkToggle);
+    assert_eq!(kim.wait(is_talking).await, talking(false, &echo()));
+
+    kim.send(Command::SetVox(false));
+    kim.wait_say("Hands-free off").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn without_a_server_the_address_needs_a_domain() {
     let mut c = Client::start("", "kim", PASSWORD);
     let Event::Closed(reason) = c.wait(|e| matches!(e, Event::Closed(_))).await else {

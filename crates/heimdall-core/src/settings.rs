@@ -95,6 +95,24 @@ pub const SETTINGS: &[Setting] = &[
         account: false,
     },
     Setting {
+        name: "vox",
+        about: "Hands-free: your turn starts when you speak and ends once you stop. While on, the microphone listens on this computer; nothing is sent until you speak.",
+        values: "on or off",
+        account: false,
+    },
+    Setting {
+        name: "vox-sensitivity",
+        about: "How sure hands-free must be that you are speaking: low only for clear speech, in a noisy room; high for quieter speech too.",
+        values: "low, medium or high",
+        account: false,
+    },
+    Setting {
+        name: "vox-hang",
+        about: "How long hands-free waits after you stop speaking before your turn ends, in milliseconds.",
+        values: "500, 1000, 1500, 2000 or 3000",
+        account: false,
+    },
+    Setting {
         name: "replay-speed",
         about: "How fast turns you missed play, in percent, their pitch kept; live voice plays as it comes.",
         values: "100, 125, 150, 175 or 200",
@@ -307,6 +325,9 @@ impl Values {
             "quality" => crate::audio_settings::get().quality.name().into(),
             "duplex" => crate::audio_settings::get().duplex.name().into(),
             "replay-speed" => crate::audio_settings::get().replay_speed.to_string(),
+            "vox" => shown(crate::audio_settings::get().vox).into(),
+            "vox-sensitivity" => crate::audio_settings::get().vox_sensitivity.name().into(),
+            "vox-hang" => crate::audio_settings::get().vox_hang_ms.to_string(),
             "echo-cancellation" => shown(crate::audio_settings::get().echo_cancellation).into(),
             "auto-gain" => shown(crate::audio_settings::get().auto_gain).into(),
             "sounds" => self.sounds.clone().unwrap_or_else(|| "built-in".into()),
@@ -439,6 +460,28 @@ impl Values {
             "auto-gain" => {
                 let on = on_off(value).ok_or_else(bad)?;
                 crate::audio_settings::update(|s| s.auto_gain = on).map_err(|e| e.to_string())?;
+                Change::Local(None)
+            }
+            "vox" => {
+                let on = on_off(value).ok_or_else(bad)?;
+                Change::Engine(Command::SetVox(on))
+            }
+            "vox-sensitivity" => {
+                let level = crate::audio_settings::VoxSensitivity::named(value).ok_or_else(bad)?;
+                crate::audio_settings::update(|s| s.vox_sensitivity = level)
+                    .map_err(|e| e.to_string())?;
+                Change::Local(None)
+            }
+            "vox-hang" => {
+                let ms = value
+                    .trim()
+                    .trim_end_matches("ms")
+                    .trim()
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|s| crate::audio_settings::VOX_HANGS.contains(s))
+                    .ok_or_else(bad)?;
+                crate::audio_settings::update(|s| s.vox_hang_ms = ms).map_err(|e| e.to_string())?;
                 Change::Local(None)
             }
             "replay-speed" => {

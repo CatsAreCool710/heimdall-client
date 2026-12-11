@@ -8,7 +8,9 @@
 //! warnings.
 
 use heimdall_core::audio::Tone;
-use heimdall_core::audio_settings::{Duplex, NoiseSuppression, QualityChoice, WhileTalking};
+use heimdall_core::audio_settings::{
+    Duplex, NoiseSuppression, QualityChoice, VoxSensitivity, WhileTalking,
+};
 use heimdall_core::engine::{self, Command, Hearer};
 use heimdall_core::history::Limits;
 use heimdall_core::logs;
@@ -677,6 +679,34 @@ fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> AudioChoices {
         "&Deafen: nobody's voice plays until this is off (Ctrl+Shift+D)",
         now.deafened,
     );
+    let vox = paged.check(
+        i,
+        "&Hands-free (VOX): talk when I speak, with no key (Ctrl+Shift+H)",
+        now.vox,
+    );
+    let vox_sensitivity = paged.choice(
+        i,
+        "Hands-free &sensitivity",
+        &VoxSensitivity::ALL.map(VoxSensitivity::describe),
+        VoxSensitivity::ALL
+            .iter()
+            .position(|s| *s == now.vox_sensitivity)
+            .unwrap_or(1),
+    );
+    let hangs: Vec<String> = heimdall_core::audio_settings::VOX_HANGS
+        .iter()
+        .map(|ms| heimdall_core::audio_settings::vox_hang_words(*ms))
+        .collect();
+    let hangs: Vec<&str> = hangs.iter().map(String::as_str).collect();
+    let vox_hang = paged.choice(
+        i,
+        "Hands-free ends your turn &after you stop for",
+        &hangs,
+        heimdall_core::audio_settings::VOX_HANGS
+            .iter()
+            .position(|ms| *ms == now.vox_hang_ms)
+            .unwrap_or(1),
+    );
     let noise = paged.choice(
         i,
         "&Noise suppression, taking background noise out of your microphone",
@@ -755,6 +785,9 @@ fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> AudioChoices {
         microphone,
         speakers,
         deafen,
+        vox,
+        vox_sensitivity,
+        vox_hang,
         noise,
         echo,
         auto_gain,
@@ -772,6 +805,9 @@ struct AudioChoices {
     microphone: AudioPage,
     speakers: AudioPage,
     deafen: CheckBox,
+    vox: CheckBox,
+    vox_sensitivity: Choice,
+    vox_hang: Choice,
     noise: Choice,
     echo: CheckBox,
     auto_gain: CheckBox,
@@ -886,6 +922,20 @@ fn apply_audio(app: &Shared, audio: &AudioChoices) {
                 .copied()
         })
         .unwrap_or(now.replay_speed);
+    next.vox_sensitivity = audio
+        .vox_sensitivity
+        .get_selection()
+        .and_then(|n| VoxSensitivity::ALL.get(n as usize).copied())
+        .unwrap_or(now.vox_sensitivity);
+    next.vox_hang_ms = audio
+        .vox_hang
+        .get_selection()
+        .and_then(|n| {
+            heimdall_core::audio_settings::VOX_HANGS
+                .get(n as usize)
+                .copied()
+        })
+        .unwrap_or(now.vox_hang_ms);
     if next != now {
         let _ = heimdall_core::audio_settings::update(|s| {
             s.noise_suppression = next.noise_suppression;
@@ -897,7 +947,13 @@ fn apply_audio(app: &Shared, audio: &AudioChoices) {
             s.sync_volumes = next.sync_volumes;
             s.quality = next.quality;
             s.replay_speed = next.replay_speed;
+            s.vox_sensitivity = next.vox_sensitivity;
+            s.vox_hang_ms = next.vox_hang_ms;
         });
+    }
+    let vox = audio.vox.get_value();
+    if vox != now.vox {
+        set_vox(app, vox);
     }
     let (mic, out, deaf) = (microphone.chosen(), speakers.chosen(), deafen.get_value());
     let a = app.borrow();
@@ -929,6 +985,18 @@ fn apply_audio(app: &Shared, audio: &AudioChoices) {
             a.refresh_menus();
             a.show_state();
         }
+    }
+}
+
+/// Turns hands-free on or off: through the engine when logged in, which
+/// says so; otherwise kept for when you are.
+pub(crate) fn set_vox(app: &Shared, on: bool) {
+    let online = app.borrow().logged_in();
+    if online {
+        app.borrow().send(Command::SetVox(on));
+    } else {
+        let _ = heimdall_core::audio_settings::update(|s| s.vox = on);
+        app.borrow_mut().refresh_menus();
     }
 }
 

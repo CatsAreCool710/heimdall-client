@@ -65,6 +65,9 @@ Enter on one puts `settings set NAME ` on the command line.
 | `echo-cancellation` | this computer | `on` or `off` |
 | `auto-gain` | this computer | `on` or `off` |
 | `duplex` | this computer | `full` or `half` |
+| `vox` | this computer | `on` or `off` |
+| `vox-sensitivity` | this computer | `low`, `medium` or `high` |
+| `vox-hang` | this computer | `500`, `1000`, `1500`, `2000` or `3000` |
 | `replay-speed` | this computer | `100`, `125`, `150`, `175` or `200` |
 | `while-talking` | this computer | `play`, `quieter` or `silent` |
 | `hear-yourself` | this computer | `on` or `off` |
@@ -178,6 +181,29 @@ When you talk from another device of your account, this one says so, as
 in "You're talking in Lobby from another device.", and does not play your
 voice. Turn on "Hear yourself" (the desktop app's Settings, Audio, or
 `settings set hear-yourself on`) to hear it here too.
+
+### Hands-free (VOX)
+
+Hands-free starts your turn when you speak and ends it once you stop,
+with no key: Ctrl+Shift+H in the desktop app (Talk, Hands-free), F7 in the
+terminal client, `audio vox`, or `settings set vox on`. It is off at
+first.
+
+While it is on, the microphone listens on this computer all the time, to
+hear when you speak; nothing is sent until you do. The moment before it
+heard you, 0.3 seconds, goes at the start of the turn, so your first word
+is whole. That is never sent for a turn you start with the talk key, and
+hands-free never ends one: it stays yours to end.
+
+Hands-free does not start a turn while another voice plays, so the
+speakers cannot set it off, nor talk over the person who has the floor.
+Echo cancellation helps it further on speakers.
+
+- **Sensitivity** (`vox-sensitivity`): low counts only clear speech, for
+  a noisy room; high counts quieter speech too. Medium at first.
+- **How long it waits** after you stop before your turn ends
+  (`vox-hang`): 0.5 to 3 seconds, 1 second at first, so a pause for
+  breath does not end it.
 
 ### Voice quality, and weak connections
 

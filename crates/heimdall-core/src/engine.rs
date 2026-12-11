@@ -480,6 +480,12 @@ pub enum Command {
     SetVoiceMuted(Target, bool),
     /// Hear nobody, or everyone again, on this computer.
     SetDeafened(bool),
+    /// Hands-free (VOX) on or off, on this computer: a turn starts when
+    /// you speak and ends once you stop.
+    SetVox(bool),
+    /// From the microphone, with VOX on: you started speaking (true) or
+    /// stopped (false).
+    VoiceHeard(bool),
     /// The microphone and speakers to use, by name from
     /// [`crate::audio::input_devices`] and
     /// [`crate::audio::output_devices`]; `None` for the default. They
@@ -755,6 +761,9 @@ pub enum Event {
     ContactRequests { waiting: Vec<ContactRequestInfo> },
     /// Deafened, or not: when logged in, and whenever it changes.
     Deafened(bool),
+    /// Hands-free (VOX) on, or not: when logged in, and whenever it
+    /// changes.
+    Vox(bool),
     /// How the lists are ordered: the account's order, and this device's
     /// own, which counts instead when set. When the lists first come, and
     /// whenever either changes.
@@ -1726,6 +1735,8 @@ struct Session<'a, M: Mic, S: Speaker> {
     /// No voices play: from [`crate::audio_settings`] when the session
     /// starts, and as [`Command::SetDeafened`] changes it.
     deafened: bool,
+    /// The turn on was started by VOX, so VOX ends it.
+    vox_turn: bool,
     /// When we asked for the floor, to give up if no answer comes.
     asked_at: Option<tokio::time::Instant>,
     held: Vec<Vec<u8>>,
@@ -2154,8 +2165,13 @@ fn offline_command<S: Speaker>(
             });
             events(Event::Say(NOT_CONNECTED.into()));
         }
+        Command::SetVox(on) => {
+            set_vox(on, events);
+            events(Event::Say(vox_words(on).into()));
+        }
         // Nothing is on, and nothing is asked of the server.
         Command::TalkStop
+        | Command::VoiceHeard(_)
         | Command::StopPlaying
         | Command::History(_)
         | Command::MarkHeard { .. }
@@ -2200,6 +2216,22 @@ async fn offline<S: Speaker>(
                 }
             }
         }
+    }
+}
+
+/// Keeps hands-free on or off, and tells the app.
+fn set_vox(on: bool, events: &mut dyn FnMut(Event)) {
+    if let Err(e) = crate::audio_settings::update(|s| s.vox = on) {
+        tracing::warn!("keeping hands-free: {e:#}");
+    }
+    events(Event::Vox(on));
+}
+
+fn vox_words(on: bool) -> &'static str {
+    if on {
+        "Hands-free on: your turn starts when you speak and ends once you stop."
+    } else {
+        "Hands-free off: talk with the talk key."
     }
 }
 
@@ -2797,6 +2829,7 @@ async fn session<M: Mic, S: Speaker>(
         domain: String::new(),
         talk: Talk::Idle,
         deafened: crate::audio_settings::get().deafened,
+        vox_turn: false,
         asked_at: None,
         held: Vec::new(),
         seq: 0,
@@ -5347,6 +5380,37 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
     }
 
+    /// Turns hands-free on or off, and keeps it for next time.
+    fn set_vox(&mut self, on: bool) {
+        if !on && self.vox_turn {
+            self.release();
+        }
+        set_vox(on, &mut |e| self.emit(e));
+        self.say(vox_words(on));
+    }
+
+    /// With VOX on, you started speaking (a turn starts, as the talk key's
+    /// would) or stopped (the turn VOX started ends). It starts none while
+    /// a turn is on, or another's voice plays: the floor is theirs, and
+    /// their voice from the speakers must not start one.
+    fn voice_heard(&mut self, speaking: bool) -> Vec<Out> {
+        if !speaking {
+            if self.vox_turn {
+                self.release();
+            }
+            return Vec::new();
+        }
+        if !crate::audio_settings::get().vox
+            || !matches!(self.talk, Talk::Idle)
+            || !self.streams.is_empty()
+        {
+            return Vec::new();
+        }
+        let out = self.talk(false);
+        self.vox_turn = !matches!(self.talk, Talk::Idle);
+        out
+    }
+
     /// Deafens or undeafens this computer, and keeps it for next time.
     fn set_deafened(&mut self, on: bool) {
         self.deafened = on;
@@ -5436,6 +5500,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     /// Asks for the floor in `to`; `scripted` when a program connected
     /// through the control socket asked.
     fn talk_start(&mut self, to: Target, scripted: bool) -> Vec<Out> {
+        // A turn of the talk key's; VOX marks its own after.
+        self.vox_turn = false;
         // Not talking after all: says so, for the press that asked.
         let refuse = |s: &mut Self, why: String| {
             s.speaker.tone(Tone::Busy);
@@ -5638,6 +5704,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     /// Lets go of the floor. The end of the turn goes out once the encoder
     /// has flushed.
     fn release(&mut self) {
+        self.vox_turn = false;
         let _turn = self.turn_span.clone().entered();
         let granted = match self.talk {
             Talk::Talking => true,
@@ -6534,6 +6601,11 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 self.set_deafened(on);
                 Vec::new()
             }
+            Command::SetVox(on) => {
+                self.set_vox(on);
+                Vec::new()
+            }
+            Command::VoiceHeard(speaking) => self.voice_heard(speaking),
             Command::UseDevices {
                 microphone,
                 speakers,
@@ -6821,6 +6893,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     resumed: self.resumed,
                 });
                 self.emit(Event::Deafened(self.deafened));
+                self.emit(Event::Vox(crate::audio_settings::get().vox));
                 self.server_history(history);
                 self.motd(motd, true);
                 self.emit(Event::Keep(keep));
@@ -7573,6 +7646,7 @@ impl Drop for Handle {
 /// its own. `notify` is called from that thread for every event.
 pub fn start(login: Login, mut notify: impl FnMut(Event) + Send + 'static) -> Handle {
     let (commands_tx, commands_rx) = unbounded_channel();
+    let voice_tx = commands_tx.clone();
     std::thread::Builder::new()
         .name("heimdall-engine".into())
         .spawn(move || {
@@ -7617,7 +7691,11 @@ pub fn start(login: Login, mut notify: impl FnMut(Event) + Send + 'static) -> Ha
             let mic = OptionalMic {
                 mic: std::cell::RefCell::new(mic),
                 packets: packets_tx,
+                voice: voice_tx,
             };
+            if let Some(m) = &*mic.mic.borrow() {
+                mic.hear(m);
+            }
             let mut speaker = OptionalSpeakers(speaker.take());
             runtime.block_on(run(
                 login,
@@ -7677,6 +7755,18 @@ impl Speaker for OptionalSpeakers {
 struct OptionalMic {
     mic: std::cell::RefCell<Option<crate::audio::Capture>>,
     packets: UnboundedSender<Vec<u8>>,
+    /// Where VOX tells the engine you started or stopped speaking.
+    voice: UnboundedSender<Command>,
+}
+
+impl OptionalMic {
+    /// VOX tells the engine, through its commands.
+    fn hear(&self, mic: &crate::audio::Capture) {
+        let voice = self.voice.clone();
+        mic.on_voice(move |speaking| {
+            let _ = voice.send(Command::VoiceHeard(speaking));
+        });
+    }
 }
 
 impl Mic for OptionalMic {
@@ -7691,6 +7781,7 @@ impl Mic for OptionalMic {
         let mic = crate::audio::Capture::start(self.packets.clone())
             .map_err(|e| sentence(&format!("{e:#}")).to_string())?;
         let name = mic.device_name.clone();
+        self.hear(&mic);
         *self.mic.borrow_mut() = Some(mic);
         Ok(name)
     }

@@ -140,7 +140,7 @@ pub(super) fn capture(
             let waiting = mic.samples_len().max(0) as usize;
             if waiting > 0 {
                 pcm.resize(waiting, 0);
-                if mic.capture_samples(&mut pcm[..]).is_ok() && gate.is_open() {
+                if mic.capture_samples(&mut pcm[..]).is_ok() && gate.wanted() {
                     let mono = pcm.iter().map(|&s| f32::from(s) / 32768.0).collect();
                     let _ = chunks.send(Chunk::Samples(mono));
                 }

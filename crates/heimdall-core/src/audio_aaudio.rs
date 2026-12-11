@@ -274,7 +274,7 @@ pub(super) fn capture(
     let worker = spawn("aaudio-capture", move |stop| {
         let mut stream: Option<AudioStream> = None;
         while !stop.load(Ordering::Relaxed) {
-            let open = gate.is_open();
+            let open = gate.wanted();
             if open && stream.is_none() {
                 if let Some(app) = app() {
                     app.input_active(true);
@@ -290,7 +290,7 @@ pub(super) fn capture(
                             app.input_active(false);
                         }
                         // Not again until the next turn.
-                        while gate.is_open() && !stop.load(Ordering::Relaxed) {
+                        while gate.wanted() && !stop.load(Ordering::Relaxed) {
                             std::thread::sleep(TICK);
                         }
                     }
@@ -328,7 +328,7 @@ fn open_input(
             // SAFETY: AAudio hands `frames` mono float samples, valid for
             // this call.
             let pcm = unsafe { std::slice::from_raw_parts(data.cast::<f32>(), frames as usize) };
-            if gate.is_open() {
+            if gate.wanted() {
                 let _ = chunks.send(Chunk::Samples(pcm.to_vec()));
             }
             AudioCallbackResult::Continue

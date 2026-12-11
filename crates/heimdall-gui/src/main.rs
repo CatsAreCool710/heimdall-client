@@ -138,6 +138,7 @@ const ID_ADMIN_TURN: i32 = 1095;
 const ID_ADMIN_ADMINS: i32 = 1096;
 const ID_PHONE_LOGIN: i32 = 1097;
 const ID_CH_QUALITY: i32 = 1098;
+const ID_VOX: i32 = 1099;
 
 /// How often the computer is asked how long it has been idle.
 const IDLE_CHECK_MS: i32 = 15_000;
@@ -177,7 +178,7 @@ const QUIT_ARGUMENT: &str = "--quit";
 const KEYS_HELP: &str = "Ctrl+T starts talking, and Ctrl+T again stops, from anywhere in the window.\n\
 Ctrl+E selects Echo, the test contact that plays back what you say.\n\
 Ctrl+N makes a new channel, public or invite-only. Ctrl+Shift+A adds an existing channel. Ctrl+K adds a contact. Ctrl+Shift+I invites a contact to the selected channel. Ctrl+Shift+J shows contact requests and invitations waiting.\n\
-Ctrl+D removes the selected conversation. Ctrl+W says who is online in the selected channel. Ctrl+Shift+W lists who can hear the selected conversation, from its encryption, and whether each is verified. Ctrl+Shift+U mutes or unmutes its messages and nudges, and Conversations, Mute voice its voices; Ctrl+Shift+T pins it to the top of the list. Conversations, Conversation settings also sets how loud it plays, whether its messages are read out, and its pin and volume on this computer only. Ctrl+Shift+D deafens you: nobody's voice plays until you press it again. The Applications key or Shift+F10 on the conversation list opens its menu. Channels and contacts are on two tabs; Ctrl+Tab and Ctrl+Shift+Tab move between them, and the selected row of the tab shown is the one you talk to.\n\
+Ctrl+D removes the selected conversation. Ctrl+W says who is online in the selected channel. Ctrl+Shift+W lists who can hear the selected conversation, from its encryption, and whether each is verified. Ctrl+Shift+U mutes or unmutes its messages and nudges, and Conversations, Mute voice its voices; Ctrl+Shift+T pins it to the top of the list. Conversations, Conversation settings also sets how loud it plays, whether its messages are read out, and its pin and volume on this computer only. Ctrl+Shift+D deafens you: nobody's voice plays until you press it again. Ctrl+Shift+H turns hands-free on or off: your turn starts when you speak and ends once you stop. The Applications key or Shift+F10 on the conversation list opens its menu. Channels and contacts are on two tabs; Ctrl+Tab and Ctrl+Shift+Tab move between them, and the selected row of the tab shown is the one you talk to.\n\
 Ctrl+Shift+V shows the safety words to compare with the selected contact, to verify them.\n\
 Ctrl+M writes a message to the selected conversation. Ctrl+G nudges the selected contact, or the selected channel for its admins.\n\
 Ctrl+P plays the missed turns of the selected conversation; Ctrl+Shift+P plays the last one again; Ctrl+Shift+X stops playing. Ctrl+Shift+R reads the newest unread message.\n\
@@ -1548,6 +1549,11 @@ impl App {
                 }
                 self.show_state();
             }
+            Event::Vox(on) => {
+                if let Some(bar) = self.w.frame.get_menu_bar() {
+                    bar.check_item(ID_VOX, on);
+                }
+            }
             Event::Sort { account, here } => {
                 self.sort = account;
                 self.sort_here = here;
@@ -2770,6 +2776,7 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
             let deafened = app.borrow().deafened;
             app.borrow().send(Command::SetDeafened(!deafened));
         }
+        ID_VOX => settings::set_vox(app, !heimdall_core::audio_settings::get().vox),
         ID_PIN => {
             let selected = app.borrow().selected().cloned();
             let Some(item) = selected else {
@@ -4009,6 +4016,11 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
             "&Deafen: hear nobody\tCtrl+Shift+D",
             "No voices play, from anyone, until you turn it off; turns are still said",
         )
+        .append_check_item(
+            ID_VOX,
+            "&Hands-free: talk when I speak\tCtrl+Shift+H",
+            "VOX: your turn starts when you speak and ends once you stop",
+        )
         .append_separator()
         .append_item(
             ID_MESSAGE,
@@ -4327,6 +4339,7 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
         bar.check_item(ID_MUTE_VOICE, voice_muted);
         bar.check_item(ID_PIN, pinned);
         bar.check_item(ID_DEAFEN, deafened);
+        bar.check_item(ID_VOX, heimdall_core::audio_settings::get().vox);
         bar.check_item(ID_REPLY_MODE, reply_mode);
     }
     check_status(frame, status);

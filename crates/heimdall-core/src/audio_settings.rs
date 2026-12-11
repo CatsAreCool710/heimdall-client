@@ -211,6 +211,81 @@ pub fn quality_words(quality: Quality) -> &'static str {
     }
 }
 
+/// How sure VOX must be that it hears speech before it talks for you.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoxSensitivity {
+    /// Only clear speech: for a noisy room.
+    Low,
+    #[default]
+    Medium,
+    /// Quieter speech too: for a quiet room or a soft voice.
+    High,
+}
+
+impl VoxSensitivity {
+    pub const ALL: [VoxSensitivity; 3] = [
+        VoxSensitivity::Low,
+        VoxSensitivity::Medium,
+        VoxSensitivity::High,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            VoxSensitivity::Low => "low",
+            VoxSensitivity::Medium => "medium",
+            VoxSensitivity::High => "high",
+        }
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            VoxSensitivity::Low => "Low: only clear speech, for a noisy room",
+            VoxSensitivity::Medium => "Medium",
+            VoxSensitivity::High => "High: quieter speech too, for a quiet room",
+        }
+    }
+
+    pub fn named(word: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|s| s.name().eq_ignore_ascii_case(word.trim()))
+    }
+
+    /// How likely speech must be, by RNNoise's reckoning, for VOX to
+    /// count it.
+    pub fn speech(self) -> f32 {
+        match self {
+            VoxSensitivity::Low => 0.9,
+            VoxSensitivity::Medium => 0.75,
+            VoxSensitivity::High => 0.5,
+        }
+    }
+}
+
+/// How long VOX waits after you stop speaking before your turn ends, in
+/// ms.
+pub const VOX_HANGS: [u16; 5] = [500, 1000, 1500, 2000, 3000];
+
+fn default_vox_hang() -> u16 {
+    1000
+}
+
+fn is_default_vox_hang(v: &u16) -> bool {
+    *v == 1000
+}
+
+/// How a VOX wait reads.
+pub fn vox_hang_words(ms: u16) -> String {
+    format!("{} seconds", f32::from(ms) / 1000.0)
+}
+
+/// Whether VOX listens for you to speak: read by the microphone as it
+/// runs, so it is quick.
+pub fn vox_on() -> bool {
+    CURRENT.read().vox
+}
+
 /// Whether anything plays while you talk.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -345,6 +420,19 @@ pub struct AudioSettings {
         skip_serializing_if = "is_default_replay_speed"
     )]
     pub replay_speed: u16,
+    /// Hands-free: a turn starts when you speak and ends once you stop.
+    /// While on, the microphone listens on this computer all the time;
+    /// nothing is sent until you speak.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub vox: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub vox_sensitivity: VoxSensitivity,
+    /// How long VOX waits after you stop, in ms, one of [`VOX_HANGS`].
+    #[serde(
+        default = "default_vox_hang",
+        skip_serializing_if = "is_default_vox_hang"
+    )]
+    pub vox_hang_ms: u16,
     /// Half duplex cuts off every voice and sound while you talk.
     #[serde(default, skip_serializing_if = "is_default")]
     pub duplex: Duplex,
@@ -399,6 +487,9 @@ impl Default for AudioSettings {
             while_talking: WhileTalking::default(),
             duplex: Duplex::default(),
             replay_speed: 100,
+            vox: false,
+            vox_sensitivity: VoxSensitivity::default(),
+            vox_hang_ms: 1000,
             sounds_off: BTreeSet::new(),
             sounds_volume: DEFAULT_SOUNDS_VOLUME,
             volumes: BTreeMap::new(),

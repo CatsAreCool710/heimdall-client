@@ -2161,6 +2161,7 @@ pub(crate) fn on_event(
         }
         Event::ContactRequests { waiting } => state.lock().contact_requests = waiting,
         Event::Deafened(on) => state.lock().deafened = on,
+        Event::Vox(_) => {}
         Event::Sort { account, here } => {
             let mut s = state.lock();
             s.sort = account;

@@ -530,7 +530,7 @@ Channel admins: channel limit SECONDS, kick NAME, ban NAME, unban NAME, admin NA
 Invitations: server invite create makes a code that lets one person sign up, even when sign-ups are closed; admins may add how many people and how many days, as in server invite create 5 30. server invite list lists those waiting; server invite revoke ID withdraws one. Members may make them only if the server allows it.
 Server: server motd says the server's message of the day again; it is said by itself when you log in only if it changed.
 Server admins: server shows sign-ups and accounts. server signups closed, approval or open. server approve NAME, reject NAME, disable NAME, enable NAME. server announce TEXT tells everyone. server motd TEXT sets the message of the day; server motd off clears it. server restart 5m REASON restarts the server in five minutes, telling everyone now and as it comes closer; the reason is optional. server restart off calls it off. Restarts, sign-ups and the next three are for the server's owners: server turn 90s sets the longest turn anywhere on the server. server make-admin NAME and server remove-admin NAME choose its admins.
-Audio: audio says the microphone and speakers in use, and whether you are deafened. audio devices lists them, numbered; audio microphone N and audio speakers N choose one, or default. audio deafen stops every voice playing, and again starts them; audio deafen on or off for one way. It holds for every Heimdall app on this computer.
+Audio: audio says the microphone and speakers in use, and whether you are deafened. audio devices lists them, numbered; audio microphone N and audio speakers N choose one, or default. audio deafen stops every voice playing, and again starts them; audio deafen on or off for one way. audio vox turns hands-free on or off: your turn starts when you speak and ends once you stop. They hold for every Heimdall app on this computer.
 Settings: settings list shows every setting, its value and what it does. settings get NAME; settings set NAME VALUE, as in settings set display-name Sam Jones or settings set say-listeners off.
 Sounds: sounds show lists each sound, numbered, on or off; sounds play N plays one, sounds off N and sounds on N turn it off and on, sounds set N FILE gives it your own file, sounds reset N the built-in one. sounds volume PERCENT sets how loud sounds play, 0 to 100, 50 at first. sounds lists the sound packs. sounds NAME uses one; sounds built-in goes back to the built-in sounds. sounds new NAME makes a pack from the built-in sounds, to change. sounds play plays them all.
   settings report FILE saves a diagnostic report to that file, to attach to a bug report: the version, this computer's settings and the last two log files. Nothing is sent anywhere.
@@ -1647,8 +1647,14 @@ pub fn audio(arg: &str, deafened: bool) -> Result<Command, String> {
             _ => Err("Type audio deafen, or audio deafen on or off.".into()),
         },
         "undeafen" => Ok(Command::SetDeafened(false)),
+        "vox" | "hands-free" | "handsfree" => match rest.trim().to_lowercase().as_str() {
+            "" => Ok(Command::SetVox(!crate::audio_settings::get().vox)),
+            "on" => Ok(Command::SetVox(true)),
+            "off" => Ok(Command::SetVox(false)),
+            _ => Err("Type audio vox, or audio vox on or off.".into()),
+        },
         _ => Err(
-            "Type audio, audio devices, audio microphone N, audio speakers N or audio deafen."
+            "Type audio, audio devices, audio microphone N, audio speakers N, audio deafen or audio vox."
                 .into(),
         ),
     }
@@ -1735,6 +1741,8 @@ mod tests {
         assert_eq!(audio("deafen", false), Ok(Command::SetDeafened(true)));
         assert_eq!(audio("deafen", true), Ok(Command::SetDeafened(false)));
         assert_eq!(audio("deafen off", false), Ok(Command::SetDeafened(false)));
+        assert_eq!(audio("vox on", false), Ok(Command::SetVox(true)));
+        assert_eq!(audio("hands-free off", false), Ok(Command::SetVox(false)));
         assert!(audio("microphone", false).is_err());
         assert!(audio("loud", false).is_err());
     }
