@@ -2,7 +2,7 @@
 //! The rest (the server's domain, addresses, storage, limits) is set in
 //! its config file, on the server itself.
 
-use heimdall_proto::{ServerSettings, SettingsChange, SignupMode};
+use heimdall_proto::{ChannelMakers, ServerSettings, SettingsChange, SignupMode};
 use wxdragon::prelude::*;
 
 use crate::account::{button_row, cancel_button, field, finish};
@@ -14,6 +14,16 @@ const SIGNUPS: [(SignupMode, &str); 3] = [
         "By approval: anyone may ask, an admin lets them in",
     ),
     (SignupMode::Open, "Open: anyone may sign up"),
+];
+
+/// Who may make a kind of channel, as the choices read.
+const MAKERS: [(ChannelMakers, &str); 3] = [
+    (ChannelMakers::Everyone, "Everyone"),
+    (
+        ChannelMakers::Staff,
+        "The server's staff: moderators, admins and owners",
+    ),
+    (ChannelMakers::Nobody, "Nobody"),
 ];
 
 /// Longest turn choices, in seconds.
@@ -156,7 +166,7 @@ pub fn ask(parent: &Frame, now: &ServerSettings) -> Option<SettingsChange> {
     let per_member = number(
         &dialog,
         &sizer,
-        "Invitations waiting per member, at &most",
+        "&Invitations waiting per member, at most",
         now.invites.per_member,
         0,
         1000,
@@ -169,10 +179,49 @@ pub fn ask(parent: &Frame, now: &ServerSettings) -> Option<SettingsChange> {
         1,
         365,
     );
+    let rules = &now.channels;
+    let makers = |label: &str, now: ChannelMakers| {
+        labelled(&dialog, &sizer, label, |d| {
+            Choice::builder(d)
+                .with_choices(MAKERS.iter().map(|(_, l)| l.to_string()).collect())
+                .with_selection(MAKERS.iter().position(|(m, _)| *m == now).map(|i| i as u32))
+                .build()
+        })
+    };
+    let public = makers("Who may make &public channels", rules.public);
+    let private = makers("Who may make invite-&only channels", rules.private);
+    let per_account = number(
+        &dialog,
+        &sizer,
+        "Most c&hannels one account may make (0 for no limit; staff have none)",
+        rules.per_account,
+        0,
+        heimdall_proto::MOST_CHANNEL_LIMIT,
+    );
+    let per_channel = number(
+        &dialog,
+        &sizer,
+        "Most mem&bers per channel (0 for no limit)",
+        rules.members,
+        0,
+        heimdall_proto::MOST_CHANNEL_LIMIT,
+    );
+    let auto_join = labelled(
+        &dialog,
+        &sizer,
+        "Channels everyone &joins, one a line (optional; each joins once and may leave)",
+        |d| {
+            TextCtrl::builder(d)
+                .with_style(TextCtrlStyle::MultiLine)
+                .with_size(d.from_dip(Size::new(-1, 60)))
+                .build()
+        },
+    );
+    auto_join.set_value(&crate::staff::channel_names_text(&rules.auto_join));
     let row = button_row(&dialog, &sizer);
     let save = Button::builder(&dialog)
         .with_id(ID_OK)
-        .with_label("&Save")
+        .with_label("Save")
         .build();
     row.add(&save, 0, SizerFlag::All, gap / 2);
     save.set_default();
@@ -214,6 +263,18 @@ pub fn ask(parent: &Frame, now: &ServerSettings) -> Option<SettingsChange> {
             invite_days: changed(now.invites.days, spun(&invite_days)),
             invites_per_member: changed(now.invites.per_member, spun(&per_member)),
             announcement_days: changed(now.announcement_days, spun(&announcement_days)),
+            public_channels: MAKERS
+                .get(at(&public))
+                .map(|(m, _)| *m)
+                .filter(|m| *m != rules.public),
+            private_channels: MAKERS
+                .get(at(&private))
+                .map(|(m, _)| *m)
+                .filter(|m| *m != rules.private),
+            channels_per_account: changed(rules.per_account, spun(&per_account)),
+            members_per_channel: changed(rules.members, spun(&per_channel)),
+            auto_join: Some(crate::staff::channel_names(&auto_join.get_value()))
+                .filter(|names| *names != rules.auto_join),
         };
         let next = match now.changed(&change) {
             Ok(next) => next,

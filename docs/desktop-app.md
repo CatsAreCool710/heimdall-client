@@ -109,6 +109,8 @@ add a contact named echo to bring it back. A row reads like:
 - `Testers: channel, 4 can hear, 2 online`
 - `Sam Jones (sam@example.org): contact, online, available`
 
+A channel whose staff you are on says your level, as in `Testers:
+channel, you are a moderator, 4 can hear, 2 online`. Rows come
 with `, 2 unread` and `, 1 missed` added for messages not read out and
 voice turns not heard. "Can hear" counts everyone with a device in the
 conversation's encrypted group, online or not; see
@@ -120,7 +122,7 @@ with it.
 
 The Applications key, Shift+F10 or a right-click opens the selected
 conversation's menu: Talk, Write a message, Play missed turns, Who can
-hear, Mute or Unmute, Mute or Unmute voice, Pin to the top or Unpin, Conversation settings, Verify (a contact) and Remove.
+hear, Mute or Unmute, Mute or Unmute voice, Pin to the top or Unpin, Conversation settings, Verify (a contact), Report (to the server's moderators: a contact, or someone in a channel) and Remove.
 A right-click acts on the row that is selected, so select the row first.
 
 ### Talking
@@ -218,9 +220,16 @@ is at the top and the list opens at the newest. Lines read like:
 
 The item's menu has Play and Stop playing and Mark heard or unheard (a
 voice turn), Reply and Copy text (a message), Reply in text (a voice
-turn), Go to the original (a reply), React, Reply by talking, Delete from this
-computer, Delete for everyone (your own items, or any item for a
-channel's admins) and Clear this conversation's history.
+turn), Go to the original (a reply), React, Reply by talking, Report
+(someone else's items), Delete from this computer, Delete for everyone
+(your own items, or any item for a channel's staff) and Clear this
+conversation's history.
+
+Report asks why, and tells the server's moderators about whoever sent the
+item, with its line (as the list shows it) copied in as plain text. The
+copy is not the signed message, so it proves nothing outside the server;
+the moderators see it as what you copied. "Reported." says the server
+has it.
 
 React offers common emoji, each with what it means, and Find another
 emoji, which finds one by name, as in [writing messages](#messages-and-nudges); one you already gave says so, and choosing
@@ -231,7 +240,7 @@ learn who reacted to what.
 
 Deleting for everyone sends a signed note. Other devices delete their
 copy only if the note comes from the item's sender or one of the
-channel's admins, never on the server's word alone.
+channel's staff, never on the server's word alone.
 
 ### Replies
 
@@ -356,27 +365,38 @@ These act on the selected channel.
 
 | Item | Shortcut | What it does |
 |------|----------|--------------|
-| Channel info | Ctrl+I | Says its admins, rules, welcome message and bans. |
+| Channel info | Ctrl+I | Says its staff (owners, admins and moderators), rules, welcome message and bans, and the most history the server lets channels keep. |
 | Invite someone... | Ctrl+Shift+I | Invites a contact, or `name@server`. They choose whether to join. |
 | Copy invite link | | Copies a link to the channel, to share. Pasting it in Add channel joins it. |
+| Report someone... | | Asks who and why, and tells the server's moderators. |
+| Channel settings... | | Only for the channel's staff: see below. |
 
-A channel's admins also get:
+A channel's staff are its owners, admins and moderators. Each level may
+do what the levels below it may, and nobody acts on someone above them.
+Channel settings shows what your level allows and nothing else: a line
+saying what you may do, a read-only summary of the channel (staff,
+rules, bans, welcome message, how long its history is kept and the most
+the server allows), the staff list with each one's level, and buttons:
 
-| Item | What it does |
-|------|--------------|
-| Longest turn... | How long a turn may last, in seconds; 0 uses the server's limit. |
-| Kick someone... | Puts someone out; they can come back. |
-| Ban someone... | Puts someone out and keeps them out. In an invite-only channel this moves it to a new key, so old links stop working. |
-| Unban someone... | Lets someone back in. |
-| Make someone an admin... | |
-| Remove an admin... | |
-| How long history is kept... | How long the server keeps the channel's messages and voice. |
-| Voice quality... | The lowest and highest quality members send voice at in the channel, or any. Members' apps keep to it. |
-| Welcome message... | What people joining are told. It is sealed for members. |
-| Make invite-only... or Make public... | Changes who can join. Members move to a new key either way. |
+| Button | Who | What it does |
+|--------|-----|--------------|
+| Kick someone... | Moderators | Puts someone out; they can come back. |
+| Ban someone... | Admins | Puts someone out and keeps them out. In an invite-only channel this moves it to a new key, so old links stop working. |
+| Unban someone... | Admins | Lets someone back in. |
+| Longest turn... | Admins | How long a turn may last, in seconds; 0 uses the server's limit. |
+| History kept... | Admins | How long the server keeps the channel's messages and voice. |
+| Voice quality... | Admins | The lowest and highest quality members send voice at in the channel, or any. Members' apps keep to it. |
+| Welcome message... | Admins | What people joining are told. It is sealed for members. |
+| Add to staff... | Admins | Asks who, then their level. Admins add moderators; owners add anyone. |
+| Change level... | Admins | For the person selected in the staff list: admins change moderators only. |
+| Remove from staff... | Admins | Takes the selected person off the staff, after asking; they stay a member. |
+| Make invite-only... or Make public... | Owners | Changes who can join. Members move to a new key either way. |
+| Close channel... | Owners | Closes it for everyone, after asking: its history and settings are deleted on the server, and this cannot be undone. |
 
-Admins act under their own account's keys. There is no channel password,
-and an admin who is taken off can do nothing more.
+Moderators also delete anyone's message for everyone from the history
+list. The staff list follows changes as they come. Staff act under their
+own account's keys. There is no channel password, someone taken off the
+staff can do nothing more, and a channel always keeps an owner.
 
 ### Status
 
@@ -402,25 +422,28 @@ invisible, and your status as you set it stays as it is.
 
 ### Admin
 
-Only the server's admins have this menu. It comes in groups: the
-server's accounts, what everyone is told, and the server itself, which
-only its owners see.
+Only the server's staff have this menu: its moderators, admins and
+owners. Each role sees what it may do, and what the roles below it may.
 
-| Item | What it does |
-|------|--------------|
-| Sign-up requests... | Approve or turn away people asking for an account. |
-| Bot requests... | Lists accounts asking to be marked as bots, with what each says it does and who runs it; approve one, or turn it down. |
-| Accounts... | Disable or enable accounts, or take a bot's mark off. An owner's account is not disabled from here. |
-| Invite someone to this server... | Makes an invitation link that lets someone sign up, even when sign-ups are closed. The link and the code are shown once, each in a read-only box with a Copy button; the invitations still waiting are listed below, to withdraw one. |
-| Send an announcement... | A message to everyone on the server. |
-| Message of the day... | A message everyone sees when they next log in, and again only when it changes. |
-| Server settings... | Owners only. One dialog: the server's name, shown when people log in and in the title bar; who may sign up (closed, by approval or open); the longest turn anywhere on the server, from 15 seconds to 10 minutes (channels may set shorter); how long the server keeps text and voice, and how much per conversation; whether every member may invite people, how long invitations last and how many each member may have waiting; and how long announcements wait for those away. Keeping less history asks first, as older history is then deleted for everyone. The rest, such as the server's domain, addresses and storage, is set in its configuration file. |
-| Admins... | Owners only. Make an account an admin, or take its admin rights. Owners stay admins. |
-| Plan a restart... | Owners only. Restarts the server later: asks how long (5m, 1h30m, 90s) and, optionally, why. Everyone hears it now, ten minutes, one minute and ten seconds before. Type off to call off a planned restart. |
-| Open the admin page | The admin page, in the browser. |
+| Item | Who | What it does |
+|------|-----|--------------|
+| Reports... | Moderators | What people told the moderators, oldest first, each with who reported whom, where, when, why, and what they quoted. Quoted words are what the reporter copied, not proof of what was said. Dismiss deletes a report once it is dealt with. New reports are said as they come. |
+| Channels... | Moderators | The server's channels: each one's name (invite-only ones have none the server knows), owners, members, who is in it now and who is kept out. Close channel closes one for everyone, after asking, deleting its history and settings; Keep someone out puts an account out of it and keeps it out; Let someone back in undoes that. |
+| Sign-up requests... | Admins | Approve or turn away people asking for an account. |
+| Bot requests... | Admins | Lists accounts asking to be marked as bots, with what each says it does and who runs it; approve one, or turn it down. |
+| Accounts... | Admins | Disable or enable accounts, or take a bot's mark off. An owner's account is not disabled from here. |
+| Invite someone to this server... | Admins | Makes an invitation link that lets someone sign up, even when sign-ups are closed. The link and the code are shown once, each in a read-only box with a Copy button; the invitations still waiting are listed below, to withdraw one. |
+| Blocked channel names... | Admins | Public channel names nobody may make: Add blocks one, Remove allows it again. A channel that has one already stays until it is closed. |
+| Send an announcement... | Admins | A message to everyone on the server. |
+| Message of the day... | Admins | A message everyone sees when they next log in, and again only when it changes. |
+| Server settings... | Owners | One dialog: the server's name, shown when people log in and in the title bar; who may sign up (closed, by approval or open); the longest turn anywhere on the server, from 15 seconds to 10 minutes (channels may set shorter); how long the server keeps text and voice, and how much per conversation; whether every member may invite people, how long invitations last and how many each member may have waiting; how long announcements wait for those away; and the channel rules: who may make public channels and who may make invite-only ones (everyone, the server's staff, or nobody), the most channels one account may make and the most members a channel may have (0 for no limit), and the public channels everyone joins, one a line. That last list is optional and empty at first; each person joins each once, and one they leave stays left. Keeping less history asks first, as older history is then deleted for everyone. The rest, such as the server's domain, addresses and storage, is set in its configuration file. |
+| Staff... | Owners | Choose an account, then its role: moderator, admin, or none. Owners are made on the server itself, and are not listed. |
+| Plan a restart... | Owners | Restarts the server later: asks how long (5m, 1h30m, 90s) and, optionally, why. Everyone hears it now, ten minutes, one minute and ten seconds before. Type off to call off a planned restart. |
+| Open the admin page | Moderators | The admin page, in the browser. |
 
-Admins manage accounts, never content: nothing here reads or hears a
-conversation.
+The server's staff manage accounts and channels, never content: nothing
+here reads or hears a conversation, and the server's staff never act as
+a channel's staff.
 
 ### Help
 

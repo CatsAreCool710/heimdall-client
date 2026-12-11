@@ -37,14 +37,15 @@ mod scripting;
 mod server_settings;
 mod settings;
 mod speech;
+mod staff;
 mod talk_key;
 #[cfg(any(windows, target_os = "linux"))]
 mod tray;
 
-use heimdall_proto::moderation::{QualityRange, VoiceQuality};
+use heimdall_proto::moderation::{Level, QualityRange, VoiceQuality};
 use heimdall_proto::{
     AccountInfo, AdminRequest, Availability, ChannelInfo, ClientMessage, ContactInfo, PendingBot,
-    PendingSignup, Retention, Status, Target, is_echo,
+    PendingSignup, Retention, ServerRole, Status, Target, is_echo,
 };
 use scripting::ControlChange;
 use speech::Speech;
@@ -84,8 +85,6 @@ const ID_CH_LIMIT: i32 = 1033;
 const ID_CH_KICK: i32 = 1034;
 const ID_CH_BAN: i32 = 1035;
 const ID_CH_UNBAN: i32 = 1036;
-const ID_CH_ADMIN: i32 = 1037;
-const ID_CH_UNADMIN: i32 = 1038;
 const ID_TALK_KEY: i32 = 1040;
 const ID_MESSAGE: i32 = 1042;
 const ID_NUDGE: i32 = 1043;
@@ -141,6 +140,13 @@ const ID_ADMIN_ADMINS: i32 = 1096;
 const ID_PHONE_LOGIN: i32 = 1097;
 const ID_CH_QUALITY: i32 = 1098;
 const ID_VOX: i32 = 1099;
+const ID_CH_SETTINGS: i32 = 1100;
+const ID_CH_CLOSE: i32 = 1101;
+const ID_REPORT_PERSON: i32 = 1102;
+const ID_H_REPORT: i32 = 1103;
+const ID_ADMIN_REPORTS: i32 = 1104;
+const ID_ADMIN_CHANNELS: i32 = 1105;
+const ID_ADMIN_BLOCKED: i32 = 1106;
 
 /// How often the computer is asked how long it has been idle.
 const IDLE_CHECK_MS: i32 = 15_000;
@@ -330,7 +336,7 @@ pub(crate) struct TraySettings {
 const CHANNELS: usize = 0;
 const CONTACTS: usize = 1;
 
-/// What admins see of the server.
+/// What the server's staff see of it, as far as their role lets them.
 #[derive(Default)]
 struct AdminView {
     pending: Vec<PendingSignup>,
@@ -338,6 +344,10 @@ struct AdminView {
     bots: Vec<PendingBot>,
     /// The server's settings, once they have come.
     settings: Option<heimdall_proto::ServerSettings>,
+    /// Reports waiting for a moderator, oldest first.
+    reports: Vec<heimdall_proto::Report>,
+    /// Public channel names nobody may make.
+    blocked_names: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -408,14 +418,23 @@ struct App {
     admin: Option<AdminView>,
     /// The server's name as its owners set it, if they did.
     server_name: Option<String>,
-    /// One of the server's owners: the Admin menu's Server items.
-    owner: bool,
+    /// This account's place on the server's staff: the Admin menu offers
+    /// what it may do.
+    role: Option<ServerRole>,
     /// A login link for a phone was asked for from the File menu.
     phone_login_asked: bool,
-    /// The Channel menu has its admin commands.
-    channel_admin: bool,
-    /// The selected channel is invite-only: its admins can make it public.
-    channel_private: bool,
+    /// This account's level on the selected channel's staff: the Channel
+    /// menu offers Channel settings.
+    channel_level: Option<Level>,
+    /// The staff tools' dialogs, while open.
+    channel_view: Option<staff::ChannelView>,
+    reports_view: Option<staff::ToolView>,
+    channels_view: Option<staff::ToolView>,
+    blocked_view: Option<staff::ToolView>,
+    /// Reports already told of.
+    reports_seen: std::collections::HashSet<i64>,
+    /// The server's channels, as staff last listed them.
+    server_channels: Vec<heimdall_proto::ServerChannel>,
     /// Invitations to channels waiting for an answer.
     invitations: Vec<InvitationInfo>,
     /// No voices play on this computer.
@@ -550,17 +569,14 @@ impl App {
 
     /// Builds the menu bar for what this account may do now.
     fn refresh_menus(&mut self) {
-        self.channel_admin = self.selected_channel_admin();
-        self.channel_private = self.selected_channel_private();
+        self.channel_level = self.selected_channel_level();
         build_menus(
             &self.w.frame,
             Menus {
                 speak: self.speech.enabled,
                 reply_mode: self.reply_mode,
-                admin: self.admin.is_some(),
-                owner: self.owner,
-                channel_admin: self.channel_admin,
-                channel_private: self.channel_private,
+                role: self.role,
+                channel_level: self.channel_level,
                 muted: self.selected_muted(),
                 voice_muted: self.selected_voice_muted(),
                 pinned: self.selected_pinned(),
@@ -597,20 +613,40 @@ impl App {
         }
     }
 
-    fn selected_channel_admin(&self) -> bool {
-        self.logged_in() && matches!(self.selected(), Some(Item::Channel(c)) if c.admin)
+    /// The server says this account's place on its staff: the Admin menu
+    /// offers what it may do now.
+    fn role_changed(&mut self, role: Option<ServerRole>) {
+        if role == self.role {
+            return;
+        }
+        if role.is_some() != self.admin.is_some() {
+            self.admin = role.map(|_| AdminView::default());
+        }
+        self.role = role;
+        self.refresh_menus();
+        if role.is_some() {
+            self.send_msg(ClientMessage::Admin(AdminRequest::State));
+        }
     }
 
-    fn selected_channel_private(&self) -> bool {
-        self.logged_in() && matches!(self.selected(), Some(Item::Channel(c)) if c.private)
+    /// This account is on the staff of the channel whose history is shown:
+    /// it may delete anyone's message there for everyone.
+    fn history_staff(&self) -> bool {
+        matches!(&self.history_of, Some(Target::Channel(name))
+            if self.items[CHANNELS].iter().any(|i| matches!(i, Item::Channel(c) if &c.name == name && c.level.is_some())))
+    }
+
+    fn selected_channel_level(&self) -> Option<Level> {
+        match self.selected() {
+            Some(Item::Channel(c)) if self.logged_in() => c.level,
+            _ => None,
+        }
     }
 
     /// The selection moved, or the lists changed: the Channel menu offers
     /// admin commands only for a channel this device administers.
     fn selection_changed(&mut self) {
-        if self.selected_channel_admin() != self.channel_admin
-            || self.selected_channel_private() != self.channel_private
-        {
+        if self.selected_channel_level() != self.channel_level {
             self.refresh_menus();
         }
         if let Some(bar) = self.w.frame.get_menu_bar() {
@@ -1326,21 +1362,14 @@ impl App {
             // nothing is set up anew and the focus stays where it is. The
             // engine has said "Reconnected."
             Event::Connected {
-                admin,
-                owner,
+                role,
                 web,
                 resumed: true,
                 ..
             } => {
                 self.reconnecting = false;
                 self.web = web;
-                if admin != self.admin.is_some() || owner != self.owner {
-                    if admin != self.admin.is_some() {
-                        self.admin = admin.then(AdminView::default);
-                    }
-                    self.owner = owner;
-                    self.refresh_menus();
-                }
+                self.role_changed(role);
                 self.w.frame.set_title(&self.title());
                 self.show_state();
             }
@@ -1361,12 +1390,12 @@ impl App {
             Event::Connected {
                 address,
                 server,
-                admin,
-                owner,
+                role,
                 web,
                 ..
             } => {
-                self.owner = owner;
+                self.role = role;
+                self.reports_seen.clear();
                 self.reconnecting = false;
                 self.address = address;
                 self.server_url = server;
@@ -1384,7 +1413,7 @@ impl App {
                     self.config.write_string("connected_address", &self.address);
                     self.config.flush(false);
                 }
-                self.admin = admin.then(AdminView::default);
+                self.admin = role.map(|_| AdminView::default());
                 self.status = Status::default();
                 self.refresh_menus();
                 self.w.frame.set_title(&self.title());
@@ -1400,8 +1429,8 @@ impl App {
                     );
                     self.say(&text);
                 }
-                if admin {
-                    self.say("You are an admin of this server: see the Admin menu.");
+                if let Some(role) = role {
+                    self.say(staff_greeting(role));
                 }
                 if let Some(link) = self.pending_link.take() {
                     self.send(Command::JoinLink(link));
@@ -1443,14 +1472,25 @@ impl App {
                 accounts,
                 bots,
                 settings,
+                reports,
+                blocked_names,
             } => {
                 self.admin = Some(AdminView {
                     pending,
                     accounts,
                     bots,
                     settings: Some(settings),
+                    reports,
+                    blocked_names,
                 });
+                self.admin_changed();
             }
+            Event::ServerChannels(channels) => self.server_channels_came(channels),
+            Event::ChannelStaff {
+                channel,
+                staff,
+                summary,
+            } => self.channel_staff_came(channel, staff, summary),
             Event::ServerName(name) => {
                 self.server_name = name;
                 if self.logged_in() && !self.reconnecting {
@@ -1461,15 +1501,8 @@ impl App {
                 self.set_lists(channels, contacts);
                 self.selection_changed();
             }
-            Event::AdminChanged { admin, owner } => {
-                if admin != self.admin.is_some() || owner != self.owner {
-                    if admin != self.admin.is_some() {
-                        self.admin = admin.then(AdminView::default);
-                    }
-                    self.owner = owner;
-                    self.refresh_menus();
-                }
-            }
+            // The engine has said what changed.
+            Event::AdminChanged { role } => self.role_changed(role),
             Event::Say(text) => self.say(&text),
             Event::Invitations { waiting, auto_join } => {
                 self.invitations = waiting;
@@ -1643,6 +1676,7 @@ impl App {
         self.talk_scripted = false;
         self.address.clear();
         self.admin = None;
+        self.role = None;
         self.tokens.pending = None;
         self.talking = false;
         self.solo = false;
@@ -2029,8 +2063,19 @@ impl App {
     }
 }
 
+/// What the app says at login to someone on the server's staff.
+fn staff_greeting(role: ServerRole) -> &'static str {
+    match role {
+        ServerRole::Owner => "You own this server: see the Admin menu.",
+        ServerRole::Admin => "You are an admin of this server: see the Admin menu.",
+        ServerRole::Moderator => {
+            "You are a moderator of this server: see the Admin menu for reports and channels."
+        }
+    }
+}
+
 /// Asks for a line of text. Returns `None` if cancelled.
-fn ask_with(parent: &Frame, question: &str, title: &str, value: &str) -> Option<String> {
+fn ask_with(parent: &dyn WxWidget, question: &str, title: &str, value: &str) -> Option<String> {
     let dialog = TextEntryDialog::builder(parent, question, title)
         .with_default_value(value)
         .build();
@@ -2041,7 +2086,7 @@ fn ask_with(parent: &Frame, question: &str, title: &str, value: &str) -> Option<
 }
 
 /// Asks for a line of text. Returns `None` if cancelled or empty.
-fn ask(parent: &Frame, question: &str, title: &str) -> Option<String> {
+fn ask(parent: &dyn WxWidget, question: &str, title: &str) -> Option<String> {
     ask_with(parent, question, title, "").filter(|v| !v.is_empty())
 }
 
@@ -2058,7 +2103,7 @@ fn confirm(parent: &dyn WxWidget, question: &str, title: &str) -> bool {
 
 /// Lets the user pick one of `choices`. Returns its index.
 fn choose(
-    parent: &Frame,
+    parent: &dyn WxWidget,
     question: &str,
     title: &str,
     choices: &[String],
@@ -2199,24 +2244,7 @@ fn admin_action(app: &Shared, id: i32) {
             }
         }
         ID_ADMIN_ACCOUNTS => {
-            let rows: Vec<String> = accounts
-                .iter()
-                .map(|a| {
-                    let mut row = a.name.clone();
-                    if a.owner {
-                        row += ", owner";
-                    } else if a.admin {
-                        row += ", admin";
-                    }
-                    if a.bot {
-                        row += ", bot";
-                    }
-                    if a.disabled {
-                        row += ", disabled";
-                    }
-                    row
-                })
-                .collect();
+            let rows: Vec<String> = accounts.iter().map(staff::account_row).collect();
             let Some(i) = choose(&frame, "Accounts on this server:", "Accounts", &rows, 0) else {
                 return;
             };
@@ -2235,7 +2263,7 @@ fn admin_action(app: &Shared, id: i32) {
             }
             if name.eq_ignore_ascii_case(&me) {
                 app.borrow_mut().say("You cannot disable your own account.");
-            } else if account.owner && !account.disabled {
+            } else if account.role == Some(ServerRole::Owner) && !account.disabled {
                 app.borrow_mut().say(&format!(
                     "{name} owns the server: an owner is disabled only on the server itself."
                 ));
@@ -2257,56 +2285,7 @@ fn admin_action(app: &Shared, id: i32) {
                     .send_msg(ClientMessage::Admin(AdminRequest::Disable { name }));
             }
         }
-        ID_ADMIN_ADMINS => {
-            // Owners stay admins; their ownership is changed on the server.
-            let others: Vec<&AccountInfo> = accounts
-                .iter()
-                .filter(|a| !a.owner && !a.bot && !a.name.eq_ignore_ascii_case(&me))
-                .collect();
-            if others.is_empty() {
-                app.borrow_mut()
-                    .say("There are no other accounts to make admins.");
-                return;
-            }
-            let rows: Vec<String> = others
-                .iter()
-                .map(|a| {
-                    if a.admin {
-                        format!("{}, admin", a.name)
-                    } else {
-                        a.name.clone()
-                    }
-                })
-                .collect();
-            let Some(i) = choose(
-                &frame,
-                "Admins approve sign-ups and manage accounts. Choose an account:",
-                "Admins",
-                &rows,
-                0,
-            ) else {
-                return;
-            };
-            let account = others[i];
-            let name = account.name.clone();
-            let (question, title) = if account.admin {
-                (format!("Take {name}'s admin rights?"), "Remove admin")
-            } else {
-                (
-                    format!(
-                        "Make {name} an admin? They can then approve sign-ups and disable accounts."
-                    ),
-                    "Make admin",
-                )
-            };
-            if confirm(&frame, &question, title) {
-                app.borrow()
-                    .send_msg(ClientMessage::Admin(AdminRequest::SetAdmin {
-                        name,
-                        admin: !account.admin,
-                    }));
-            }
-        }
+        ID_ADMIN_ADMINS => staff::staff_dialog(app, &accounts, &me),
         ID_ADMIN_PAGE => app.borrow_mut().open_web("/admin"),
         _ => {}
     }
@@ -2517,9 +2496,7 @@ fn action(app: &Shared, id: i32) {
             }
             a.send(Command::Solo(target));
         }
-        ID_CH_INFO | ID_CH_LIMIT | ID_CH_KICK | ID_CH_BAN | ID_CH_UNBAN | ID_CH_ADMIN
-        | ID_CH_UNADMIN | ID_CH_KEEP | ID_CH_QUALITY | ID_CH_WELCOME | ID_CH_PRIVATE
-        | ID_CH_PUBLIC => channel_command(app, &frame, id),
+        ID_CH_INFO => channel_command(app, id),
         ID_AVAILABLE => app.borrow().set_availability(Availability::Available),
         ID_AWAY => app.borrow().set_availability(Availability::Away),
         ID_BUSY => app.borrow().set_availability(Availability::Busy),
@@ -2798,9 +2775,8 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
                 app.borrow().send(Command::ClearHistory(None));
             }
         }
-        ID_H_PLAY | ID_H_COPY | ID_H_HEARD | ID_H_REACT | ID_H_DELETE | ID_H_DELETE_ALL => {
-            history_command(app, &frame, id)
-        }
+        ID_H_PLAY | ID_H_COPY | ID_H_HEARD | ID_H_REACT | ID_H_DELETE | ID_H_DELETE_ALL
+        | ID_H_REPORT => history_command(app, &frame, id),
         ID_TALK_KEY => choose_talk_key(app),
         ID_ABOUT => {
             MessageDialog::builder(&frame, &about_text(), "About Heimdall")
@@ -2820,6 +2796,11 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
         }
         ID_ADMIN_SIGNUPS | ID_ADMIN_SETTINGS | ID_ADMIN_ACCOUNTS | ID_ADMIN_BOTS
         | ID_ADMIN_PAGE | ID_ADMIN_ADMINS => admin_action(app, id),
+        ID_ADMIN_REPORTS => staff::reports_dialog(app),
+        ID_ADMIN_CHANNELS => staff::channels_dialog(app),
+        ID_ADMIN_BLOCKED => staff::blocked_dialog(app),
+        ID_CH_SETTINGS => staff::channel_settings_dialog(app),
+        ID_REPORT_PERSON => staff::report_from_selection(app),
         ID_ADMIN_ANNOUNCE => {
             if let Some(text) = ask(
                 &frame,
@@ -2875,13 +2856,21 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
 }
 
 /// A Channel menu command for the selected channel.
-fn channel_command(app: &Shared, frame: &Frame, id: i32) {
+fn channel_command(app: &Shared, id: i32) {
     let selected = app.borrow().selected().cloned();
     let Some(Item::Channel(c)) = selected else {
         app.borrow_mut().say("Select a channel first.");
         return;
     };
-    let channel = c.name;
+    let frame = app.borrow().w.frame;
+    moderate_command(app, &frame, &c.name, id);
+}
+
+/// A channel staff command for `channel`, asking over `parent` for what
+/// it needs: from the Channel menu, or the Channel settings dialog.
+fn moderate_command(app: &Shared, parent: &dyn WxWidget, channel: &str, id: i32) {
+    let channel = channel.to_string();
+    let frame = parent;
     let person = |question: &str, title: &str| ask(frame, question, title);
     let what = match id {
         ID_CH_INFO => Some(Moderate::Show),
@@ -2898,7 +2887,7 @@ fn channel_command(app: &Shared, frame: &Frame, id: i32) {
             }
         }),
         ID_CH_KICK => person(
-            &format!("Who to put out of {channel}? Their name, or name@server."),
+            &format!("Who to put out of {channel}? Their name, or name@server. They can come back."),
             "Kick",
         )
         .map(Moderate::Kick),
@@ -2910,16 +2899,6 @@ fn channel_command(app: &Shared, frame: &Frame, id: i32) {
         ID_CH_UNBAN => {
             person(&format!("Who to let back into {channel}?"), "Unban").map(Moderate::Unban)
         }
-        ID_CH_ADMIN => person(
-            &format!("Who to make an admin of {channel}? Their name, or name@server."),
-            "Make admin",
-        )
-        .map(Moderate::MakeAdmin),
-        ID_CH_UNADMIN => person(
-            &format!("Whose admin rights in {channel} to take?"),
-            "Remove admin",
-        )
-        .map(Moderate::RemoveAdmin),
         ID_CH_KEEP => retention_dialog(frame, &channel).map(Moderate::History),
         ID_CH_QUALITY => quality_dialog(frame, &channel).map(Moderate::Quality),
         ID_CH_WELCOME => ask_with(
@@ -2945,6 +2924,14 @@ fn channel_command(app: &Shared, frame: &Frame, id: i32) {
             "Make public",
         )
         .then_some(Moderate::MakePublic),
+        ID_CH_CLOSE => confirm(
+            frame,
+            &format!(
+                "Close {channel} for everyone? Its history and settings are deleted on the server, and this cannot be undone."
+            ),
+            "Close channel",
+        )
+        .then_some(Moderate::Close),
         _ => None,
     };
     if let Some(what) = what {
@@ -2987,7 +2974,7 @@ fn retention_presets() -> [(&'static str, Retention); 5] {
 
 /// A channel's voice quality rule: any, or the lowest and then the
 /// highest allowed. `None` when cancelled.
-fn quality_dialog(frame: &Frame, name: &str) -> Option<Option<QualityRange>> {
+fn quality_dialog(frame: &dyn WxWidget, name: &str) -> Option<Option<QualityRange>> {
     let words = |q: &VoiceQuality| heimdall_core::audio_settings::quality_words(*q).to_string();
     let mut choices = vec!["Any quality: each member's own choice".to_string()];
     choices.extend(VoiceQuality::ALL.iter().map(words));
@@ -3020,7 +3007,7 @@ fn quality_dialog(frame: &Frame, name: &str) -> Option<Option<QualityRange>> {
     }))
 }
 
-fn retention_dialog(frame: &Frame, name: &str) -> Option<Retention> {
+fn retention_dialog(frame: &dyn WxWidget, name: &str) -> Option<Retention> {
     let presets = retention_presets();
     let choices: Vec<String> = presets.iter().map(|(l, _)| l.to_string()).collect();
     let question = format!(
@@ -3096,6 +3083,7 @@ fn history_command(app: &Shared, frame: &Frame, id: i32) {
                 });
             }
         }
+        ID_H_REPORT => staff::report_item(app, &item, conversation),
         ID_H_DELETE => app.borrow().send(Command::DeleteItem {
             conversation,
             id: item.id,
@@ -3194,6 +3182,17 @@ fn conversation_menu(app: &Shared) {
             "Compare safety words",
         );
     }
+    if !matches!(&item, Item::Contact(c) if is_echo(&c.name)) {
+        menu = menu.append_item(
+            ID_REPORT_PERSON,
+            if matches!(item, Item::Contact(_)) {
+                "Report to the server'&s moderators..."
+            } else {
+                "Report someone to the server'&s moderators..."
+            },
+            "Tell the server's moderators about someone",
+        );
+    }
     menu = menu.append_separator().append_item(
         ID_REMOVE,
         "&Remove...\tCtrl+D",
@@ -3205,9 +3204,9 @@ fn conversation_menu(app: &Shared) {
 
 /// The history list's menu, for the item selected in it.
 fn history_menu(app: &Shared) {
-    let (frame, item, admin) = {
+    let (frame, item, staff) = {
         let a = app.borrow();
-        (a.w.frame, a.selected_history(), a.channel_admin)
+        (a.w.frame, a.selected_history(), a.history_staff())
     };
     let Some(item) = item else {
         return;
@@ -3263,7 +3262,19 @@ fn history_menu(app: &Shared) {
             "&Delete from this computer",
             "Only this computer forgets it",
         );
-    if item.seq > 0 && (item.own || admin) {
+    if !item.own {
+        // P plays a turn; R replies to a message.
+        let label = match item.kind {
+            ItemKind::Voice { .. } => "&Report...",
+            ItemKind::Text { .. } => "Re&port...",
+        };
+        menu = menu.append_item(
+            ID_H_REPORT,
+            label,
+            "Tell the server's moderators about this, with its words copied in",
+        );
+    }
+    if item.seq > 0 && (item.own || staff) {
         menu = menu.append_item(
             ID_H_DELETE_ALL,
             "Delete for &everyone...",
@@ -3792,14 +3803,12 @@ struct Menus<'a> {
     speak: bool,
     /// Talking goes to whoever talked last.
     reply_mode: bool,
-    /// A server admin: the Admin menu.
-    admin: bool,
-    /// One of the server's owners: the Admin menu's Server items.
-    owner: bool,
-    /// The selected channel is one this device administers.
-    channel_admin: bool,
-    /// The selected channel is invite-only.
-    channel_private: bool,
+    /// This account's place on the server's staff: the Admin menu, with
+    /// what that role may do.
+    role: Option<ServerRole>,
+    /// This account's level on the selected channel's staff: Channel
+    /// settings.
+    channel_level: Option<Level>,
     /// The selected conversation is muted.
     muted: bool,
     /// The selected conversation's voices are muted.
@@ -3811,17 +3820,16 @@ struct Menus<'a> {
     status: &'a Status,
 }
 
-/// The menu bar. Admin items are there only for what this account may do:
-/// the Admin menu for server admins, and the Channel menu's admin commands
-/// when the selected channel is one this device administers.
+/// The menu bar. Staff items are there only for what this account may do:
+/// the Admin menu for the server's staff, with what their role allows,
+/// and the Channel menu's Channel settings for the selected channel's
+/// staff.
 fn build_menus(frame: &Frame, menus: Menus<'_>) {
     let Menus {
         speak,
         reply_mode,
-        admin,
-        owner,
-        channel_admin,
-        channel_private,
+        role,
+        channel_level,
         muted,
         voice_muted,
         pinned,
@@ -3939,7 +3947,7 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
     let mut channel = Menu::builder().append_item(
         ID_CH_INFO,
         "Channel &info\tCtrl+I",
-        "Admins, rules and bans of the selected channel",
+        "Staff, rules and bans of the selected channel",
     );
     channel = channel
         .append_item(
@@ -3951,68 +3959,18 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
             ID_CH_LINK,
             "Copy invite &link",
             "Copy a link to the selected channel, to share",
+        )
+        .append_item(
+            ID_REPORT_PERSON,
+            "&Report someone...",
+            "Tell the server's moderators about someone in the selected channel",
         );
-    if channel_admin {
-        channel = channel
-            .append_separator()
-            .append_item(
-                ID_CH_LIMIT,
-                "Longest &turn...",
-                "Admins: how long a turn may last in the selected channel",
-            )
-            .append_item(
-                ID_CH_KICK,
-                "&Kick someone...",
-                "Admins: put someone out of the selected channel; they can come back",
-            )
-            .append_item(
-                ID_CH_BAN,
-                "&Ban someone...",
-                "Admins: put someone out of the selected channel and keep them out",
-            )
-            .append_item(
-                ID_CH_UNBAN,
-                "&Unban someone...",
-                "Admins: let someone back in",
-            )
-            .append_item(
-                ID_CH_ADMIN,
-                "Make someone an &admin...",
-                "Admins: give someone admin rights in the selected channel",
-            )
-            .append_item(
-                ID_CH_UNADMIN,
-                "&Remove an admin...",
-                "Admins: take someone's admin rights in the selected channel",
-            )
-            .append_item(
-                ID_CH_KEEP,
-                "How long &history is kept...",
-                "Admins: how long the server keeps messages and voice",
-            )
-            .append_item(
-                ID_CH_QUALITY,
-                "Voice &quality...",
-                "Admins: the lowest and highest quality members send voice at",
-            )
-            .append_item(
-                ID_CH_WELCOME,
-                "&Welcome message...",
-                "Admins: what people joining are told",
-            );
-        channel = if channel_private {
-            channel.append_item(
-                ID_CH_PUBLIC,
-                "Make &public...",
-                "Admins: anyone can add the channel by its name; the server learns it",
-            )
-        } else {
-            channel.append_item(
-                ID_CH_PRIVATE,
-                "Make in&vite-only...",
-                "Admins: only those invited can join; members move to a new key",
-            )
-        };
+    if channel_level.is_some() {
+        channel = channel.append_separator().append_item(
+            ID_CH_SETTINGS,
+            "Channel &settings...",
+            "Its staff, and what your level lets you do: kick, ban, settings, closing it",
+        );
     }
     let channel = channel.build();
     let lists = Menu::builder()
@@ -4145,57 +4103,77 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
         .append(lists, "&Conversations")
         .append(channel, "Cha&nnel")
         .append(status_menu, "&Status");
-    if admin {
-        // Accounts, then what everyone is told, then (for owners) the
-        // server itself, then the web page.
+    if let Some(role) = role {
+        // Reports and channels for every role; then accounts and what
+        // everyone is told for admins; then the server itself for owners;
+        // then the web page.
         let mut admin_menu = Menu::builder()
             .append_item(
-                ID_ADMIN_SIGNUPS,
-                "Sign-up &requests...",
-                "Approve or turn away people asking for an account",
+                ID_ADMIN_REPORTS,
+                "&Reports...",
+                "What people told the server's moderators, to dismiss once dealt with",
             )
             .append_item(
-                ID_ADMIN_BOTS,
-                "&Bot requests...",
-                "Read what each bot does, and approve it or turn it down",
-            )
-            .append_item(
-                ID_ADMIN_ACCOUNTS,
-                "&Accounts...",
-                "Disable or enable accounts",
-            )
-            .append_item(
-                ID_SERVER_INVITE,
-                "&Invite someone to this server...",
-                "A link that lets someone sign up, even when sign-ups are closed",
-            )
-            .append_separator()
-            .append_item(
-                ID_ADMIN_ANNOUNCE,
-                "Send an a&nnouncement...",
-                "A message to everyone on the server",
-            )
-            .append_item(
-                ID_ADMIN_MOTD,
-                "&Message of the day...",
-                "Shown to everyone when they next log in, and again when it changes",
+                ID_ADMIN_CHANNELS,
+                "&Channels...",
+                "The server's channels: close one, or keep someone out of one",
             );
-        if owner {
+        if role >= ServerRole::Admin {
+            admin_menu = admin_menu
+                .append_separator()
+                .append_item(
+                    ID_ADMIN_SIGNUPS,
+                    "Sign-&up requests...",
+                    "Approve or turn away people asking for an account",
+                )
+                .append_item(
+                    ID_ADMIN_BOTS,
+                    "&Bot requests...",
+                    "Read what each bot does, and approve it or turn it down",
+                )
+                .append_item(
+                    ID_ADMIN_ACCOUNTS,
+                    "&Accounts...",
+                    "Disable or enable accounts",
+                )
+                .append_item(
+                    ID_SERVER_INVITE,
+                    "&Invite someone to this server...",
+                    "A link that lets someone sign up, even when sign-ups are closed",
+                )
+                .append_item(
+                    ID_ADMIN_BLOCKED,
+                    "B&locked channel names...",
+                    "Public channel names nobody may make",
+                )
+                .append_separator()
+                .append_item(
+                    ID_ADMIN_ANNOUNCE,
+                    "Send an a&nnouncement...",
+                    "A message to everyone on the server",
+                )
+                .append_item(
+                    ID_ADMIN_MOTD,
+                    "&Message of the day...",
+                    "Shown to everyone when they next log in, and again when it changes",
+                );
+        }
+        if role == ServerRole::Owner {
             admin_menu = admin_menu
                 .append_separator()
                 .append_item(
                     ID_ADMIN_SETTINGS,
                     "&Server settings...",
-                    "The server's name, who may sign up, the longest turn, history kept, invitations and announcements",
+                    "The server's name, who may sign up, the longest turn, history kept, invitations, announcements and channels",
                 )
                 .append_item(
                     ID_ADMIN_ADMINS,
-                    "A&dmins...",
-                    "Make accounts admins, or take their admin rights",
+                    "S&taff...",
+                    "Make accounts moderators or admins, or take their role",
                 )
                 .append_item(
                     ID_ADMIN_RESTART,
-                    "Plan a res&tart...",
+                    "Plan a r&estart...",
                     "Restart the server later, telling everyone now and as it comes closer",
                 );
         }
@@ -4582,10 +4560,8 @@ fn main() {
             Menus {
                 speak,
                 reply_mode,
-                admin: false,
-                owner: false,
-                channel_admin: false,
-                channel_private: false,
+                role: None,
+                channel_level: None,
                 muted: false,
                 voice_muted: false,
                 pinned: false,
@@ -4848,10 +4824,15 @@ fn main() {
             web: true,
             admin: None,
             server_name: None,
-            owner: false,
+            role: None,
             phone_login_asked: false,
-            channel_admin: false,
-            channel_private: false,
+            channel_level: None,
+            channel_view: None,
+            reports_view: None,
+            channels_view: None,
+            blocked_view: None,
+            reports_seen: std::collections::HashSet::new(),
+            server_channels: Vec::new(),
             invitations: Vec::new(),
             deafened: heimdall_core::audio_settings::get().deafened,
             sort: heimdall_proto::SortOrder::default(),

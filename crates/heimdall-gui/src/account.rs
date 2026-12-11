@@ -1694,7 +1694,11 @@ impl App {
 pub(crate) fn invite_dialog(app: &Shared) {
     let (frame, logged_in, admin) = {
         let a = app.borrow();
-        (a.w.frame, a.logged_in(), a.admin.is_some())
+        (
+            a.w.frame,
+            a.logged_in(),
+            a.role >= Some(heimdall_proto::ServerRole::Admin),
+        )
     };
     if !logged_in {
         app.borrow_mut().say("Log in first.");
