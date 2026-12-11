@@ -12,6 +12,7 @@ if [ -z "${HEIMDALL_SERVER:-}" ]; then
     fi
     (cd "$server" && cargo build --locked -p heimdall-server-bin)
     target=${CARGO_TARGET_DIR:-$server/target}
-    export HEIMDALL_SERVER="$(cd "$target/debug" && pwd)/heimdall-server"
+    HEIMDALL_SERVER="$(cd "$target/debug" && pwd)/heimdall-server"
+    export HEIMDALL_SERVER
 fi
 cargo test --locked --workspace "$@"

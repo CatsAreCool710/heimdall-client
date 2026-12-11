@@ -4,6 +4,8 @@
 # over to check.ps1, which finds the build tools first.
 set -eu
 cd "$(dirname "$0")/.."
+# Secrets, shell scripts and CI workflows (tools not installed are skipped).
+scripts/lint-repo.sh
 case "$(uname -s)" in
     MINGW* | MSYS* | CYGWIN*)
         exec powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/check.ps1
