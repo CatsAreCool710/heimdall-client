@@ -71,6 +71,12 @@ pub const SETTINGS: &[Setting] = &[
         account: false,
     },
     Setting {
+        name: "hear-yourself",
+        about: "Play your own voice here when you talk from another device of your account.",
+        values: "on or off",
+        account: false,
+    },
+    Setting {
         name: "sounds",
         about: "The sound pack.",
         values: "a pack's name, or built-in",
@@ -246,6 +252,7 @@ impl Values {
             "sort" => self.sort.name().into(),
             "sort-here" => self.sort_here.map_or("account", SortOrder::name).into(),
             "say-listeners" => shown(self.say_listeners).into(),
+            "hear-yourself" => shown(crate::audio_settings::get().hear_yourself).into(),
             "sounds" => self.sounds.clone().unwrap_or_else(|| "built-in".into()),
             "history-messages" => self.history.texts.to_string(),
             "history-turns" => self.history.turns.to_string(),
@@ -335,6 +342,12 @@ impl Values {
                         Some(SortOrder::named(value).ok_or_else(bad)?)
                     };
                 Change::Engine(Command::SetLocalSort(self.sort_here))
+            }
+            "hear-yourself" => {
+                let on = on_off(value).ok_or_else(bad)?;
+                crate::audio_settings::update(|s| s.hear_yourself = on)
+                    .map_err(|e| e.to_string())?;
+                Change::Local(None)
             }
             "say-listeners" => {
                 self.say_listeners = on_off(value).ok_or_else(bad)?;

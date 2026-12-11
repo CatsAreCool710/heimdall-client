@@ -6890,6 +6890,23 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     self.ignore_stream(stream, from, Source::Room(id), talker);
                     return out;
                 }
+                if same_address(&talker.address, &self.address)
+                    && !crate::audio_settings::get().hear_yourself
+                {
+                    // Yourself, from another device: said, not heard.
+                    tracing::debug!("not heard: this account's other device");
+                    let talker = Some((talker.address, talker.device));
+                    self.ignore_stream(stream, from, Source::Room(id), talker);
+                    self.say(match conversation {
+                        Target::Channel(c) => {
+                            format!("You're talking in {c} from another device.")
+                        }
+                        Target::Contact(c) => {
+                            format!("You're talking to {c} from another device.")
+                        }
+                    });
+                    return out;
+                }
                 let talker = Some((talker.address, talker.device));
                 if self.deafened {
                     // Deafened: said, but not heard.

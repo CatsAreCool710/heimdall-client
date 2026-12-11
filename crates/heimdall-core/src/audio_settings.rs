@@ -40,6 +40,10 @@ pub struct AudioSettings {
     /// ending, until it is turned off again.
     #[serde(default)]
     pub deafened: bool,
+    /// Your own voice plays here when you talk from another device of
+    /// your account; off, that device's turns are only said.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hear_yourself: bool,
     /// Sounds that do not play, by [`Tone::name`].
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub sounds_off: BTreeSet<String>,
@@ -63,6 +67,7 @@ impl Default for AudioSettings {
             microphone: None,
             speakers: None,
             deafened: false,
+            hear_yourself: false,
             sounds_off: BTreeSet::new(),
             sounds_volume: DEFAULT_SOUNDS_VOLUME,
             volumes: BTreeMap::new(),

@@ -32,7 +32,7 @@ Settings:
 | Category | What is in it |
 |----------|---------------|
 | Talking | The talk key; a global talk key that works from any app (none at first); whether you hold it to talk (tap twice quickly to keep talking) or press it to start and stop; say who can hear when you start talking (on by default). |
-| Audio | Microphone, speakers, and deafen (also Ctrl+Shift+D). |
+| Audio | Microphone, speakers, deafen (also Ctrl+Shift+D), and hearing yourself from your other devices. |
 | Sounds | The sound pack, the sounds volume, and each sound to play, turn on or off, or change (see [sounds](sounds.md)). |
 | Speech | Speak announcements (also Ctrl+Shift+S); read messages out as they come. |
 | History | Most messages and voice turns kept per conversation, and most space in all (10,000, 1,000 and 200 MB unless you change them); clear all history. |
@@ -61,6 +61,7 @@ Enter on one puts `settings set NAME ` on the command line.
 | `sort` | account | `added`, `name`, `online` or `recent` |
 | `sort-here` | this computer | `added`, `name`, `online` or `recent`, or `account` |
 | `say-listeners` | this computer | `on` or `off` |
+| `hear-yourself` | this computer | `on` or `off` |
 | `sounds` | this computer | a pack's name, or `built-in` |
 | `history-messages` | this computer | a number |
 | `history-turns` | this computer | a number |
@@ -123,7 +124,7 @@ comes back once the check is done, usually within a few seconds.
 
 ## Audio on this computer
 
-The microphone, the speakers, deafening, the sounds volume, which sounds
+The microphone, the speakers, deafening, hearing yourself, the sounds volume, which sounds
 are off, and each conversation's own volume here are this computer's, and hold for every Heimdall app on it: the desktop app's
 Settings, Audio and Sounds, or the terminal clients' `audio` and `sounds`
 commands. They are kept in `audio.json` in the data folder. A device that
@@ -133,6 +134,11 @@ default plays meanwhile.
 Deafening stops every voice playing, and the sounds of turns starting and
 ending, until it is turned off; each turn is still said. It stays on when
 Heimdall starts again.
+
+When you talk from another device of your account, this one says so, as
+in "You're talking in Lobby from another device.", and does not play your
+voice. Turn on "Hear yourself" (the desktop app's Settings, Audio, or
+`settings set hear-yourself on`) to hear it here too.
 
 The sounds volume is how loud Heimdall's sounds play, from 0% to 100% of
 the sound file; it is 50% at first. It does not change voices.

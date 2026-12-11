@@ -112,3 +112,48 @@ async fn this_computer_s_own_volume_counts_over_the_account_s() {
         sam.played()
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn your_other_device_says_your_turn_but_does_not_play_it() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let server = start_server().await;
+    let mut laptop = Client::logged_in(&server, "Kim").await;
+    let mut sam = Client::logged_in(&server, "Sam").await;
+    befriend(&mut laptop, &mut sam).await;
+    let general = share_channel(&mut laptop, &mut sam, "General").await;
+    let mut phone = Client::start(&server, "Kim", PASSWORD);
+    let Event::NeedsLink { code } = phone.wait(|e| matches!(e, Event::NeedsLink { .. })).await
+    else {
+        unreachable!()
+    };
+    laptop.wait(|e| *e == Event::LinkRequested).await;
+    laptop.send(Command::LinkDevice(code));
+    phone.wait(|e| *e == Event::Linked).await;
+    phone.wait(|e| *e == Event::Secured(general.clone())).await;
+    phone.wait_online("General", 1).await;
+    let frames = |c: &Client| c.played().iter().filter(|p| p.starts_with("frame")).count();
+    let talk = async |laptop: &mut Client| {
+        laptop.send(Command::TalkStart(general.clone()));
+        laptop.wait(is_talking).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        laptop.send(Command::TalkStop);
+        laptop.wait(is_talking).await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+    };
+
+    // At first: the phone says it, and does not play it; Sam hears it.
+    talk(&mut laptop).await;
+    phone
+        .wait_say("You're talking in General from another device.")
+        .await;
+    assert_eq!(frames(&phone), 0, "{:?}", phone.played());
+    assert!(frames(&sam) > 0, "{:?}", sam.played());
+
+    // Hearing yourself on: the phone plays it.
+    heimdall_core::audio_settings::update(|s| s.hear_yourself = true).unwrap();
+    talk(&mut laptop).await;
+    phone.wait_say("Kim talking in General.").await;
+    let heard = frames(&phone);
+    heimdall_core::audio_settings::update(|s| s.hear_yourself = false).unwrap();
+    assert!(heard > 0, "{:?}", phone.played());
+}

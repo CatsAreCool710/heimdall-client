@@ -442,7 +442,7 @@ pub(crate) fn settings_dialog(app: &Shared) {
         "A conversation can have its own: select it, then Conversations, Conversation settings.",
     );
 
-    let (microphone, speakers, deafen) = audio_page(&paged, 1, app);
+    let (microphone, speakers, deafen, hear_yourself) = audio_page(&paged, 1, app);
     sounds_page(&paged, 2, app);
 
     paged.text(
@@ -528,6 +528,10 @@ pub(crate) fn settings_dialog(app: &Shared) {
     let app = app.clone();
     paged.run(move || {
         apply_audio(&app, &microphone, &speakers, &deafen);
+        let hear = hear_yourself.get_value();
+        if hear != heimdall_core::audio_settings::get().hear_yourself {
+            let _ = heimdall_core::audio_settings::update(|s| s.hear_yourself = hear);
+        }
         sort_here.apply(&app);
         let mut a = app.borrow_mut();
         #[cfg(any(windows, target_os = "linux"))]
@@ -615,8 +619,13 @@ impl AudioPage {
     }
 }
 
-/// Settings, Audio: the microphone, the speakers, and deafening.
-fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> (AudioPage, AudioPage, CheckBox) {
+/// Settings, Audio: the microphone, the speakers, deafening, and hearing
+/// yourself from your other devices.
+fn audio_page(
+    paged: &Paged,
+    i: usize,
+    _app: &Shared,
+) -> (AudioPage, AudioPage, CheckBox, CheckBox) {
     let now = heimdall_core::audio_settings::get();
     let device = |label: &str, all: Vec<String>, chosen: Option<&str>| {
         let (names, values) = device_names(all, chosen);
@@ -645,11 +654,16 @@ fn audio_page(paged: &Paged, i: usize, _app: &Shared) -> (AudioPage, AudioPage, 
         "&Deafen: nobody's voice plays until this is off (Ctrl+Shift+D)",
         now.deafened,
     );
+    let hear_yourself = paged.check(
+        i,
+        "&Hear yourself when you talk from another device of your account",
+        now.hear_yourself,
+    );
     paged.text(
         i,
         "These hold for every Heimdall app on this computer. A device that is not connected is kept, and used again when it is back; the default plays meanwhile. Each conversation's own volume and voice mute are in Conversations, Conversation settings.",
     );
-    (microphone, speakers, deafen)
+    (microphone, speakers, deafen, hear_yourself)
 }
 
 /// A sort order as the choices list it.
