@@ -161,7 +161,8 @@ pub async fn start_server() -> Server {
     start_server_for("example.org", false).await
 }
 
-/// Starts a server for `domain` with accounts Kim, Sam and Root (an admin).
+/// Starts a server for `domain` with accounts Kim, Sam and Root (its
+/// owner, and so an admin).
 /// With `advertise`, its discovery document gives its own address as the
 /// WebSocket URL, as a server on another host than its domain would.
 pub async fn start_server_for(domain: &str, advertise: bool) -> Server {
@@ -256,7 +257,7 @@ pub async fn start_server_logging(
     ] {
         let mut args = vec!["user", "add", name, "--password-stdin"];
         if admin {
-            args.push("--admin");
+            args.push("--owner");
         }
         server.run(&args, &format!("{PASSWORD}\n"));
     }

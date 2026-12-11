@@ -399,18 +399,22 @@ invisible, and your status as you set it stays as it is.
 
 ### Admin
 
-Only the server's admins have this menu.
+Only the server's admins have this menu. It comes in groups: the
+server's accounts, what everyone is told, and the server itself, which
+only its owners see.
 
 | Item | What it does |
 |------|--------------|
 | Sign-up requests... | Approve or turn away people asking for an account. |
-| Who may sign up... | Close sign-ups, require approval, or open them. |
-| Invite someone to this server... | Makes an invitation link that lets someone sign up, even when sign-ups are closed. The link and the code are shown once, each in a read-only box with a Copy button; the invitations still waiting are listed below, to withdraw one. |
 | Bot requests... | Lists accounts asking to be marked as bots, with what each says it does and who runs it; approve one, or turn it down. |
-| Accounts... | Disable or enable accounts, or take a bot's mark off. |
+| Accounts... | Disable or enable accounts, or take a bot's mark off. An owner's account is not disabled from here. |
+| Invite someone to this server... | Makes an invitation link that lets someone sign up, even when sign-ups are closed. The link and the code are shown once, each in a read-only box with a Copy button; the invitations still waiting are listed below, to withdraw one. |
 | Send an announcement... | A message to everyone on the server. |
 | Message of the day... | A message everyone sees when they next log in, and again only when it changes. |
-| Plan a restart... | Restarts the server later: asks how long (5m, 1h30m, 90s) and, optionally, why. Everyone hears it now, ten minutes, one minute and ten seconds before. Type off to call off a planned restart. |
+| Who may sign up... | Owners only. Close sign-ups, require approval, or open them. |
+| Longest turn... | Owners only. How long a turn may last anywhere on the server, from 15 seconds to 10 minutes. Channels may set shorter turns. |
+| Admins... | Owners only. Make an account an admin, or take its admin rights. Owners stay admins. |
+| Plan a restart... | Owners only. Restarts the server later: asks how long (5m, 1h30m, 90s) and, optionally, why. Everyone hears it now, ten minutes, one minute and ten seconds before. Type off to call off a planned restart. |
 | Open the admin page | The admin page, in the browser. |
 
 Admins manage accounts, never content: nothing here reads or hears a

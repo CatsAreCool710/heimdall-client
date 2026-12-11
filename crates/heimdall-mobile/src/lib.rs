@@ -670,6 +670,7 @@ mod tests {
             address: address.into(),
             server: "wss://heimdall.example.org".into(),
             admin: false,
+            owner: false,
             quic: true,
             web: true,
             resumed: false,

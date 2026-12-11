@@ -1915,7 +1915,7 @@ impl Model {
                 &strangers,
             )),
             Event::Warning(text) => self.say(format!("Warning: {text}")),
-            Event::AdminChanged(admin) => {
+            Event::AdminChanged { admin, .. } => {
                 self.admin = admin;
                 if admin {
                     self.say("Type admin for server administration.");
@@ -1926,6 +1926,7 @@ impl Model {
                 pending,
                 accounts,
                 bots,
+                talk_seconds,
             } => {
                 let show = std::mem::take(&mut self.show_admin);
                 for p in &pending {
@@ -1948,6 +1949,7 @@ impl Model {
                 }
                 if show {
                     self.say(format!("Sign-ups: {}.", signups.as_str()));
+                    self.say(heimdall_core::commands::longest_turn_line(talk_seconds));
                     if pending.is_empty() {
                         self.say("Nobody is waiting for an account.");
                     }
@@ -2322,6 +2324,7 @@ mod tests {
             address: "kim@example.org".into(),
             server: "wss://heimdall.example.org/ws".into(),
             admin: false,
+            owner: false,
             quic: true,
             web: true,
             resumed: false,
@@ -2891,6 +2894,7 @@ mod tests {
             address: "kim@example.org".into(),
             server: "wss://heimdall.example.org/ws".into(),
             admin: false,
+            owner: false,
             quic: true,
             web: true,
             resumed: true,

@@ -663,6 +663,11 @@ pub enum Event {
         address: String,
         server: String,
         admin: bool,
+        /// One of the server's owners, and so an admin too: offer the
+        /// owner's administration (restarts, the longest turn, sign-up
+        /// mode, admins).
+        #[serde(default)]
+        owner: bool,
         /// Over QUIC; false for the WebSocket fallback.
         quic: bool,
         /// Whether the server has its web pages (the account and admin
@@ -705,8 +710,12 @@ pub enum Event {
     /// message box: someone who should not be is in a conversation, or
     /// someone new and unverified joined one before talking there.
     Warning(String),
-    /// Server admin rights were given or taken while logged in.
-    AdminChanged(bool),
+    /// Server admin or owner rights were given or taken while logged in.
+    AdminChanged {
+        admin: bool,
+        #[serde(default)]
+        owner: bool,
+    },
     /// For admins: sign-up setting, waiting sign-ups and accounts.
     Admin {
         signups: SignupMode,
@@ -714,6 +723,9 @@ pub enum Event {
         accounts: Vec<AccountInfo>,
         /// Accounts asking to be marked as bots, with what each does.
         bots: Vec<PendingBot>,
+        /// The longest turn anywhere on the server, in seconds.
+        #[serde(default)]
+        talk_seconds: u32,
     },
     /// The conversation lists, in display order: channels, then contacts
     /// with Echo first; in each, the pinned first, then the rest as
@@ -1748,6 +1760,9 @@ struct Session<'a, M: Mic, S: Speaker> {
     /// How channels being made start, by [`heimdall_proto::channel_key`]:
     /// done once this account is seen to be the admin.
     channel_setup: HashMap<String, NewChannel>,
+    /// What a channel being made starts with, said once it is made: by
+    /// [`heimdall_proto::channel_key`].
+    first_rules_told: HashMap<String, Vec<String>>,
     /// This account's signed device list, as the server has it, checked.
     device_list: Option<heimdall_proto::DeviceList>,
     /// The version of the device list this device sent last.
@@ -2766,6 +2781,7 @@ async fn session<M: Mic, S: Speaker>(
         creating: HashMap::new(),
         creating_private: HashMap::new(),
         channel_setup: HashMap::new(),
+        first_rules_told: HashMap::new(),
         device_list: None,
         list_sent: None,
         list_versions: HashMap::new(),
@@ -6148,7 +6164,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 self.channel_asks.insert(name.clone(), false);
                 vec![room(RoomRequest::ChannelFind { name })]
             }
-            Command::CreatePrivateChannel(name) => self.create_private_channel(name),
+            Command::CreatePrivateChannel(name) => self.create_private_channel(name, &[]),
             Command::InviteToChannel { channel, who } => self.invite_to_channel(&channel, &who),
             Command::AcceptInvitation(id) => self.answer_invitation(&id, true),
             Command::DeclineContact(who) => self.decline_contact(&who),
@@ -6159,7 +6175,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 self.channel_link(&channel);
                 Vec::new()
             }
-            Command::CreateChannel(name) => self.create_channel(name),
+            Command::CreateChannel(name) => self.create_channel(name, &[]),
             Command::NewChannel(new) => self.new_channel(new),
             Command::AddContact(name) => self.add_contact(&name),
             Command::Remove(Target::Channel(name)) => {
@@ -6591,6 +6607,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 domain,
                 server,
                 admin,
+                owner,
                 device_token,
                 push_key,
                 identity,
@@ -6649,6 +6666,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     address,
                     server: self.url.clone(),
                     admin,
+                    owner,
                     quic: self.quic,
                     web: self.web,
                     resumed: self.resumed,
@@ -6786,6 +6804,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 pending,
                 accounts,
                 bots,
+                talk_seconds,
             } => {
                 let bots = bots
                     .into_iter()
@@ -6817,6 +6836,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     pending,
                     accounts,
                     bots,
+                    talk_seconds,
                 });
             }
             ServerMessage::Notice { message } => {
@@ -6838,13 +6858,15 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 tracing::info!(seconds, "the server is restarting");
                 self.restarting = Some(seconds);
             }
-            ServerMessage::AdminChanged { admin } => {
-                self.say(if admin {
+            ServerMessage::AdminChanged { admin, owner } => {
+                self.say(if owner {
+                    "You now own the server."
+                } else if admin {
                     "You are now a server admin."
                 } else {
                     "You are no longer a server admin."
                 });
-                self.emit(Event::AdminChanged(admin));
+                self.emit(Event::AdminChanged { admin, owner });
             }
             ServerMessage::Room { event } => out.extend(self.room_event(event)),
             ServerMessage::SignupPending { address } => {
@@ -6974,6 +6996,14 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                         self.say(format!(
                             "{verb} {name}. Channels are public: the server can see who is in them."
                         ));
+                        let told = self
+                            .first_rules_told
+                            .remove(&heimdall_proto::channel_key(&name));
+                        if created {
+                            for line in told.into_iter().flatten() {
+                                self.say(line);
+                            }
+                        }
                         out.extend(self.edit(move |v| {
                             if !v.channels.iter().any(|c| channels::same_channel(c, &name)) {
                                 v.channels.push(name.clone());

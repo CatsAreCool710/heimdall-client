@@ -17,6 +17,7 @@ use sha2::Digest;
 use super::moderation::{Moderate, RuleChange};
 use super::{InvitationInfo, Mic, NewChannel, Out, Session, Speaker, one_line, room};
 use crate::audio::Tone;
+use heimdall_proto::moderation::{Policy, SignedPolicy};
 
 impl<M: Mic, S: Speaker> Session<'_, M, S> {
     // --- invite-only channels ----------------------------------------------
@@ -48,23 +49,48 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         )
     }
 
-    /// Makes an invite-only channel: a random key, and this account its
-    /// admin. The server is told only its room and its first roster.
     /// Makes a public channel and adds it: anyone on the server can find
-    /// it by its name and join.
-    pub(super) fn create_channel(&mut self, name: String) -> Vec<Out> {
+    /// it by its name and join. `rules` are what it starts with, if any.
+    pub(super) fn create_channel(&mut self, name: String, rules: &[Moderate]) -> Vec<Out> {
         // Its first roster names this account as its admin.
         let id = RoomKey::for_channel(&name, &self.domain).id();
         let Some((roster, trusted)) = self.first_roster(&id) else {
             self.say("This device is not linked to your account yet.");
             return Vec::new();
         };
+        let rules = self.first_rules(&id, false, rules);
         self.channel_asks.insert(name.clone(), true);
         self.creating.insert(name.clone(), trusted);
         vec![room(RoomRequest::ChannelCreate {
             name,
             roster: Some(roster),
+            rules,
         })]
+    }
+
+    /// A new channel's first rules, signed under its first roster, from
+    /// the rules asked for that need no keys of the channel's: its longest
+    /// turn and its history. None when nothing is asked: the channel's
+    /// first admin then signs its first rules once it is made.
+    fn first_rules(&self, room: &str, private: bool, asked: &[Moderate]) -> Option<SignedPolicy> {
+        let mut policy = Policy {
+            room: room.to_string(),
+            version: 1,
+            roster: 1,
+            private,
+            ..Policy::default()
+        };
+        let mut any = false;
+        for rule in asked {
+            match rule {
+                Moderate::TalkLimit(seconds) => policy.talk_limit = *seconds,
+                Moderate::History(retention) => policy.history = Some(*retention),
+                _ => continue,
+            }
+            any = true;
+        }
+        any.then(|| self.keys.secret().map(|s| s.sign_policy(&policy)))
+            .flatten()
     }
 
     /// Makes a channel, and keeps how it starts for when it is made.
@@ -79,20 +105,45 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
         let name = new.name.clone();
         let invite_only = new.invite_only;
+        // Its longest turn and history go with it as its first rules; the
+        // rest, as its welcome needs the channel's keys, once it is made.
+        let (first, later): (Vec<Moderate>, Vec<Moderate>) = std::mem::take(&mut new.rules)
+            .into_iter()
+            .partition(|r| matches!(r, Moderate::TalkLimit(_) | Moderate::History(_)));
+        let out = if invite_only {
+            self.create_private_channel(name.clone(), &first)
+        } else {
+            self.create_channel(name.clone(), &first)
+        };
+        if out.is_empty() {
+            return out;
+        }
+        let told = first
+            .iter()
+            .filter_map(|rule| match rule {
+                Moderate::TalkLimit(seconds) if *seconds > 0 => {
+                    Some(format!("Turns in {name} can be up to {seconds} seconds."))
+                }
+                Moderate::History(retention) => Some(format!(
+                    "{name} keeps {}.",
+                    super::describe_retention(retention)
+                )),
+                _ => None,
+            })
+            .collect();
+        self.first_rules_told
+            .insert(heimdall_proto::channel_key(&name), told);
+        new.rules = later;
         if !new.rules.is_empty() || !new.invite.is_empty() {
             self.channel_setup
                 .insert(heimdall_proto::channel_key(&name), new);
         }
-        if invite_only {
-            self.create_private_channel(name)
-        } else {
-            self.create_channel(name)
-        }
+        out
     }
 
     /// A channel being made with [`super::Command::NewChannel`]: once
     /// this account is seen to be its admin, its first rules are taken
-    /// and its encryption is ready, its rules and invitations go.
+    /// and its encryption is ready, its welcome and invitations go.
     pub(super) fn set_up_channel(&mut self, id: &str) -> Vec<Out> {
         if self.channel_setup.is_empty() {
             return Vec::new();
@@ -121,11 +172,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         };
         let mut out = Vec::new();
         if !setup.rules.is_empty() {
-            // The welcome first: it goes with the rules that name it, and
-            // the server takes it only with them.
-            let mut rules = std::mem::take(&mut setup.rules);
-            rules.sort_by_key(|r| !matches!(r, Moderate::Welcome(_)));
-            for rule in rules {
+            for rule in std::mem::take(&mut setup.rules) {
                 out.extend(self.moderate(&name, rule));
             }
             if !setup.invite.is_empty() {
@@ -139,7 +186,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         out
     }
 
-    pub(super) fn create_private_channel(&mut self, name: String) -> Vec<Out> {
+    /// Makes an invite-only channel: a random key, and this account its
+    /// admin. The server is told only its room, its first roster and the
+    /// `rules` it starts with, if any.
+    pub(super) fn create_private_channel(&mut self, name: String, rules: &[Moderate]) -> Vec<Out> {
         let name = one_line(&name, 64);
         if name.is_empty() {
             return Vec::new();
@@ -154,9 +204,14 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             self.say("This device is not linked to your account yet.");
             return Vec::new();
         };
+        let rules = self.first_rules(&id, true, rules);
         self.creating_private
             .insert(id.clone(), (name, key, trusted));
-        vec![room(RoomRequest::PrivateChannelCreate { room: id, roster })]
+        vec![room(RoomRequest::PrivateChannelCreate {
+            room: id,
+            roster,
+            rules,
+        })]
     }
 
     /// Whether a channel of this name is in the lists. Names are compared
@@ -179,6 +234,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         self.say(format!(
             "Created the invite-only channel {name}. Invite people to it from the Channel menu."
         ));
+        let told = self
+            .first_rules_told
+            .remove(&heimdall_proto::channel_key(&name));
+        for line in told.into_iter().flatten() {
+            self.say(line);
+        }
         let k = heimdall_proto::channel_key(&name);
         let room_key = to_b64(&key.to_bytes());
         self.edit(move |v| {

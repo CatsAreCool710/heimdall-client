@@ -133,6 +133,8 @@ const ID_PIN: i32 = 1091;
 const ID_ADMIN_BOTS: i32 = 1092;
 const ID_H_REACT: i32 = 1093;
 const ID_AWAY_WHEN_IDLE: i32 = 1094;
+const ID_ADMIN_TURN: i32 = 1095;
+const ID_ADMIN_ADMINS: i32 = 1096;
 
 /// How often the computer is asked how long it has been idle.
 const IDLE_CHECK_MS: i32 = 15_000;
@@ -385,6 +387,8 @@ struct AdminView {
     pending: Vec<PendingSignup>,
     accounts: Vec<AccountInfo>,
     bots: Vec<PendingBot>,
+    /// The longest turn anywhere on the server, in seconds.
+    talk_seconds: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -453,6 +457,8 @@ struct App {
     /// Whether the server has its web pages (account and admin pages).
     web: bool,
     admin: Option<AdminView>,
+    /// One of the server's owners: the Admin menu's Server items.
+    owner: bool,
     /// The Channel menu has its admin commands.
     channel_admin: bool,
     /// The selected channel is invite-only: its admins can make it public.
@@ -599,6 +605,7 @@ impl App {
                 speak: self.speech.enabled,
                 reply_mode: self.reply_mode,
                 admin: self.admin.is_some(),
+                owner: self.owner,
                 channel_admin: self.channel_admin,
                 channel_private: self.channel_private,
                 muted: self.selected_muted(),
@@ -1358,14 +1365,18 @@ impl App {
             // engine has said "Reconnected."
             Event::Connected {
                 admin,
+                owner,
                 web,
                 resumed: true,
                 ..
             } => {
                 self.reconnecting = false;
                 self.web = web;
-                if admin != self.admin.is_some() {
-                    self.admin = admin.then(AdminView::default);
+                if admin != self.admin.is_some() || owner != self.owner {
+                    if admin != self.admin.is_some() {
+                        self.admin = admin.then(AdminView::default);
+                    }
+                    self.owner = owner;
                     self.refresh_menus();
                 }
                 self.w
@@ -1392,9 +1403,11 @@ impl App {
                 address,
                 server,
                 admin,
+                owner,
                 web,
                 ..
             } => {
+                self.owner = owner;
                 self.reconnecting = false;
                 self.address = address;
                 self.server_url = server;
@@ -1494,21 +1507,26 @@ impl App {
                 pending,
                 accounts,
                 bots,
+                talk_seconds,
             } => {
                 self.admin = Some(AdminView {
                     signups,
                     pending,
                     accounts,
                     bots,
+                    talk_seconds,
                 });
             }
             Event::Lists { channels, contacts } => {
                 self.set_lists(channels, contacts);
                 self.selection_changed();
             }
-            Event::AdminChanged(admin) => {
-                if admin != self.admin.is_some() {
-                    self.admin = admin.then(AdminView::default);
+            Event::AdminChanged { admin, owner } => {
+                if admin != self.admin.is_some() || owner != self.owner {
+                    if admin != self.admin.is_some() {
+                        self.admin = admin.then(AdminView::default);
+                    }
+                    self.owner = owner;
                     self.refresh_menus();
                 }
             }
@@ -2124,22 +2142,25 @@ fn choose(
 /// server answers with the new state and a line saying what happened.
 fn admin_action(app: &Shared, id: i32) {
     let frame = app.borrow().w.frame;
-    let Some((signups, pending, accounts, bots, me)) = app.borrow().admin.as_ref().map(|a| {
-        let name = app
-            .borrow()
-            .address
-            .split('@')
-            .next()
-            .unwrap_or_default()
-            .to_string();
-        (
-            a.signups,
-            a.pending.clone(),
-            a.accounts.clone(),
-            a.bots.clone(),
-            name,
-        )
-    }) else {
+    let Some((signups, pending, accounts, bots, talk_seconds, me)) =
+        app.borrow().admin.as_ref().map(|a| {
+            let name = app
+                .borrow()
+                .address
+                .split('@')
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            (
+                a.signups,
+                a.pending.clone(),
+                a.accounts.clone(),
+                a.bots.clone(),
+                a.talk_seconds,
+                name,
+            )
+        })
+    else {
         return;
     };
     match id {
@@ -2256,7 +2277,9 @@ fn admin_action(app: &Shared, id: i32) {
                 .iter()
                 .map(|a| {
                     let mut row = a.name.clone();
-                    if a.admin {
+                    if a.owner {
+                        row += ", owner";
+                    } else if a.admin {
                         row += ", admin";
                     }
                     if a.bot {
@@ -2286,6 +2309,10 @@ fn admin_action(app: &Shared, id: i32) {
             }
             if name.eq_ignore_ascii_case(&me) {
                 app.borrow_mut().say("You cannot disable your own account.");
+            } else if account.owner && !account.disabled {
+                app.borrow_mut().say(&format!(
+                    "{name} owns the server: an owner is disabled only on the server itself."
+                ));
             } else if account.disabled {
                 if confirm(
                     &frame,
@@ -2302,6 +2329,81 @@ fn admin_action(app: &Shared, id: i32) {
             ) {
                 app.borrow()
                     .send_msg(ClientMessage::Admin(AdminRequest::Disable { name }));
+            }
+        }
+        ID_ADMIN_TURN => {
+            let mut choices: Vec<u32> = vec![15, 30, 60, 90, 120, 300, 600];
+            if talk_seconds > 0 && !choices.contains(&talk_seconds) {
+                choices.push(talk_seconds);
+                choices.sort_unstable();
+            }
+            let rows: Vec<String> = choices
+                .iter()
+                .map(|s| heimdall_proto::duration_words(*s))
+                .collect();
+            let now = choices.iter().position(|s| *s == talk_seconds).unwrap_or(2);
+            if let Some(i) = choose(
+                &frame,
+                "How long may a turn last anywhere on the server? Channels may set shorter turns.",
+                "Longest turn",
+                &rows,
+                now,
+            ) && choices[i] != talk_seconds
+            {
+                app.borrow()
+                    .send_msg(ClientMessage::Admin(AdminRequest::SetTalkLimit {
+                        seconds: choices[i],
+                    }));
+            }
+        }
+        ID_ADMIN_ADMINS => {
+            // Owners stay admins; their ownership is changed on the server.
+            let others: Vec<&AccountInfo> = accounts
+                .iter()
+                .filter(|a| !a.owner && !a.bot && !a.name.eq_ignore_ascii_case(&me))
+                .collect();
+            if others.is_empty() {
+                app.borrow_mut()
+                    .say("There are no other accounts to make admins.");
+                return;
+            }
+            let rows: Vec<String> = others
+                .iter()
+                .map(|a| {
+                    if a.admin {
+                        format!("{}, admin", a.name)
+                    } else {
+                        a.name.clone()
+                    }
+                })
+                .collect();
+            let Some(i) = choose(
+                &frame,
+                "Admins approve sign-ups and manage accounts. Choose an account:",
+                "Admins",
+                &rows,
+                0,
+            ) else {
+                return;
+            };
+            let account = others[i];
+            let name = account.name.clone();
+            let (question, title) = if account.admin {
+                (format!("Take {name}'s admin rights?"), "Remove admin")
+            } else {
+                (
+                    format!(
+                        "Make {name} an admin? They can then approve sign-ups and disable accounts."
+                    ),
+                    "Make admin",
+                )
+            };
+            if confirm(&frame, &question, title) {
+                app.borrow()
+                    .send_msg(ClientMessage::Admin(AdminRequest::SetAdmin {
+                        name,
+                        admin: !account.admin,
+                    }));
             }
         }
         ID_ADMIN_PAGE => app.borrow_mut().open_web("/admin"),
@@ -2814,9 +2916,8 @@ Your other devices are unlinked, your contacts see that your keys changed, and y
                 .build()
                 .show_modal();
         }
-        ID_ADMIN_SIGNUPS | ID_ADMIN_MODE | ID_ADMIN_ACCOUNTS | ID_ADMIN_BOTS | ID_ADMIN_PAGE => {
-            admin_action(app, id)
-        }
+        ID_ADMIN_SIGNUPS | ID_ADMIN_MODE | ID_ADMIN_ACCOUNTS | ID_ADMIN_BOTS | ID_ADMIN_PAGE
+        | ID_ADMIN_TURN | ID_ADMIN_ADMINS => admin_action(app, id),
         ID_ADMIN_ANNOUNCE => {
             if let Some(text) = ask(
                 &frame,
@@ -3755,6 +3856,8 @@ struct Menus<'a> {
     reply_mode: bool,
     /// A server admin: the Admin menu.
     admin: bool,
+    /// One of the server's owners: the Admin menu's Server items.
+    owner: bool,
     /// The selected channel is one this device administers.
     channel_admin: bool,
     /// The selected channel is invite-only.
@@ -3779,6 +3882,7 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
         speak,
         reply_mode,
         admin,
+        owner,
         channel_admin,
         channel_private,
         muted,
@@ -4090,21 +4194,13 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
         .append(channel, "Cha&nnel")
         .append(status_menu, "&Status");
     if admin {
-        let admin_menu = Menu::builder()
+        // Accounts, then what everyone is told, then (for owners) the
+        // server itself, then the web page.
+        let mut admin_menu = Menu::builder()
             .append_item(
                 ID_ADMIN_SIGNUPS,
                 "Sign-up &requests...",
                 "Approve or turn away people asking for an account",
-            )
-            .append_item(
-                ID_ADMIN_MODE,
-                "Who may &sign up...",
-                "Close sign-ups, require approval, or open them",
-            )
-            .append_item(
-                ID_SERVER_INVITE,
-                "&Invite someone to this server...",
-                "A link that lets someone sign up, even when sign-ups are closed",
             )
             .append_item(
                 ID_ADMIN_BOTS,
@@ -4117,6 +4213,12 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
                 "Disable or enable accounts",
             )
             .append_item(
+                ID_SERVER_INVITE,
+                "&Invite someone to this server...",
+                "A link that lets someone sign up, even when sign-ups are closed",
+            )
+            .append_separator()
+            .append_item(
                 ID_ADMIN_ANNOUNCE,
                 "Send an a&nnouncement...",
                 "A message to everyone on the server",
@@ -4125,12 +4227,33 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
                 ID_ADMIN_MOTD,
                 "&Message of the day...",
                 "Shown to everyone when they next log in, and again when it changes",
-            )
-            .append_item(
-                ID_ADMIN_RESTART,
-                "Plan a &restart...",
-                "Restart the server later, telling everyone now and as it comes closer",
-            )
+            );
+        if owner {
+            admin_menu = admin_menu
+                .append_separator()
+                .append_item(
+                    ID_ADMIN_MODE,
+                    "Who may &sign up...",
+                    "Close sign-ups, require approval, or open them",
+                )
+                .append_item(
+                    ID_ADMIN_TURN,
+                    "&Longest turn...",
+                    "How long a turn may last anywhere on the server",
+                )
+                .append_item(
+                    ID_ADMIN_ADMINS,
+                    "A&dmins...",
+                    "Make accounts admins, or take their admin rights",
+                )
+                .append_item(
+                    ID_ADMIN_RESTART,
+                    "Plan a res&tart...",
+                    "Restart the server later, telling everyone now and as it comes closer",
+                );
+        }
+        let admin_menu = admin_menu
+            .append_separator()
             .append_item(
                 ID_ADMIN_PAGE,
                 "Open the admin &page",
@@ -4498,6 +4621,7 @@ fn main() {
                 speak,
                 reply_mode,
                 admin: false,
+                owner: false,
                 channel_admin: false,
                 channel_private: false,
                 muted: false,
@@ -4761,6 +4885,7 @@ fn main() {
             server_url: String::new(),
             web: true,
             admin: None,
+            owner: false,
             channel_admin: false,
             channel_private: false,
             invitations: Vec::new(),

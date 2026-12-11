@@ -309,6 +309,12 @@ For server admins:
 | `server motd TEXT`, `server motd off` | Sets or clears the message of the day. |
 | `server restart 5m [REASON]` | Restarts the server in five minutes (or `1h30m`, `90s`; a bare number is minutes), telling everyone now, ten minutes, one minute and ten seconds before. The reason is optional. |
 | `server restart off` | Calls off the planned restart; everyone hears that too. |
+| `server turn 90s` | Sets the longest turn anywhere on the server (or `2m`; a bare number is seconds). Channels may set shorter ones. |
+| `server make-admin NAME`, `server remove-admin NAME` | Makes an account an admin, or takes its admin rights. |
+
+Admins use the commands above except these, which are for the server's
+owners: `server signups`, `server restart`, `server turn`, `server
+make-admin` and `server remove-admin`.
 
 ### `settings`
 

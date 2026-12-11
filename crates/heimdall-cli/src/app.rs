@@ -2073,7 +2073,7 @@ pub(crate) fn on_event(
         )),
         Event::Warning(text) => say(format!("Warning: {text}")),
         // The engine has said it; help lists the commands from now on.
-        Event::AdminChanged(admin) => {
+        Event::AdminChanged { admin, .. } => {
             state.lock().admin = admin;
             if admin {
                 say("Type admin for server administration.".into());
@@ -2084,6 +2084,7 @@ pub(crate) fn on_event(
             pending,
             accounts,
             bots,
+            talk_seconds,
         } => {
             let mut s = state.lock();
             let show = std::mem::take(&mut s.show_admin);
@@ -2108,6 +2109,7 @@ pub(crate) fn on_event(
             drop(s);
             if show {
                 say(format!("Sign-ups: {}.", signups.as_str()));
+                say(heimdall_core::commands::longest_turn_line(talk_seconds));
                 if pending.is_empty() {
                     say("Nobody is waiting for an account.".into());
                 }

@@ -328,13 +328,22 @@ pub fn bot_request_line(b: &heimdall_proto::PendingBot) -> String {
 
 /// The admin's account list in the terminal clients: "3 accounts: Bo,
 /// Kim (admin), Sam (bot)".
+/// The server's longest turn, as the terminal clients show admins.
+pub fn longest_turn_line(seconds: u32) -> String {
+    format!(
+        "Turns anywhere on the server can be up to {}.",
+        heimdall_proto::duration_words(seconds)
+    )
+}
+
 pub fn accounts_line(accounts: &[heimdall_proto::AccountInfo]) -> String {
     let names: Vec<String> = accounts
         .iter()
         .map(|a| {
             let mut n = a.name.clone();
             for (on, word) in [
-                (a.admin, " (admin)"),
+                (a.owner, " (owner)"),
+                (a.admin && !a.owner, " (admin)"),
                 (a.bot, " (bot)"),
                 (a.disabled, " (disabled)"),
             ] {
@@ -520,7 +529,7 @@ Account: account devices lists the devices that stay logged in as you; account f
 Channel admins: channel limit SECONDS, kick NAME, ban NAME, unban NAME, admin NAME, unadmin NAME, keep DAYS HOURS or keep off, private makes it invite-only, public makes it public; each can end with in CHANNEL. channel welcome TEXT or welcome off sets the chosen channel's welcome message.
 Invitations: server invite create makes a code that lets one person sign up, even when sign-ups are closed; admins may add how many people and how many days, as in server invite create 5 30. server invite list lists those waiting; server invite revoke ID withdraws one. Members may make them only if the server allows it.
 Server: server motd says the server's message of the day again; it is said by itself when you log in only if it changed.
-Server admins: server shows sign-ups and accounts. server signups closed, approval or open. server approve NAME, reject NAME, disable NAME, enable NAME. server announce TEXT tells everyone. server motd TEXT sets the message of the day; server motd off clears it. server restart 5m REASON restarts the server in five minutes, telling everyone now and as it comes closer; the reason is optional. server restart off calls it off.
+Server admins: server shows sign-ups and accounts. server signups closed, approval or open. server approve NAME, reject NAME, disable NAME, enable NAME. server announce TEXT tells everyone. server motd TEXT sets the message of the day; server motd off clears it. server restart 5m REASON restarts the server in five minutes, telling everyone now and as it comes closer; the reason is optional. server restart off calls it off. Restarts, sign-ups and the next three are for the server's owners: server turn 90s sets the longest turn anywhere on the server. server make-admin NAME and server remove-admin NAME choose its admins.
 Audio: audio says the microphone and speakers in use, and whether you are deafened. audio devices lists them, numbered; audio microphone N and audio speakers N choose one, or default. audio deafen stops every voice playing, and again starts them; audio deafen on or off for one way. It holds for every Heimdall app on this computer.
 Settings: settings list shows every setting, its value and what it does. settings get NAME; settings set NAME VALUE, as in settings set display-name Sam Jones or settings set say-listeners off.
 Sounds: sounds show lists each sound, numbered, on or off; sounds play N plays one, sounds off N and sounds on N turn it off and on, sounds set N FILE gives it your own file, sounds reset N the built-in one. sounds volume PERCENT sets how loud sounds play, 0 to 100, 50 at first. sounds lists the sound packs. sounds NAME uses one; sounds built-in goes back to the built-in sounds. sounds new NAME makes a pack from the built-in sounds, to change. sounds play plays them all.
@@ -613,7 +622,7 @@ pub fn parse(line: &str, ctx: &Context) -> Input {
         (
             "server",
             "signups" | "approve" | "reject" | "approve-bot" | "reject-bot" | "disable" | "enable"
-            | "announce" | "motd" | "restart",
+            | "announce" | "motd" | "restart" | "turn" | "make-admin" | "remove-admin",
         ) => sub.as_str(),
         (_, "") => {
             return Input::Say(format!(
@@ -856,6 +865,18 @@ fn command(group: &str, word: &str, rest: &str, ctx: &Context) -> Input {
             Some(mode) => admin(AdminRequest::SetSignups { mode }),
             None => need("closed, approval or open"),
         },
+        "turn" if !rest.is_empty() => match turn_seconds(rest) {
+            Some(seconds) => admin(AdminRequest::SetTalkLimit { seconds }),
+            None => Input::Say(format!(
+                "{rest} is not a length of turn: try 90s, 2m or 60."
+            )),
+        },
+        "turn" => need("the longest turn, as in 90s or 2m"),
+        "make-admin" | "remove-admin" if !rest.is_empty() => admin(AdminRequest::SetAdmin {
+            name: rest.to_string(),
+            admin: word == "make-admin",
+        }),
+        "make-admin" | "remove-admin" => need("the account's name"),
         "approve" | "reject" | "approve-bot" | "reject-bot" | "disable" | "enable"
             if !rest.is_empty() =>
         {
@@ -979,6 +1000,17 @@ pub fn invite_made(invite: &InviteInfo, code: &str, link: &str) -> String {
 
 /// How long to wait, from a word: 5m, 1h30m, 90s (jiff's friendly
 /// format), or a bare number of minutes.
+/// A turn's length: a bare number is seconds, or as in 90s or 2m.
+fn turn_seconds(word: &str) -> Option<u32> {
+    match word.parse::<u32>() {
+        Ok(seconds) => Some(seconds),
+        Err(_) => {
+            let duration = word.parse::<jiff::SignedDuration>().ok()?;
+            u32::try_from(duration.as_secs()).ok()
+        }
+    }
+}
+
 pub fn wait_seconds(word: &str) -> Option<u32> {
     let duration = match word.parse::<u32>() {
         Ok(minutes) => jiff::SignedDuration::from_mins(i64::from(minutes)),
@@ -2406,6 +2438,29 @@ mod tests {
             )))
         ));
         assert!(matches!(run("server restart soon", None), Input::Say(_)));
+        for (typed, want) in [
+            ("server turn 90s", 90),
+            ("server turn 2m", 120),
+            ("server turn 45", 45),
+        ] {
+            assert!(
+                matches!(
+                    run(typed, None),
+                    Input::Engine(Command::Send(ClientMessage::Admin(AdminRequest::SetTalkLimit { seconds }))) if seconds == want
+                ),
+                "{typed}"
+            );
+        }
+        assert!(matches!(
+            run("server make-admin Sam", None),
+            Input::Engine(Command::Send(ClientMessage::Admin(AdminRequest::SetAdmin { name, admin: true }))) if name == "Sam"
+        ));
+        assert!(matches!(
+            run("server remove-admin Sam", None),
+            Input::Engine(Command::Send(ClientMessage::Admin(
+                AdminRequest::SetAdmin { admin: false, .. }
+            )))
+        ));
         assert!(matches!(run("server restart", None), Input::Say(_)));
     }
 

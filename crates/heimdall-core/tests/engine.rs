@@ -9,7 +9,7 @@ use std::time::Duration;
 use common::*;
 use heimdall_core::engine::{self, Command, Event, Hidden, Login, Moderate, Refusal, Secret};
 use heimdall_e2ee::RoomKey;
-use heimdall_proto::{Availability, ClientMessage, Status, Target};
+use heimdall_proto::{AdminRequest, Availability, ClientMessage, Status, Target};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn bad_password_closes_with_the_reason() {
@@ -425,12 +425,64 @@ async fn admins_get_the_admin_state_and_status_is_echoed() {
     let server = start_server().await;
     let mut root = Client::start(&server, "Root", PASSWORD);
     let connected = root.wait(|e| matches!(e, Event::Connected { .. })).await;
-    assert!(matches!(connected, Event::Connected { admin: true, .. }));
+    assert!(matches!(
+        connected,
+        Event::Connected {
+            admin: true,
+            owner: true,
+            ..
+        }
+    ));
     let admin = root.wait(|e| matches!(e, Event::Admin { .. })).await;
-    let Event::Admin { accounts, .. } = admin else {
+    let Event::Admin {
+        accounts,
+        talk_seconds,
+        ..
+    } = admin
+    else {
         unreachable!()
     };
     assert_eq!(accounts.len(), 4);
+    assert!(accounts.iter().any(|a| a.name == "Root" && a.owner));
+    assert!(talk_seconds > 0);
+
+    // The owner sets the longest turn, and makes Kim an admin; Kim hears.
+    let mut kim = Client::logged_in(&server, "Kim").await;
+    root.send(Command::Send(ClientMessage::Admin(
+        AdminRequest::SetTalkLimit { seconds: 20 },
+    )));
+    root.wait(|e| {
+        matches!(
+            e,
+            Event::Admin {
+                talk_seconds: 20,
+                ..
+            }
+        )
+    })
+    .await;
+    root.send(Command::Send(ClientMessage::Admin(
+        AdminRequest::SetAdmin {
+            name: "Kim".into(),
+            admin: true,
+        },
+    )));
+    kim.wait_say("You are now a server admin").await;
+    kim.wait(|e| {
+        matches!(
+            e,
+            Event::AdminChanged {
+                admin: true,
+                owner: false
+            }
+        )
+    })
+    .await;
+    // Kim is an admin, not an owner: the server is not hers to change.
+    kim.send(Command::Send(ClientMessage::Admin(
+        AdminRequest::SetTalkLimit { seconds: 30 },
+    )));
+    kim.wait_say("the server's owners can do that").await;
 
     let away = Status {
         availability: Availability::Away,
