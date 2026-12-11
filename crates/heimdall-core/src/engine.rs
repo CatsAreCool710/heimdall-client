@@ -912,12 +912,6 @@ fn clean_invite(invite: InviteInfo) -> InviteInfo {
     }
 }
 
-/// When a device or invitation was used or made, as people say it, in
-/// this computer's time zone.
-pub fn describe_time(ts: i64) -> String {
-    crate::history::when(ts)
-}
-
 /// How a device reads in a list: "Kim's laptop (this device), logged in
 /// 1 Dec 09:00, last used 14:05".
 pub fn describe_device(d: &DeviceInfo) -> String {
@@ -925,9 +919,12 @@ pub fn describe_device(d: &DeviceInfo) -> String {
     if d.this_device {
         text.push_str(" (this device)");
     }
-    text.push_str(&format!(", logged in {}", describe_time(d.created_at)));
+    text.push_str(&format!(
+        ", logged in {}",
+        crate::history::when(d.created_at)
+    ));
     if let Some(seen) = d.last_seen {
-        text.push_str(&format!(", last used {}", describe_time(seen)));
+        text.push_str(&format!(", last used {}", crate::history::when(seen)));
     }
     text
 }
@@ -947,7 +944,7 @@ pub fn describe_invite(i: &InviteInfo) -> String {
     format!(
         "Invitation {}: {left}, until {}{by}",
         i.id,
-        describe_time(i.expires_at)
+        crate::history::when(i.expires_at)
     )
 }
 
@@ -7974,7 +7971,6 @@ pub fn start(login: Login, mut notify: impl FnMut(Event) + Send + 'static) -> Ha
             if let Some(m) = &*mic.mic.borrow() {
                 mic.hear(m);
             }
-            let mut speaker = OptionalSpeakers(speaker.take());
             runtime.block_on(run(
                 login,
                 &mic,
@@ -7987,48 +7983,6 @@ pub fn start(login: Login, mut notify: impl FnMut(Event) + Send + 'static) -> Ha
         .expect("engine thread");
     Handle {
         commands: commands_tx,
-    }
-}
-
-/// Speakers that may be missing, and can change while the app runs.
-struct OptionalSpeakers(Option<crate::audio::Speakers>);
-
-impl Speaker for OptionalSpeakers {
-    fn voice_started(&mut self, stream: u32, codec: crate::audio::Codec) {
-        self.0.voice_started(stream, codec);
-    }
-    fn voice_frame(&mut self, stream: u32, seq: u32, payload: &[u8]) {
-        self.0.voice_frame(stream, seq, payload);
-    }
-    fn voice_ended(&mut self, stream: u32) {
-        self.0.voice_ended(stream);
-    }
-    fn voice_cut(&mut self, stream: u32) {
-        self.0.voice_cut(stream);
-    }
-    fn tone(&mut self, tone: Tone) {
-        self.0.tone(tone);
-    }
-    fn voice_gain(&mut self, stream: u32, gain: f32) {
-        self.0.voice_gain(stream, gain);
-    }
-    fn duck(&mut self, gain: Option<f32>) {
-        self.0.duck(gain);
-    }
-    fn hush(&mut self, on: bool) {
-        self.0.hush(on);
-    }
-    fn voice_speed(&mut self, stream: u32, speed: f32) {
-        self.0.voice_speed(stream, speed);
-    }
-    fn reopen(&mut self) -> Result<String, String> {
-        // The old ones let go of their device first.
-        self.0 = None;
-        let speakers =
-            crate::audio::Speakers::start().map_err(|e| sentence(&format!("{e:#}")).to_string())?;
-        let name = speakers.device_name().to_string();
-        self.0 = Some(speakers);
-        Ok(name)
     }
 }
 
@@ -8080,7 +8034,8 @@ impl Mic for OptionalMic {
     }
 }
 
-impl<T: Speaker> Speaker for Option<T> {
+/// Speakers that may be missing, and can change while the app runs.
+impl Speaker for Option<crate::audio::Speakers> {
     fn voice_started(&mut self, stream: u32, codec: crate::audio::Codec) {
         if let Some(s) = self {
             s.voice_started(stream, codec);
@@ -8127,10 +8082,13 @@ impl<T: Speaker> Speaker for Option<T> {
         }
     }
     fn reopen(&mut self) -> Result<String, String> {
-        match self {
-            Some(s) => s.reopen(),
-            None => Err("there are no speakers".into()),
-        }
+        // The old ones let go of their device first.
+        *self = None;
+        let speakers =
+            crate::audio::Speakers::start().map_err(|e| sentence(&format!("{e:#}")).to_string())?;
+        let name = speakers.device_name().to_string();
+        *self = Some(speakers);
+        Ok(name)
     }
 }
 

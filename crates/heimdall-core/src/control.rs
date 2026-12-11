@@ -135,18 +135,6 @@ pub fn allowed(command: &Command) -> bool {
     )
 }
 
-/// Where the socket is, for showing.
-pub fn socket_name() -> String {
-    #[cfg(unix)]
-    {
-        socket_path().display().to_string()
-    }
-    #[cfg(windows)]
-    {
-        pipe_name().unwrap_or_else(|e| format!("(no pipe: {e})"))
-    }
-}
-
 #[cfg(unix)]
 fn socket_path() -> std::path::PathBuf {
     if let Some(path) = std::env::var_os("HEIMDALL_SOCKET") {

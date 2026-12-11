@@ -222,7 +222,7 @@ pub(crate) fn invite_made_text(invite: &InviteInfo) -> String {
     format!(
         "Made invitation {}: it lets {people} sign up, until {}. Give them the link, or the code with this server's address. They are in the boxes below, and are shown only now.",
         invite.id,
-        engine::describe_time(invite.expires_at)
+        heimdall_core::history::when(invite.expires_at)
     )
 }
 
@@ -1237,12 +1237,12 @@ pub(crate) fn security_came(app: &Shared, event: SecurityEvent) {
                 for p in &status.passkeys {
                     let used = p
                         .last_used_at
-                        .map(|t| format!(", last used {}", engine::describe_time(t)))
+                        .map(|t| format!(", last used {}", heimdall_core::history::when(t)))
                         .unwrap_or_default();
                     view.passkeys.append(&format!(
                         "{}, added {}{used}",
                         p.name,
-                        engine::describe_time(p.created_at)
+                        heimdall_core::history::when(p.created_at)
                     ));
                 }
                 view.remove.enable(false);

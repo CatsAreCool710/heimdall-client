@@ -162,11 +162,6 @@ fn frame(kind: u8, body: &[u8]) -> Bytes {
     f.freeze()
 }
 
-/// A SHA-256 fingerprint in hex.
-fn unhex(text: &str) -> Option<Vec<u8>> {
-    (text.len() == 64).then(|| hex::decode(text).ok()).flatten()
-}
-
 async fn connect_quic(websocket: &str, doc: &QuicDoc) -> anyhow::Result<Link> {
     let url = reqwest::Url::parse(websocket)?;
     let host = match &doc.host {
@@ -189,7 +184,11 @@ async fn connect_quic(websocket: &str, doc: &QuicDoc) -> anyhow::Result<Link> {
         Some(hex) => builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(Pin {
-                sha256: unhex(hex).context("the certificate fingerprint is not valid")?,
+                // A SHA-256 fingerprint in hex.
+                sha256: hex::decode(hex)
+                    .ok()
+                    .filter(|b| b.len() == 32)
+                    .context("the certificate fingerprint is not valid")?,
                 provider,
             }))
             .with_no_client_auth(),
@@ -490,18 +489,6 @@ impl ServerCertVerifier for Pin {
         self.provider
             .signature_verification_algorithms
             .supported_schemes()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fingerprints() {
-        assert_eq!(unhex(&"ab".repeat(32)), Some(vec![0xab; 32]));
-        assert_eq!(unhex("abc"), None);
-        assert_eq!(unhex(&"zz".repeat(32)), None);
     }
 }
 

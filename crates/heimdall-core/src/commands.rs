@@ -543,7 +543,7 @@ fn account_security(sub: &str, args: &str) -> Input {
 
 /// What an answer about the account's second factors says, for a terminal.
 pub fn security_lines(event: &SecurityEvent) -> String {
-    let domain_time = crate::engine::describe_time;
+    let domain_time = crate::history::when;
     match event {
         SecurityEvent::Status { status } => {
             let mut lines = vec![if status.totp {
@@ -1087,12 +1087,10 @@ pub fn invite_made(invite: &InviteInfo, code: &str, link: &str) -> String {
     format!(
         "Invitation {} lets {people} sign up, until {}. Give them the link, or the code with this server's address. It is shown only now.\nLink: {link}\nCode: {code}",
         invite.id,
-        crate::engine::describe_time(invite.expires_at)
+        crate::history::when(invite.expires_at)
     )
 }
 
-/// How long to wait, from a word: 5m, 1h30m, 90s (jiff's friendly
-/// format), or a bare number of minutes.
 /// A turn's length: a bare number is seconds, or as in 90s or 2m.
 fn turn_seconds(word: &str) -> Option<u32> {
     match word.parse::<u32>() {
@@ -1104,6 +1102,8 @@ fn turn_seconds(word: &str) -> Option<u32> {
     }
 }
 
+/// How long to wait, from a word: 5m, 1h30m, 90s (jiff's friendly
+/// format), or a bare number of minutes.
 pub fn wait_seconds(word: &str) -> Option<u32> {
     let duration = match word.parse::<u32>() {
         Ok(minutes) => jiff::SignedDuration::from_mins(i64::from(minutes)),

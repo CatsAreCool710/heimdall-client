@@ -164,7 +164,7 @@ fn store_delete(name: &str) {
 
 /// The characters an address keeps in a file name: letters, digits and
 /// `@ . - _`. Others are percent-encoded, so two addresses never share a
-/// file; an address of only these has the name earlier versions gave it.
+/// file.
 const FILE_NAME_KEEPS: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
     .remove(b'@')
     .remove(b'.')
@@ -180,51 +180,9 @@ fn file_name(address: &str) -> Option<String> {
     (!name.chars().all(|c| c == '.')).then_some(name)
 }
 
-/// The file name earlier versions gave an address: every other character
-/// became `_`, so `a+b@x` and `a_b@x` shared one.
-fn old_file_name(address: &str) -> Option<String> {
-    let name: String = address
-        .trim()
-        .to_lowercase()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || "@.-_".contains(c) {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    (!name.chars().all(|c| c == '.')).then_some(name)
-}
-
-/// Moves what an earlier version kept in `dir` under an address's old
-/// file name to its new one, when only the old is there. `main` is the
-/// file that says whether anything is kept (`.db` for keys); `ends` are
-/// what goes with it.
-fn move_old_files(dir: &Path, address: &str, main: &str, ends: &[&str]) {
-    let (Some(old), Some(new)) = (old_file_name(address), file_name(address)) else {
-        return;
-    };
-    let file = |name: &str, end: &str| dir.join(format!("{name}{main}{end}"));
-    if old == new || !file(&old, "").exists() || file(&new, "").exists() {
-        return;
-    }
-    for end in ends {
-        let from = file(&old, end);
-        if from.exists()
-            && let Err(e) = std::fs::rename(&from, file(&new, end))
-        {
-            tracing::warn!("could not move {} to its new name: {e}", from.display());
-        }
-    }
-}
-
 /// Where a portable copy keeps an address's login token.
 fn token_file(data: &Path, address: &str) -> Option<PathBuf> {
-    let dir = data.join("tokens");
-    move_old_files(&dir, address, "", &[""]);
-    Some(dir.join(file_name(address)?))
+    Some(data.join("tokens").join(file_name(address)?))
 }
 
 /// Where a login token is kept as a file: in a portable copy's data
@@ -364,9 +322,7 @@ pub fn forget_token(address: &str) {
 /// such folder; keys then last one session.
 pub fn key_store(address: &str) -> Option<PathBuf> {
     let name = file_name(address)?;
-    let dir = data_dir()?.join("keys");
-    move_old_files(&dir, address, ".db", KEY_STORE_FILES);
-    Some(dir.join(format!("{name}.db")))
+    Some(data_dir()?.join("keys").join(format!("{name}.db")))
 }
 
 /// The key that encrypts an account's key store and history files on
@@ -452,18 +408,6 @@ fn store_key_entry(key_store: &Path) -> Option<String> {
     Some(format!("key store {}", key_store.file_name()?.to_str()?))
 }
 
-/// The files of a key store, after its `.db` name: the database, its
-/// journal, and the history kept next to it (see `history::path_for`).
-const KEY_STORE_FILES: &[&str] = &[
-    "",
-    ".key",
-    "-wal",
-    "-shm",
-    ".history",
-    ".history-wal",
-    ".history-shm",
-];
-
 /// The app's data folder: beside the program for a portable copy, else the
 /// user's (`%APPDATA%\Heimdall`, `~/.local/share/heimdall`).
 pub fn data_dir() -> Option<PathBuf> {
@@ -473,18 +417,12 @@ pub fn data_dir() -> Option<PathBuf> {
     if let Some(dir) = APP_DATA_DIR.get() {
         return Some(dir.clone());
     }
-    if cfg!(windows) {
-        // As the app has always found it, even if %APPDATA% was moved.
-        return std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .or_else(dirs::data_dir)
-            .map(|d| d.join("Heimdall"));
-    }
-    if cfg!(target_os = "macos") {
-        // Where earlier versions kept it, not ~/Library/Application Support.
-        return dirs::home_dir().map(|h| h.join(".local/share/heimdall"));
-    }
-    dirs::data_dir().map(|d| d.join("heimdall"))
+    let name = if cfg!(windows) {
+        "Heimdall"
+    } else {
+        "heimdall"
+    };
+    dirs::data_dir().map(|d| d.join(name))
 }
 
 /// A name for this device on the account page: the computer's name.
@@ -934,36 +872,15 @@ mod tests {
     }
 
     #[test]
-    fn file_names_are_one_per_address_and_keep_the_old_ones() {
-        // Ordinary addresses keep the names earlier versions gave them.
-        for a in ["kim@example.org", "Kim_Lee@Example.org", "a.b-c@x.test"] {
-            assert_eq!(file_name(a), old_file_name(a));
-        }
-        // These shared one name before.
-        assert_eq!(old_file_name("a+b@x.test"), old_file_name("a_b@x.test"));
+    fn file_names_are_one_per_address() {
+        assert_eq!(
+            file_name("Kim_Lee@Example.org").unwrap(),
+            "kim_lee@example.org"
+        );
         assert_ne!(file_name("a+b@x.test"), file_name("a_b@x.test"));
         assert_eq!(file_name("a+b@x.test").unwrap(), "a%2Bb@x.test");
         assert_eq!(file_name(".."), None);
         assert_eq!(file_name("../x").unwrap(), "..%2Fx");
-    }
-
-    #[test]
-    fn files_under_an_old_name_move_to_the_new_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let address = "a+b@x.test";
-        for end in ["", "-wal", ".history"] {
-            std::fs::write(dir.path().join(format!("a_b@x.test.db{end}")), end).unwrap();
-        }
-        move_old_files(dir.path(), address, ".db", KEY_STORE_FILES);
-        for end in ["", "-wal", ".history"] {
-            let moved = dir.path().join(format!("a%2Bb@x.test.db{end}"));
-            assert_eq!(std::fs::read_to_string(moved).unwrap(), end);
-            assert!(!dir.path().join(format!("a_b@x.test.db{end}")).exists());
-        }
-        // With both there, nothing moves.
-        std::fs::write(dir.path().join("a_b@x.test.db"), "old").unwrap();
-        move_old_files(dir.path(), address, ".db", KEY_STORE_FILES);
-        assert!(dir.path().join("a_b@x.test.db").exists());
     }
 
     #[test]

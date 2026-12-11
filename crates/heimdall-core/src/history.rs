@@ -219,13 +219,6 @@ impl HistoryItem {
         Some(format!("Reactions: {}", parts.join("; ")))
     }
 
-    /// Whether `from` reacted with `emoji`.
-    pub fn has_reaction(&self, from: &str, emoji: &str) -> bool {
-        self.reactions
-            .iter()
-            .any(|r| r.from == from && r.emoji == emoji)
-    }
-
     pub fn is_missed(&self) -> bool {
         matches!(self.kind, ItemKind::Voice { heard: false, .. })
     }
@@ -1870,9 +1863,10 @@ mod tests {
         h.move_room("old", "new").unwrap();
         let items = h.items("new", 10).unwrap();
         assert_eq!(items[0].reactions.len(), MAX_REACTIONS_EACH);
-        assert!(items[0].has_reaction(kim, "👍"));
+        let has = |r: &[Reaction]| r.iter().any(|r| r.from == kim && r.emoji == "👍");
+        assert!(has(&items[0].reactions));
         let item = h.react("new", "a", kim, "👍", false).unwrap().unwrap();
-        assert!(!item.has_reaction(kim, "👍"));
+        assert!(!has(&item.reactions));
     }
 
     #[test]

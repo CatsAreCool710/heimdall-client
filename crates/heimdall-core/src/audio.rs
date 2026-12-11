@@ -1948,13 +1948,13 @@ impl Playout {
     }
 
     /// Whether there is anything to play, or about to be.
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    #[cfg(target_os = "android")]
     fn busy(&self) -> bool {
         !self.tones.is_empty() || !self.voices.is_empty()
     }
 
     /// Drops everything waiting, as when the speakers cannot play it.
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    #[cfg(target_os = "android")]
     fn clear(&mut self) {
         self.tones.clear();
         self.voices.clear();
