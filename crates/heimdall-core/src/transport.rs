@@ -37,6 +37,10 @@ const QUIC_WAIT: Duration = Duration::from_secs(3);
 /// seconds and not a minute.
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_secs(20);
+/// Over the WebSocket, the server pings every 25 seconds: nothing at all
+/// for this long, and it is gone, though nothing said so. Without it a
+/// dead server was only noticed when something was sent.
+const WS_SILENCE: Duration = Duration::from_secs(60);
 /// A stream message waits this long after the last datagram, so the end of
 /// a turn cannot overtake the turn's last audio.
 const AFTER_AUDIO: Duration = Duration::from_millis(60);
@@ -355,7 +359,10 @@ impl Link {
     pub(crate) async fn recv(&mut self) -> Option<Result<Frame, String>> {
         match self {
             Link::Ws { rx, .. } => loop {
-                return match rx.next().await? {
+                let Ok(next) = tokio::time::timeout(WS_SILENCE, rx.next()).await else {
+                    return Some(Err("the server stopped answering".into()));
+                };
+                return match next? {
                     Ok(Message::Text(t)) => Some(Ok(Frame::Text(t.to_string()))),
                     Ok(Message::Binary(b)) => Some(Ok(Frame::Binary(b.to_vec()))),
                     Ok(Message::Close(_)) => None,

@@ -486,6 +486,9 @@ pub enum Command {
     /// From the microphone, with VOX on: you started speaking (true) or
     /// stopped (false).
     VoiceHeard(bool),
+    /// From the microphone: this device could not keep up with the
+    /// microphone's own processing, which is off for the rest of the turn.
+    MicTooSlow,
     /// The microphone and speakers to use, by name from
     /// [`crate::audio::input_devices`] and
     /// [`crate::audio::output_devices`]; `None` for the default. They
@@ -1374,6 +1377,40 @@ const INVITE_DAYS: u64 = 30;
 /// How far a note's time may be from ours: clocks differ a little.
 const NOTE_FRESH_SECONDS: u64 = 300;
 
+/// A difference from the server's clock this big is said: well inside
+/// [`NOTE_FRESH_SECONDS`], so it is said before it matters.
+const CLOCK_SAY_SECONDS: u64 = 120;
+
+/// How often notes from one sender that were not believed for their time
+/// are said.
+const CLOCK_TOLD_EVERY: Duration = Duration::from_secs(600);
+
+/// How long a difference between clocks is, in words: "12 minutes",
+/// "3 days 4 hours".
+fn gap_words(seconds: u64) -> String {
+    use jiff::fmt::friendly::{Designator, Spacing, SpanPrinter};
+    let span = jiff::Span::new()
+        .seconds(
+            i64::try_from(seconds)
+                .unwrap_or(i64::MAX)
+                .min(3_000_000_000),
+        )
+        .round(
+            jiff::SpanRound::new()
+                .largest(jiff::Unit::Day)
+                .smallest(jiff::Unit::Minute)
+                .days_are_24_hours(),
+        );
+    match span {
+        Ok(span) => SpanPrinter::new()
+            .designator(Designator::Verbose)
+            .spacing(Spacing::BetweenUnitsAndDesignators)
+            .comma_after_designator(false)
+            .span_to_string(&span),
+        Err(_) => format!("{} minutes", seconds / 60),
+    }
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1735,6 +1772,11 @@ struct Session<'a, M: Mic, S: Speaker> {
     /// No voices play: from [`crate::audio_settings`] when the session
     /// starts, and as [`Command::SetDeafened`] changes it.
     deafened: bool,
+    /// When each sender's notes were last said not to be believed for
+    /// their time, so it is said once in a while, not for every one.
+    clock_told: HashMap<String, Instant>,
+    /// Said this session that the device could not keep up.
+    told_too_slow: bool,
     /// The turn on was started by VOX, so VOX ends it.
     vox_turn: bool,
     /// When we asked for the floor, to give up if no answer comes.
@@ -2172,6 +2214,7 @@ fn offline_command<S: Speaker>(
         // Nothing is on, and nothing is asked of the server.
         Command::TalkStop
         | Command::VoiceHeard(_)
+        | Command::MicTooSlow
         | Command::StopPlaying
         | Command::History(_)
         | Command::MarkHeard { .. }
@@ -2830,6 +2873,8 @@ async fn session<M: Mic, S: Speaker>(
         talk: Talk::Idle,
         deafened: crate::audio_settings::get().deafened,
         vox_turn: false,
+        clock_told: HashMap::new(),
+        told_too_slow: false,
         asked_at: None,
         held: Vec::new(),
         seq: 0,
@@ -4421,6 +4466,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         let stamped: Stamped = serde_json::from_str(&signed.body).ok()?;
         if stamped.at.abs_diff(unix_now()) > NOTE_FRESH_SECONDS {
             tracing::warn!(at = stamped.at, "a stale note, perhaps replayed");
+            self.note_off_clock(&member.address, stamped.at as i64 - unix_now() as i64);
             return None;
         }
         // Someone still in the group who should not be (banned, not the
@@ -5378,6 +5424,43 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             }
             Err(_) => incoming.failed += 1,
         }
+    }
+
+    /// Says when this device's clock and the server's differ by enough
+    /// that others may not believe what it sends, or it them: signed notes
+    /// count only within [`NOTE_FRESH_SECONDS`] of the clock that opens
+    /// them. The server's time is only compared, never used.
+    fn compare_clocks(&mut self, server_now: i64) {
+        let off = unix_now() as i64 - server_now;
+        if off.unsigned_abs() <= CLOCK_SAY_SECONDS {
+            return;
+        }
+        let way = if off > 0 { "ahead of" } else { "behind" };
+        tracing::warn!(seconds = off, "this clock and the server's differ");
+        self.emit(Event::Warning(format!(
+            "This device's clock is {} {way} the server's. Set the right time: while clocks differ by over five minutes, others may not hear you, nor you them.",
+            gap_words(off.unsigned_abs())
+        )));
+    }
+
+    /// Something `address` signed was not believed for its time: says so,
+    /// once in a while, instead of it being missed unsaid.
+    fn note_off_clock(&mut self, address: &str, off: i64) {
+        let now = Instant::now();
+        if self
+            .clock_told
+            .get(address)
+            .is_some_and(|t| now.duration_since(*t) < CLOCK_TOLD_EVERY)
+        {
+            return;
+        }
+        self.clock_told.insert(address.to_string(), now);
+        let way = if off > 0 { "ahead of" } else { "behind" };
+        let who = self.display(address);
+        self.say(format!(
+            "Something {who} sent was not played or shown: it was signed {} {way} this device's clock. One of your clocks is wrong, or it was sent again by someone else.",
+            gap_words(off.unsigned_abs())
+        ));
     }
 
     /// Turns hands-free on or off, and keeps it for next time.
@@ -6606,6 +6689,15 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 Vec::new()
             }
             Command::VoiceHeard(speaking) => self.voice_heard(speaking),
+            Command::MicTooSlow => {
+                if !self.told_too_slow {
+                    self.told_too_slow = true;
+                    self.emit(Event::Warning(
+                        "This device could not keep up with echo cancellation, automatic gain and noise suppression, so they were off for the rest of that turn. Turn some off in the audio settings if it happens again.".into(),
+                    ));
+                }
+                Vec::new()
+            }
             Command::UseDevices {
                 microphone,
                 speakers,
@@ -6837,8 +6929,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 motd,
                 history,
                 keep,
+                now: server_now,
                 ..
             } => {
+                if let Some(server_now) = server_now {
+                    self.compare_clocks(server_now);
+                }
                 if let Some(why) = self.wrong_account(&name, &address, &domain) {
                     tracing::warn!("the server logged in another account than asked");
                     self.end = Some(why);
@@ -7763,8 +7859,11 @@ impl OptionalMic {
     /// VOX tells the engine, through its commands.
     fn hear(&self, mic: &crate::audio::Capture) {
         let voice = self.voice.clone();
-        mic.on_voice(move |speaking| {
-            let _ = voice.send(Command::VoiceHeard(speaking));
+        mic.on_news(move |news| {
+            let _ = voice.send(match news {
+                crate::audio::MicNews::Speaking(on) => Command::VoiceHeard(on),
+                crate::audio::MicNews::TooSlow => Command::MicTooSlow,
+            });
         });
     }
 }
@@ -7847,7 +7946,15 @@ impl<T: Speaker> Speaker for Option<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::server_url;
+    use super::{gap_words, server_url};
+
+    #[test]
+    fn a_gap_between_clocks_reads_in_words() {
+        assert_eq!(gap_words(720), "12 minutes");
+        assert_eq!(gap_words(3 * 86_400 + 4 * 3600 + 20), "3 days 4 hours");
+        assert_eq!(gap_words(60), "1 minute");
+        assert_eq!(gap_words(1_800_000_000).split(' ').nth(1), Some("days"));
+    }
 
     #[test]
     fn keys_are_renewed_by_age_or_by_use() {

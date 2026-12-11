@@ -339,8 +339,19 @@ pub struct Capture {
     voice: VoiceHook,
 }
 
-/// Told when VOX hears you start speaking (true) and stop (false).
-type VoiceHook = Arc<Mutex<Option<Box<dyn Fn(bool) + Send>>>>;
+/// What the microphone has to tell the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicNews {
+    /// VOX heard you start speaking (true), or stop (false).
+    Speaking(bool),
+    /// This device could not keep up with the microphone's own
+    /// processing (echo cancellation, automatic gain, noise suppression),
+    /// so it is off for the rest of the turn.
+    TooSlow,
+}
+
+/// Where [`MicNews`] goes.
+type VoiceHook = Arc<Mutex<Option<Box<dyn Fn(MicNews) + Send>>>>;
 
 impl Capture {
     /// Starts the default microphone. Each encoded 20 ms Opus packet is sent
@@ -449,7 +460,17 @@ impl Capture {
     /// With VOX on, `heard` is told when you start speaking and when you
     /// stop: the engine starts and ends a turn on it.
     pub fn on_voice(&self, heard: impl Fn(bool) + Send + 'static) {
-        *self.voice.lock() = Some(Box::new(heard));
+        self.on_news(move |news| {
+            if let MicNews::Speaking(on) = news {
+                heard(on);
+            }
+        });
+    }
+
+    /// Everything the microphone has to tell: what [`Capture::on_voice`]
+    /// is told, and that this device could not keep up.
+    pub fn on_news(&self, news: impl Fn(MicNews) + Send + 'static) {
+        *self.voice.lock() = Some(Box::new(news));
     }
 
     /// Starts a turn, sent at `quality`.
@@ -722,6 +743,49 @@ impl MicEncoder {
     /// suppression the settings say now.
     pub fn reset(&mut self, quality: Quality) {
         *self = MicEncoder::with_quality(self.input_rate, quality);
+    }
+
+    /// Drops the microphone's own processing for the rest of the turn,
+    /// on a device that cannot keep up with it. Whether there was any.
+    fn lighten(&mut self) -> bool {
+        let had = self.processor.is_some() || self.denoiser.is_some();
+        if let Some(mut d) = self.denoiser.take() {
+            // What it held back is not lost.
+            let mut out = Vec::new();
+            d.drain(&mut out);
+            self.pending.extend(out);
+        }
+        self.processor = None;
+        had
+    }
+}
+
+/// Whether encoding keeps up with the microphone: the time it takes
+/// against the time the sound lasts, over a couple of seconds at a time.
+#[derive(Default)]
+struct Pace {
+    audio: std::time::Duration,
+    work: std::time::Duration,
+}
+
+impl Pace {
+    /// Judged over this much sound.
+    const WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+    /// Busier than this, it cannot keep up for long: what it falls behind
+    /// by would wait in the queue, and the turn lag ever more.
+    const MOST: f64 = 0.85;
+
+    /// One piece of sound, and how long it took; true once a window was
+    /// too busy.
+    fn took(&mut self, audio: std::time::Duration, work: std::time::Duration) -> bool {
+        self.audio += audio;
+        self.work += work;
+        if self.audio < Self::WINDOW {
+            return false;
+        }
+        let slow = self.work.as_secs_f64() > self.audio.as_secs_f64() * Self::MOST;
+        *self = Pace::default();
+        slow
     }
 }
 
@@ -1090,11 +1154,14 @@ fn encoder_thread(
     // the first word is whole. Never sent for a turn VOX did not start.
     let preroll_most = device_rate as usize * VOX_PREROLL_MS / 1000;
     let mut preroll: std::collections::VecDeque<f32> = std::collections::VecDeque::new();
-    let tell = |on: bool| {
+    let tell = |news: MicNews| {
         if let Some(heard) = &*voice.lock() {
-            heard(on);
+            heard(news);
         }
     };
+    let mut pace = Pace::default();
+    // Lightened this turn already.
+    let mut lightened = false;
 
     while let Ok(chunk) = chunks.recv() {
         match chunk {
@@ -1102,6 +1169,8 @@ fn encoder_thread(
                 turn = new;
                 sending = true;
                 encoder.reset(quality);
+                pace = Pace::default();
+                lightened = false;
                 let heard = vox.as_ref().is_some_and(VoxDetector::speaking);
                 let early: Vec<f32> = preroll.drain(..).collect();
                 if heard {
@@ -1122,14 +1191,14 @@ fn encoder_thread(
                         .then_some((settings.vox_sensitivity, settings.vox_hang_ms));
                     if vox.as_ref().map(VoxDetector::config) != wanted {
                         if vox.take().is_some_and(|v| v.speaking()) {
-                            tell(false);
+                            tell(MicNews::Speaking(false));
                         }
                         vox = wanted.map(|(s, h)| VoxDetector::new(device_rate, s, h));
                     }
                 }
                 if let Some(v) = &mut vox {
                     for heard in v.push(&samples) {
-                        tell(heard);
+                        tell(MicNews::Speaking(heard));
                     }
                 }
                 if !sending {
@@ -1140,7 +1209,21 @@ fn encoder_thread(
                     }
                     continue;
                 }
-                for frame in encoder.push(&samples) {
+                let started = std::time::Instant::now();
+                let frames = encoder.push(&samples);
+                let audio = std::time::Duration::from_secs_f64(
+                    samples.len() as f64 / f64::from(device_rate),
+                );
+                if pace.took(audio, started.elapsed()) && !lightened {
+                    lightened = true;
+                    if encoder.lighten() {
+                        tracing::warn!(
+                            "the device could not keep up: microphone processing off for this turn"
+                        );
+                        tell(MicNews::TooSlow);
+                    }
+                }
+                for frame in frames {
                     if packets.send(frame).is_err() {
                         return;
                     }
@@ -2532,6 +2615,33 @@ mod tests {
         drop(p);
         // Both off: nothing is done.
         assert!(Processor::new(&Default::default()).is_none());
+    }
+
+    #[test]
+    fn a_device_too_busy_to_keep_up_is_noticed() {
+        let ms = std::time::Duration::from_millis;
+        let mut pace = Pace::default();
+        // Busy, but keeping up.
+        for _ in 0..99 {
+            assert!(!pace.took(ms(20), ms(10)));
+        }
+        assert!(!pace.took(ms(20), ms(10)));
+        // Falling behind.
+        for _ in 0..99 {
+            assert!(!pace.took(ms(20), ms(19)));
+        }
+        assert!(pace.took(ms(20), ms(19)));
+        // Lightening keeps what was heard.
+        let settings = crate::audio_settings::AudioSettings {
+            noise_suppression: crate::audio_settings::NoiseSuppression::High,
+            ..Default::default()
+        };
+        let mut enc = MicEncoder::with_quality(SAMPLE_RATE, Quality::Standard);
+        enc.denoiser = Denoiser::new(settings.noise_suppression);
+        enc.push(&vec![0.1; 700]);
+        assert!(enc.lighten());
+        assert!(!enc.lighten());
+        assert!(enc.pending.len() >= 700 - nnnoiseless::DenoiseState::FRAME_SIZE);
     }
 
     #[test]
