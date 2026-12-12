@@ -314,7 +314,7 @@ do what the roles below it may; `help` lists what yours allows.
 |---------|-----|--------------|
 | `server`, `server reports` | Moderators | Shows what your role lets you see: reports waiting, numbered, for everyone on the staff; the settings, waiting requests, accounts and blocked channel names for admins and owners. New reports and requests are announced as they arrive. A report's quoted words are what the reporter copied, not proof. |
 | `server dismiss N` | Moderators | Deletes report N once it is dealt with. |
-| `server channels` | Moderators | Lists the server's channels: name (or ID, for an invite-only one), owners, members, who is online now, and who is kept out. Never what is said in them. |
+| `server channels` | Moderators | Lists the server's channels: name (or ID, for an invite-only one), owners, members, who is online now, and who is blocked from it. Never what is said in them. |
 | `server delete CHANNEL` (or `server close CHANNEL`) | Moderators | Deletes a channel for everyone, after asking: its history and settings are deleted, and this cannot be undone. |
 | `server channel-remove NAME from CHANNEL` | Moderators | Removes an account from a channel and stops it rejoining. |
 | `server channel-allow NAME in CHANNEL` | Moderators | Lets it rejoin. |
