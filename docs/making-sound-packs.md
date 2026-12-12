@@ -213,7 +213,7 @@ including any you set with **Change**, and the built-in sounds play again.
   or `sounds play N` and `sounds play` in a terminal client. On Android,
   each sound has **Preview**.
 - See which sounds are the pack's own: the list in **Settings** >
-  **Sounds** says "(the pack's own)" or "(built-in)", and `sounds show`
+  **Sounds** says "(the pack's own)" or "(built in)", and `sounds show`
   says "the pack's own" or "built in".
 - A file that will not load is named, with why, and the built-in sound
   plays in its place. The reason is one of "larger than 16 MB", "no sound

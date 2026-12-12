@@ -47,4 +47,5 @@ What changed in each release of the Heimdall desktop app and terminal clients. E
 - A terminal program controlling another Heimdall, a one-shot command and a script can set a conversation's volume for the account and turn voice activity on or off: `channel volume`, `contact volume`, `audio vox` and F7 in heimdall-tui are no longer refused.
 - `server invite create` from a terminal program controlling another Heimdall, or from a script, gets the new invite's link and code, and only the program that asked gets them.
 - `sounds off` with nothing after it turns every sound off, as the help says, instead of going back to the built-in sounds; `sounds on` turns every sound on again. The help lists `sounds style`, and says all that `settings report` saves.
+- In Settings, Sounds, Enter on the list of sounds plays the selected one, as the page says, instead of closing Settings. The list says "(built in)" and Use built-in says "built in again.", as the terminal clients do.
 - A program connecting to the control socket is told the contact requests waiting, whether you are deafened, whether voice activity is on, the lists' order and the server's name.

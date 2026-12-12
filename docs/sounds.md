@@ -111,9 +111,10 @@ See [the Settings dialog](desktop-app.md#the-settings-dialog).
 - **Sound volume (not voices)**: 0% to 100%, in steps of 10. **50% (the
   default)** to start with.
 - **Sounds (checked ones play)**: a list with a check box for each sound,
-  such as "Someone starts talking (built-in)" or "You can talk (the pack's
+  such as "Someone starts talking (built in)" or "You can talk (the pack's
   own)". All are checked to start with. Clear a check box to turn that
-  sound off.
+  sound off. Enter or a double-click on a sound plays it, as **Play**
+  does.
 - **Play**: plays the selected sound, even when it is off.
 - **Change...**: choose a WAV, OGG, FLAC or MP3 file for the selected
   sound. It is copied into the pack in use and played, and Heimdall says,
@@ -123,7 +124,7 @@ See [the Settings dialog](desktop-app.md#the-settings-dialog).
   **New pack...**.
 - **Use built-in**: removes the pack's own file for the selected sound, so
   the style's sound plays again. Heimdall says, for example, "You can
-  talk: built-in again."
+  talk: built in again."
 - **Play all**: plays every sound, one after another.
 - **New pack...**: asks for a name, "My sounds" to start with, and makes a
   pack from the built-in sounds of the style in use, then uses it.

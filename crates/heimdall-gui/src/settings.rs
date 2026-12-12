@@ -1154,7 +1154,7 @@ fn sounds_page(paged: &Paged, i: usize, app: &Shared) {
                 if row.own {
                     "the pack's own"
                 } else {
-                    "built-in"
+                    "built in"
                 }
             ));
             list.check(n as u32, row.on);
@@ -1232,6 +1232,22 @@ fn sounds_page(paged: &Paged, i: usize, app: &Shared) {
         if let Some(tone) = selected() {
             sounds::preview(tone);
         }
+    });
+    // Enter on the list plays the selected sound, as Play does, instead
+    // of pressing the dialog's OK. The dialog sees keys before the list.
+    paged.dialog.on_char_hook(move |event| {
+        if let WindowEventData::Keyboard(key) = &event
+            && matches!(key.get_key_code(), Some(WXK_RETURN | WXK_NUMPAD_ENTER))
+            && !key.control_down()
+            && !key.alt_down()
+            && !key.shift_down()
+            && list.has_focus()
+            && let Some(tone) = selected()
+        {
+            sounds::preview(tone);
+            return;
+        }
+        event.skip(true);
     });
 
     let row = BoxSizer::builder(Orientation::Horizontal).build();
@@ -1349,7 +1365,7 @@ fn sounds_page(paged: &Paged, i: usize, app: &Shared) {
             match sounds::use_built_in(tone) {
                 Ok(()) => {
                     refresh();
-                    say(format!("{}: built-in again.", tone.describe()));
+                    say(format!("{}: built in again.", tone.describe()));
                 }
                 Err(e) => say(format!("Could not change it: {e:#}.")),
             }
