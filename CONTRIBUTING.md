@@ -129,7 +129,11 @@ Security, in the style of [Keep a Changelog](https://keepachangelog.com/en/1.1.0
 one line for each change someone using Heimdall would notice, in the
 words the apps use, with defaults stated ("off by default"). The user
 guide in `docs/` holds the details. Add the line in the same commit as
-the change; a change nobody would notice, such as a refactor, needs none.
+the change; a change nobody would notice, such as a refactor, needs none. Put what stops working with older apps,
+servers or protocol users under Breaking changes, and what someone
+has to do on moving to the version (a setting to change, an order to
+update in, a step before or after) under Upgrading. Both come first in
+the section, and only when the version has any.
 
 A dev build's notes list each commit since the dev build before, then
 the Unreleased section under "Changes since" the latest release, then a
