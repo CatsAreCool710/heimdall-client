@@ -133,6 +133,14 @@ the Apache License, version 2.0
 anyone may build their own app on them, keeping the copyright and
 license notices.
 
+The documentation, in `docs/`, is under the Creative Commons Attribution
+4.0 International license ([docs/LICENSE](docs/LICENSE)): anyone may share and adapt it,
+crediting Jeremiah Ticket and the Heimdall contributors. Code examples in
+it, such as commands and scripts, may also be used under the license of
+the code they work with.
+
+Copyright 2026 Jeremiah Ticket and the Heimdall contributors.
+
 ## Contributing
 
 See `CONTRIBUTING.md`: setting up (`scripts/setup-dev.sh`), the `dev` and

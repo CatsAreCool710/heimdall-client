@@ -97,3 +97,11 @@ protocol crates are under the Apache License, version 2.0
 ([crates/heimdall-core/LICENSE](../crates/heimdall-core/LICENSE)), so
 anyone may build their own app on them, keeping the copyright and license
 notices.
+
+The documentation, in `docs/`, is under the Creative Commons Attribution
+4.0 International license ([LICENSE](LICENSE)): anyone may share and adapt it,
+crediting Jeremiah Ticket and the Heimdall contributors. Code examples in
+it, such as commands and scripts, may also be used under the license of
+the code they work with.
+
+Copyright 2026 Jeremiah Ticket and the Heimdall contributors.
