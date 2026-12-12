@@ -1,32 +1,38 @@
 # Changelog
 
-All notable changes are listed here, newest first. It is written from the
-commit messages by [git-cliff](https://git-cliff.org); versions follow
-[Semantic Versioning](https://semver.org).
+What changed in each release of the Heimdall desktop app and terminal clients. Each version's changes are grouped as Added, Changed, Removed, Fixed and Security, in the style of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), one line each; the [user guide](docs/index.md) has the details. Dev builds also list their own commits. Versions follow [Semantic Versioning](https://semver.org).
 
-## [Unreleased]
+## [0.1.0] Unreleased
 
-The first version of the apps:
+### Added
 
-- heimdall-core, the engine every front end shares, and the desktop app,
-  built with native controls so screen readers work with it, speaking
-  announcements through them.
-- Channels and contacts, Echo to test with, talk tones, solo mode, status,
-  safety words to verify contacts, linking devices, recovery keys, and the
-  Channel menu for channel admins. Everything goes over one logged-in
-  connection, so bans hold: a banned account is told and the channel comes
-  off its list.
-- A Windows installer (NSIS, for the current user, no administrator rights)
-  and a portable zip that keeps all its data in its own folder, both
-  built by CI.
-- The push-to-talk key can be changed (File, Settings, Talking,
-  Push-to-talk key); keys the screen reader needs are refused.
-- Connections over QUIC first, so lost audio is skipped instead of
-  stalling and phones keep the connection across networks, falling back
-  to the WebSocket when UDP is blocked.
-- heimdall-cli, a terminal client for Linux made for console screen
-  readers: plain lines, F1 to talk, F10 to quit.
-  `--browser` logs in by allowing it on the server's web page instead of
-  typing the password into the terminal (shared by every Heimdall app).
-- A Windows build script that finds the build tools, a Linux script for
-  the build dependencies, and an Arch package.
+- The desktop app, built with native controls so screen readers work with it, speaking announcements through them; heimdall-cli, a terminal client made for console screen readers, with plain lines, F1 to talk and F10 to quit; and heimdall-tui, a terminal app with heading and status bars.
+- Push-to-talk in channels and with contacts, end-to-end encrypted, with talk tones, Reply to talk back to whoever talked last, and Talk or stop talking.
+- The push-to-talk key, the backtick by default, changeable in File, Settings; keys the screen reader needs are refused. A global push-to-talk key that works from any app, none by default, and a choice of holding it to talk or pressing it to start and stop.
+- Voice activity, off by default: talking starts when you speak and stops when you go quiet, with six sensitivities and how long a pause ends it.
+- Logging in with a password, a login link, two-step verification, or Log in with your browser through your server's web page, where passkeys and password managers work; `--browser` in the terminal client. A phone logs in with a QR code from the desktop app.
+- Creating an account, inviting people, changing the password, linking devices with a code, managing devices, and a recovery key, from every app.
+- Channels and Contacts on their own tabs, with who's online, unread messages and missed voice, pins on the account or this computer only, a choice of order, contact requests, and Echo to test with.
+- Messages, nudges, replies, reactions, the history of each conversation, and Play missed voice messages, which can play faster with their pitch kept.
+- Mute voice and Mute notifications for each conversation, its own volume on this computer, Deafen, and Who can hear.
+- Status: Available, Away, Busy or Invisible, with a profile, and Away when idle.
+- Safety words to verify a contact.
+- Settings, Input and Output: the microphone and output devices and their volumes, noise suppression, echo cancellation and automatic gain, off by default, six voice qualities from Ultra low to High, what happens when this device is too slow, and full or half duplex.
+- Sounds: built-in sound styles, Dispatch radio by default, sound packs, each sound changeable or turned off, and sounds for replies, reactions, contact requests and deafening.
+- Desktop notifications, the notification area, emoji, and starting at login.
+- Server roles, Owner, Admin and Moderator, each with the server's tools they may use under Admin: Reports, channels, sign-ups, accounts and their roles, bot requests, announcements and the message of the day, and restarts; Server settings for owners, with the server's name and its talk time limit.
+- Channel staff levels, Owner, Admin and Moderator, and the Channel menu for them: kick, ban, the channel's settings with its own talk time limit, invite-only or public, its staff, and Delete channel for its owner.
+- Report someone to the server's moderators, from a contact or their message.
+- A control socket that scripts and other programs use to work a running Heimdall.
+- A Windows installer, for the current user with no administrator rights, that updates an installed Heimdall in place; a portable zip that keeps all its data in its own folder; a Linux download; and Arch packages.
+- Connecting over QUIC first, so lost audio is skipped instead of stalling, falling back to the WebSocket when UDP is blocked, and keeping the session through a lost connection.
+- Each build's version, commit and protocol, in `heimdall --version` and Help, About Heimdall.
+- A user guide, in docs/, with a guide to making sound packs.
+
+### Changed
+
+- Every built-in sound, in every style, plays equally loud.
+
+### Fixed
+
+- A browser login stays logged in when Stay logged in is checked, asks whether to stay logged in when it wasn't, and sets up a first device's keys.
