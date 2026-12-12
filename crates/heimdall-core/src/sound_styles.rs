@@ -8,14 +8,15 @@
 //!
 //! The sounds are made, with how each is felt, by
 //! `tools/sounds/render_sounds.py`, which writes them to `sounds/` and the
-//! table that embeds them, `sound_styles/built_in.rs`.
+//! table that embeds them, `sound_styles/built_in.rs`. Every one of every
+//! style is made equally loud.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 use parking_lot::Mutex;
 
-use crate::audio::{Tone, make_tone, notes};
+use crate::audio::Tone;
 
 mod built_in;
 
@@ -158,38 +159,7 @@ pub fn feel(tone: Tone) -> Vec<Pulse> {
 
 /// How a sound of a style is felt.
 pub fn feel_in(style: SoundStyle, tone: Tone) -> Vec<Pulse> {
-    match style.source(tone) {
-        SoundStyle::Classic => classic_feel(tone),
-        source => built_in::feel(source, tone).to_vec(),
-    }
-}
-
-/// Notes closer than this are felt as one.
-const MERGE_MS: u32 = 40;
-/// The most pulses a vibration has.
-const MAX_PULSES: usize = 4;
-
-/// A classic sound's vibration, from its notes: each note a thud, or a rise
-/// or fall from the note before; as the generator does for the others.
-fn classic_feel(tone: Tone) -> Vec<Pulse> {
-    let mut out: Vec<Pulse> = Vec::new();
-    let mut at = 0;
-    let mut last: Option<f32> = None;
-    for &(hz, ms) in notes(tone) {
-        if hz > 0.0 {
-            let feel = match last {
-                Some(before) if hz > before * 1.02 => Feel::Rise,
-                Some(before) if hz < before / 1.02 => Feel::Fall,
-                _ => Feel::Thud,
-            };
-            last = Some(hz);
-            if out.last().is_none_or(|p| at - p.at_ms >= MERGE_MS) && out.len() < MAX_PULSES {
-                out.push(Pulse { at_ms: at, feel });
-            }
-        }
-        at += ms;
-    }
-    out
+    built_in::feel(style.source(tone), tone).to_vec()
 }
 
 /// Built-in sounds already decoded, at [`RATE`].
@@ -204,15 +174,12 @@ pub(crate) fn samples(tone: Tone, rate: u32) -> Vec<f32> {
 /// A built-in sound of a style, at `rate`.
 pub(crate) fn samples_in(style: SoundStyle, tone: Tone, rate: u32) -> Vec<f32> {
     let source = style.source(tone);
-    if source == SoundStyle::Classic {
-        return make_tone(tone, rate);
-    }
     let decoded = DECODED.lock().get(&(source, tone)).cloned();
     let decoded = match decoded {
         Some(d) => d,
         None => {
             let Some(bytes) = built_in::file(source, tone) else {
-                return make_tone(tone, rate);
+                return Vec::new();
             };
             match crate::sounds::decode_built_in(bytes) {
                 Ok((from, samples)) => {
@@ -222,7 +189,7 @@ pub(crate) fn samples_in(style: SoundStyle, tone: Tone, rate: u32) -> Vec<f32> {
                 }
                 Err(e) => {
                     tracing::warn!(sound = tone.name(), "built-in sound would not load: {e:#}");
-                    return make_tone(tone, rate);
+                    return Vec::new();
                 }
             }
         }
@@ -233,6 +200,9 @@ pub(crate) fn samples_in(style: SoundStyle, tone: Tone, rate: u32) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The most pulses a vibration has, as the generator makes them.
+    const MAX_PULSES: usize = 4;
 
     #[test]
     fn every_style_is_listed_and_reads_back_from_its_word() {
@@ -272,12 +242,10 @@ mod tests {
                     seconds > 0.01 && seconds <= 1.5,
                     "{style:?} {tone:?}: {seconds} s"
                 );
-                if style != SoundStyle::Classic {
-                    assert!(
-                        built_in::file(style.source(tone), tone).is_some(),
-                        "{style:?} {tone:?} has no file"
-                    );
-                }
+                assert!(
+                    built_in::file(style.source(tone), tone).is_some(),
+                    "{style:?} {tone:?} has no file"
+                );
                 let feel = feel_in(style, tone);
                 assert!((1..=MAX_PULSES).contains(&feel.len()), "{style:?} {tone:?}");
             }
@@ -333,7 +301,7 @@ mod tests {
     #[test]
     fn classic_sounds_are_felt_from_their_notes() {
         assert_eq!(
-            classic_feel(Tone::IncomingStart),
+            feel_in(SoundStyle::Classic, Tone::IncomingStart),
             [
                 Pulse {
                     at_ms: 0,
@@ -345,8 +313,8 @@ mod tests {
                 }
             ]
         );
-        assert_eq!(classic_feel(Tone::Busy).len(), 2);
-        assert!(classic_feel(Tone::Announcement).len() <= MAX_PULSES);
+        assert_eq!(feel_in(SoundStyle::Classic, Tone::Busy).len(), 2);
+        assert!(feel_in(SoundStyle::Classic, Tone::Announcement).len() <= MAX_PULSES);
     }
 
     #[test]

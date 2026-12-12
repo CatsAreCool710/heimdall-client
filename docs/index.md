@@ -41,6 +41,7 @@ history. Read the "Very experimental" section of the
   invisible, who can hear a conversation, mute notifications, mute voice,
   volume and read aloud.
 - [Sounds and sound packs](sounds.md).
+- [Making a sound pack](making-sound-packs.md).
 - [Troubleshooting](troubleshooting.md): logs and common problems.
 
 ## Elsewhere

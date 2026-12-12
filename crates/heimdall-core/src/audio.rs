@@ -119,9 +119,6 @@ pub fn packet_duration(codec: Codec, packet: &[u8]) -> std::time::Duration {
 /// last word is not clipped.
 const HANG_MS: u64 = 200;
 
-/// Volume of the transmission tones, 0 to 1.
-const TONE_VOLUME: f32 = 0.2;
-
 // ---------------------------------------------------------------------------
 // Resampling
 // ---------------------------------------------------------------------------
@@ -2309,106 +2306,6 @@ where
     Ok(stream)
 }
 
-/// A classic sound's notes: (frequency in Hz, length in ms), with
-/// frequency 0 meaning a gap. Its vibration is made from them, so what is
-/// felt follows what is heard (see [`crate::sound_styles::feel`]).
-pub fn notes(tone: Tone) -> &'static [(f32, u32)] {
-    match tone {
-        Tone::IncomingStart => &[(880.0, 50), (1320.0, 70)],
-        Tone::IncomingEnd => &[(1320.0, 50), (880.0, 70)],
-        Tone::Granted => &[(1046.5, 90)],
-        Tone::OwnEnd => &[(784.0, 60)],
-        Tone::Busy => &[(420.0, 140), (0.0, 80), (420.0, 140)],
-        // A rising chord, and the same falling further.
-        Tone::Connected => &[(523.3, 60), (659.3, 60), (784.0, 100)],
-        Tone::ConnectionLost => &[(784.0, 60), (659.3, 60), (523.3, 60), (392.0, 140)],
-        // Two short notes apart, so they do not sound like someone talking.
-        Tone::ContactOnline => &[(740.0, 40), (0.0, 30), (987.8, 60)],
-        Tone::ContactOffline => &[(987.8, 40), (0.0, 30), (740.0, 60)],
-        Tone::CutOff => &[(784.0, 70), (0.0, 30), (523.3, 70), (0.0, 30), (392.0, 120)],
-        Tone::TimeWarning => &[
-            (1568.0, 40),
-            (0.0, 50),
-            (1568.0, 40),
-            (0.0, 50),
-            (1568.0, 40),
-        ],
-        Tone::Invitation => &[
-            (1318.5, 60),
-            (0.0, 30),
-            (1568.0, 60),
-            (0.0, 30),
-            (2093.0, 90),
-        ],
-        Tone::KeysChanged => &[
-            (330.0, 120),
-            (0.0, 40),
-            (330.0, 120),
-            (0.0, 40),
-            (262.0, 200),
-        ],
-        // Two quick high notes: short, so it rides over talk.
-        Tone::Message => &[(1760.0, 35), (0.0, 25), (2093.0, 45)],
-        Tone::MessageSent => &[(1568.0, 30)],
-        // The message notes, and one higher: it is to you.
-        Tone::Reply => &[
-            (1760.0, 35),
-            (0.0, 25),
-            (2093.0, 35),
-            (0.0, 25),
-            (2637.0, 50),
-        ],
-        // A quick upward blip.
-        Tone::Reaction => &[(1318.5, 30), (1975.5, 45)],
-        // Down for quiet, up for sound again.
-        Tone::Deafened => &[(659.3, 60), (0.0, 20), (440.0, 100)],
-        Tone::Undeafened => &[(440.0, 60), (0.0, 20), (659.3, 100)],
-        // A short high tick, as a channel knob.
-        Tone::ChannelChanged => &[(2093.0, 25)],
-        // The invitation's notes, coming back down.
-        Tone::ContactRequest => &[
-            (1318.5, 60),
-            (0.0, 30),
-            (1568.0, 60),
-            (0.0, 30),
-            (1318.5, 90),
-        ],
-        // A knock, knock.
-        Tone::Nudge => &[(392.0, 50), (0.0, 70), (392.0, 50), (0.0, 140), (587.3, 90)],
-        Tone::Missed => &[(659.3, 70), (0.0, 40), (523.3, 70), (0.0, 40), (659.3, 110)],
-        // A fanfare, lower than the invitation.
-        Tone::Announcement => &[
-            (523.3, 80),
-            (0.0, 20),
-            (659.3, 80),
-            (0.0, 20),
-            (784.0, 80),
-            (0.0, 20),
-            (1046.5, 160),
-        ],
-    }
-}
-
-/// Builds a classic sound from its [`notes`].
-pub(crate) fn make_tone(tone: Tone, rate: u32) -> Vec<f32> {
-    let mut out = Vec::new();
-    for &(freq, ms) in notes(tone) {
-        let n = (rate * ms / 1000) as usize;
-        // 5 ms fade in and out so the beeps do not click.
-        let fade = ((rate / 200) as usize).min(n / 2).max(1);
-        for i in 0..n {
-            if freq == 0.0 {
-                out.push(0.0);
-                continue;
-            }
-            let env = (i.min(n - 1 - i) as f32 / fade as f32).min(1.0);
-            let t = i as f32 / rate as f32;
-            out.push((t * freq * std::f32::consts::TAU).sin() * TONE_VOLUME * env);
-        }
-    }
-    out
-}
-
 /// The microphones there are, by the names [`crate::audio_settings`]
 /// keeps.
 #[cfg(target_os = "android")]
@@ -2804,19 +2701,6 @@ mod tests {
         assert_eq!(dec.decode(600, &packet).len(), FRAME_SAMPLES);
         assert_eq!(dec.decode(601, &packet).len(), FRAME_SAMPLES);
         assert!(dec.decode(300, &packet).is_empty());
-    }
-
-    #[test]
-    fn tones_are_quiet_and_sized() {
-        let t = make_tone(Tone::Busy, 48_000);
-        assert_eq!(t.len(), 48 * (140 + 80 + 140));
-        assert!(t.iter().all(|s| s.abs() <= TONE_VOLUME));
-        // Every tone is short, so a few fit in the queue.
-        for tone in Tone::ALL {
-            let t = make_tone(tone, 48_000);
-            assert!(!t.is_empty() && t.len() <= 48_000, "{tone:?}");
-            assert!(t.iter().all(|s| s.abs() <= TONE_VOLUME), "{tone:?}");
-        }
     }
 
     #[test]

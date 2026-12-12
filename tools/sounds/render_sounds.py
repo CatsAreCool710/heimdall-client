@@ -18,11 +18,17 @@ There are several sets, each a sound pack the apps can choose:
 - handheld: a consumer walkie-talkie's roger beep, squelch tail and keypad beeps.
 - dispatch: a business radio's talk permit, bonk, call alert and data burst at key-up.
 - digital: a digital radio's chirps and warbled squawks, as an encrypted channel sounds.
+- classic: plain sine beeps, Heimdall's first sounds.
 
 A radio set makes only the talking and channel sounds; the rest come from soft. Every sound is
 made here: none is a recording or a copy of a maker's sound.
 
-Needs numpy, scipy and soundfile (pip install numpy scipy soundfile). Run from the top of the
+Every sound of every set is made equally loud: measured as ITU-R BS.1770 loudness (as broadcast
+loudness meters do, with 100 ms blocks so the shortest beeps count), and set to the one level that
+all of them reach with their peaks below -1 dBFS. The script reads each file back and stops if
+any is off by more than half a decibel.
+
+Needs numpy, scipy, soundfile and pyloudnorm (pip install numpy scipy soundfile pyloudnorm). Run from the top of the
 repository; it writes each set as a folder of OGG Vorbis files in heimdall-core's sounds folder,
 named for the engine's sounds, and heimdall-core's sound_styles/built_in.rs, which embeds them
 with their vibrations. Its randomness is seeded, so running it again writes the same sounds:
@@ -35,6 +41,7 @@ import sys
 import zlib
 
 import numpy as np
+import pyloudnorm
 import soundfile
 from scipy import signal
 
@@ -50,9 +57,15 @@ SOCIAL = [
     "message", "message_sent", "reply", "reaction", "nudge", "invitation", "contact_request",
     "announcement",
 ]
-# Heard often, so made 4 dB quieter than the rest.
-FREQUENT = {"message", "message_sent", "reaction", "incoming_start", "incoming_end", "own_end",
-            "channel_changed"}
+# Every sound is made this loud, or as loud as the quietest can be made without its peaks
+# going over PEAK_DB: all of them the same.
+TARGET_LUFS = -20.0
+PEAK_DB = -1.0
+# How far from the others a sound may come out, once encoded.
+LOUDNESS_TOLERANCE_DB = 0.5
+# Blocks this long measure loudness: short enough for a 25 ms beep, long enough to be heard as
+# one sound.
+LOUDNESS_BLOCK = 0.1
 
 # How long each kind of pulse lasts when the phone plays it as a plain vibration, in ms.
 PULSE_MS = {"thud": 90, "rise": 50, "fall": 50, "slowRise": 120, "spin": 60}
@@ -92,6 +105,14 @@ def square(f, dur, harmonics=9):
         if f * k < RATE / 2:
             out += np.sin(2 * np.pi * f * k * t) / k
     return out * envelope(dur, 0.002, 0.01)
+
+
+def sine(f, dur):
+    """A plain sine, faded in and out over 5 ms so it does not click: the classic beep."""
+    n = int(RATE * dur)
+    i = np.arange(n)
+    fade = max(1, min(RATE // 200, n // 2))
+    return np.sin(2 * np.pi * f * i / RATE) * np.minimum(np.minimum(i, n - 1 - i) / fade, 1.0)
 
 
 def sweep(f0, f1, dur, shape=tri):
@@ -307,7 +328,7 @@ def soft():
     out["missed"] = S("missed").pluck(0, note("E5")).pluck(0.1, note("C5")).pluck(0.2, note("G5"))  # T F R
     out["deafened"] = S("deafened").glide(0, note("E5"), note("C5"), 0.08).glide(0.1, note("C5"), note("A4"), 0.1)  # F F
     out["undeafened"] = S("undeafened").glide(0, note("A4"), note("C5"), 0.08).glide(0.1, note("C5"), note("E5"), 0.1)  # R R
-    out["channel_changed"] = S("channel_changed").click(0).pluck(0.01, note("G5"), 0.2, 0.6)  # T
+    out["channel_changed"] = S("channel_changed").click(0, 0.3).pluck(0.01, note("G5"), 0.2, 0.6)  # T
     return out
 
 
@@ -379,20 +400,88 @@ def digital():
     return out
 
 
-SETS = {"soft": soft, "handheld": handheld, "dispatch": dispatch, "digital": digital}
+# The classic beeps: (Hz, ms) one after another, 0 Hz for a gap.
+CLASSIC = {
+    "incoming_start": [(880.0, 50), (1320.0, 70)],
+    "incoming_end": [(1320.0, 50), (880.0, 70)],
+    "granted": [(1046.5, 90)],
+    "own_end": [(784.0, 60)],
+    "busy": [(420.0, 140), (0, 80), (420.0, 140)],
+    # A rising chord, and the same falling further.
+    "connected": [(523.3, 60), (659.3, 60), (784.0, 100)],
+    "connection_lost": [(784.0, 60), (659.3, 60), (523.3, 60), (392.0, 140)],
+    # Two short notes apart, so they do not sound like someone talking.
+    "contact_online": [(740.0, 40), (0, 30), (987.8, 60)],
+    "contact_offline": [(987.8, 40), (0, 30), (740.0, 60)],
+    "cut_off": [(784.0, 70), (0, 30), (523.3, 70), (0, 30), (392.0, 120)],
+    "time_warning": [(1568.0, 40), (0, 50), (1568.0, 40), (0, 50), (1568.0, 40)],
+    "invitation": [(1318.5, 60), (0, 30), (1568.0, 60), (0, 30), (2093.0, 90)],
+    "keys_changed": [(330.0, 120), (0, 40), (330.0, 120), (0, 40), (262.0, 200)],
+    # Two quick high notes: short, so it rides over talk.
+    "message": [(1760.0, 35), (0, 25), (2093.0, 45)],
+    "message_sent": [(1568.0, 30)],
+    # The message notes, and one higher: it is to you.
+    "reply": [(1760.0, 35), (0, 25), (2093.0, 35), (0, 25), (2637.0, 50)],
+    # A quick upward blip.
+    "reaction": [(1318.5, 30), (1975.5, 45)],
+    # Down for quiet, up for sound again.
+    "deafened": [(659.3, 60), (0, 20), (440.0, 100)],
+    "undeafened": [(440.0, 60), (0, 20), (659.3, 100)],
+    # A short high tick, as a channel knob.
+    "channel_changed": [(2093.0, 25)],
+    # The invitation's notes, coming back down.
+    "contact_request": [(1318.5, 60), (0, 30), (1568.0, 60), (0, 30), (1318.5, 90)],
+    # A knock, knock.
+    "nudge": [(392.0, 50), (0, 70), (392.0, 50), (0, 140), (587.3, 90)],
+    "missed": [(659.3, 70), (0, 40), (523.3, 70), (0, 40), (659.3, 110)],
+    # A fanfare, lower than the invitation.
+    "announcement": [(523.3, 80), (0, 20), (659.3, 80), (0, 20), (784.0, 80), (0, 20), (1046.5, 160)],
+}
+
+
+def classic():
+    """Heimdall's first sounds: plain beeps, each note felt as a thud, rise or fall."""
+    out = {}
+    for name, notes in CLASSIC.items():
+        score = Score(name)
+        at = 0.0
+        for hz, ms in notes:
+            if hz:
+                score.tone(at, hz, ms / 1000, shape=sine)
+            at += ms / 1000
+        out[name] = score
+    return out
+
+
+SETS = {"soft": soft, "handheld": handheld, "dispatch": dispatch, "digital": digital,
+        "classic": classic}
+# Sets whose sounds came before vibrations followed sounds: two may feel alike.
+FEEL_ALIKE_ALLOWED = {"classic"}
 
 
 # ── Levels and checks ───────────────────────────────────────────────────────────────────────
 
-def level(x, name):
-    """All at one loudness (RMS), frequent ones 4 dB quieter, with the peak kept below -1 dBFS."""
-    x = x - np.mean(x)
-    rms = np.sqrt(np.mean(x ** 2)) or 1.0
-    target = 10 ** ((-20 - (4 if name in FREQUENT else 0)) / 20)
-    x = x * target / rms
-    peak = np.max(np.abs(x))
-    limit = 10 ** (-1 / 20)
-    return x * (limit / peak) if peak > limit else x
+def loudness(x):
+    """ITU-R BS.1770 loudness in LUFS, in 100 ms blocks; a sound shorter than one is measured
+    with silence after it, as it is heard."""
+    n = int(LOUDNESS_BLOCK * RATE)
+    if len(x) < n:
+        x = np.concatenate([x, np.zeros(n - len(x))])
+    return pyloudnorm.Meter(RATE, block_size=LOUDNESS_BLOCK).integrated_loudness(x)
+
+
+def peak_db(x):
+    return 20 * np.log10(np.max(np.abs(x)))
+
+
+def loudest(x):
+    """How loud a sound can be made before its peak reaches PEAK_DB."""
+    return loudness(x) + PEAK_DB - peak_db(x)
+
+
+def level(x, target):
+    """The sound made `target` LUFS loud."""
+    return x * 10 ** ((target - loudness(x)) / 20)
 
 
 # A pause between pulses this long or longer is felt as one, and tells two shapes apart.
@@ -522,21 +611,48 @@ def main():
         missing = [n for n in TALKING + SOCIAL if n not in heard]
         if missing:
             problems.append(f"{set_name} has no sound for {', '.join(missing)}")
-        for names in check_unlike(heard):
+        for names in [] if set_name in FEEL_ALIKE_ALLOWED else check_unlike(heard):
             problems.append(f"in {set_name}, {' and '.join(names)} would feel the same: {' '.join(shape(heard[names[0]].pulses()))}")
+        made[set_name] = own
+        feel[set_name] = {name: heard[name].pulses() for name in sorted(own)}
+    # Every sound of every set as one loudness: the target, or what the quietest can reach.
+    raw = {(set_name, name): trimmed(score.audio() - np.mean(score.audio()))
+           for set_name, own in made.items() for name, score in own.items()}
+    target = min(TARGET_LUFS, min(loudest(x) for x in raw.values()))
+    heard_at = {}
+    for set_name, own in made.items():
         folder = SOUNDS_DIR / set_name
         folder.mkdir(parents=True, exist_ok=True)
         for old in folder.glob("*.ogg"):
             old.unlink()
         for name, score in own.items():
-            audio = trimmed(level(score.audio(), name))
+            audio = level(raw[(set_name, name)], target)
             if len(audio) > MAX_SECONDS * RATE:
                 problems.append(f"{set_name}/{name} is longer than {MAX_SECONDS} seconds")
             if name == "granted" and score.length() > MAX_GRANTED_SECONDS:
                 problems.append(f"{set_name}/granted is longer than {MAX_GRANTED_SECONDS} seconds")
-            write_ogg(folder / f"{name}.ogg", audio, name)
-        made[set_name] = sorted(own)
-        feel[set_name] = {name: heard[name].pulses() for name in sorted(own)}
+            path = folder / f"{name}.ogg"
+            # Encoding changes a short sound's loudness a little, and not in step with its
+            # gain: measured as the apps will hear it, decoded from the file, and if it is off,
+            # the gain within a decibel that comes out nearest is kept.
+            write_ogg(path, audio, name)
+            back, _ = soundfile.read(path)
+            if abs(loudness(back) - target) > LOUDNESS_TOLERANCE_DB / 4:
+                def heard(db):
+                    write_ogg(path, audio * 10 ** (db / 20), name)
+                    return abs(loudness(soundfile.read(path)[0]) - target)
+                best = min(np.arange(-10, 11) / 10, key=heard)
+                write_ogg(path, audio * 10 ** (best / 20), name)
+                back, _ = soundfile.read(path)
+            heard_at[f"{set_name}/{name}"] = (loudness(back), peak_db(back))
+    for name, (lufs, peak) in heard_at.items():
+        if abs(lufs - target) > LOUDNESS_TOLERANCE_DB:
+            problems.append(f"{name} is {lufs:.1f} LUFS, not {target:.1f}")
+        if peak > 0:
+            problems.append(f"{name} clips: its peak is {peak:.1f} dBFS")
+    spread = [lufs for lufs, _ in heard_at.values()]
+    print(f"{len(heard_at)} sounds at {target:.1f} LUFS: {min(spread):.2f} to {max(spread):.2f}")
+    made = {set_name: sorted(own) for set_name, own in made.items()}
     TABLE.parent.mkdir(parents=True, exist_ok=True)
     TABLE.write_text(rust_table(made, feel), encoding="utf-8", newline="\n")
     if problems:

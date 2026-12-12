@@ -24,6 +24,7 @@ NAME` chooses one (by name or the start of it: `sounds style hand`). The
 choice is saved for every Heimdall app on this computer.
 
 The sounds are made by `tools/sounds/render_sounds.py`; none is a recording.
+Every sound of every style is equally loud.
 
 ## Where packs go
 
@@ -43,6 +44,10 @@ file for plays the built-in one, so a pack can change only a few. A file
 that will not load is named, and its built-in sound plays instead.
 
 ## Making a pack
+
+[Making a sound pack](making-sound-packs.md) covers file formats, how loud
+to make each sound, what makes a good push-to-talk sound, and sharing a pack
+with phones too. In short:
 
 The easiest start is to write the built-in sounds out as a new pack, then
 replace the files you want:
