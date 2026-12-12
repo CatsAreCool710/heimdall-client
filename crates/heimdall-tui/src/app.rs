@@ -505,6 +505,9 @@ impl App {
                                 Secret::Token(token.clone()),
                                 Some(address.clone()),
                                 How {
+                                    // Used up like a link's: the server
+                                    // gives a device token to keep.
+                                    like_password: true,
                                     new_token: Some(token),
                                     temporary: !remember,
                                     ..How::default()

@@ -462,6 +462,51 @@ async fn logging_in_through_the_web_page() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_browser_login_kept_on_this_device_gets_a_login_to_save() {
+    use heimdall_core::oauth::BrowserLogin;
+    let server = start_server().await;
+    let addr = server.to_string();
+    let login = tokio::task::spawn_blocking(move || {
+        BrowserLogin::start(&addr, "kim@example.org", "Test terminal")
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let back = approve_in_browser(&server, &login.url, "Kim").await;
+    let waiting = tokio::task::spawn_blocking(move || {
+        login.finish(&AtomicBool::new(false), Duration::from_secs(10))
+    });
+    reqwest::get(&back).await.unwrap().text().await.unwrap();
+    let token = waiting.await.unwrap().unwrap();
+
+    // Asked to stay logged in: the browser's login is used up, and the
+    // app is handed the login to save in its place.
+    let dir = tempfile::tempdir().unwrap();
+    let login = |token, remember: bool| Login {
+        server: server.to_string(),
+        username: String::new(),
+        secret: Secret::Token(token),
+        remember_as: remember.then(|| "Test computer".to_string()),
+        key_store: Some(dir.path().join("kim.db")),
+        keep_trying: false,
+    };
+    let mut c = Client::start_with(login(token.clone(), true));
+    let Event::DeviceToken(saved) = c.wait(|e| matches!(e, Event::DeviceToken(_))).await else {
+        unreachable!()
+    };
+    c.wait(|e| matches!(e, Event::Connected { .. })).await;
+    assert_ne!(saved.expose(), token.expose());
+    drop(c);
+
+    // Next time, the saved login gets in; the browser's does not.
+    let mut again = Client::start_with(login(saved, false));
+    again.wait(|e| matches!(e, Event::Connected { .. })).await;
+    drop(again);
+    let mut used = Client::start_with(login(token, false));
+    used.wait(|e| matches!(e, Event::LoginRefused(_))).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_login_link_for_a_phone_logs_it_in_once() {
     let server = start_server().await;
     let mut kim = Client::logged_in(&server, "Kim").await;

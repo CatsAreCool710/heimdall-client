@@ -1010,7 +1010,8 @@ fn hosted(
         };
         skip_saved = false;
         let uses_password = matches!(secret, Secret::Password(_) | Secret::Signup { .. });
-        let temporary = from_browser.is_some() && !remember;
+        let browser = from_browser.is_some();
+        let temporary = browser && !remember;
         // Logging in on purpose with nothing served yet: in, or not, before
         // the input line opens, and what next is said here. So too for a
         // sign-up, which may not get in.
@@ -1033,7 +1034,9 @@ fn hosted(
             server: server.clone(),
             username: address.clone(),
             secret,
-            remember_as: (remember && (uses_password || from_link))
+            // A browser's login is used up like a link's: the server gives
+            // a device token in its place, to keep when remembering.
+            remember_as: (remember && (uses_password || from_link || browser))
                 .then(|| format!("{} (terminal)", links::device_label())),
             key_store: links::key_store(&address),
             keep_trying: false,

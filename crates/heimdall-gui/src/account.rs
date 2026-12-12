@@ -947,20 +947,35 @@ fn browser_finished(
     websocket: String,
     token: anyhow::Result<Hidden>,
 ) {
-    let mut a = app.borrow_mut();
-    a.browser_busy = false;
-    let token = match token {
-        Ok(token) => token,
-        Err(e) => {
+    let (frame, remember) = {
+        let mut a = app.borrow_mut();
+        a.browser_busy = false;
+        if let Err(e) = &token {
             a.status_line(&format!("{e:#}."));
             return;
         }
+        if a.engine.is_some() {
+            a.say("Already logging in another way, so the browser login was not used.");
+            return;
+        }
+        (a.w.frame, a.w.remember.is_checked())
     };
+    let Ok(token) = token else {
+        return;
+    };
+    // Not asked to stay logged in: asked now, once the browser is done.
+    let remember = remember
+        || confirm(
+            &frame,
+            "Logged in through the browser. Stay logged in on this computer, so Heimdall logs in by itself next time?",
+            "Stay logged in",
+        );
+    let mut a = app.borrow_mut();
     if a.engine.is_some() {
         a.say("Already logging in another way, so the browser login was not used.");
         return;
     }
-    let remember = a.w.remember.is_checked();
+    a.w.remember.set_value(remember);
     a.config.write_string("username", &address);
     a.config.write_bool("remember", remember);
     a.config.flush(false);
@@ -970,12 +985,14 @@ fn browser_finished(
         server: websocket,
         username: address,
         secret: Secret::Token(token.clone()),
-        remember_as: None,
+        // Named like any login kept on this computer, so the engine hands
+        // the login over to save rather than giving it back on closing.
+        remember_as: remember.then(links::device_label),
         key_store: None,
         keep_trying: false,
     });
-    // Kept like a device token when staying logged in; otherwise given
-    // back when the session ends.
+    // Kept like a device token when staying logged in (a new one from the
+    // server replaces it); otherwise given back when the session ends.
     if remember {
         a.tokens.pending = Some(token);
     } else {
