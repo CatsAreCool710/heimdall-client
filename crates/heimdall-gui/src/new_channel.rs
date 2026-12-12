@@ -49,6 +49,8 @@ pub fn ask(parent: &Frame, contacts: &[String]) -> Option<NewChannel> {
             "Only people with an invite: the server does not know its name",
         ],
     );
+    // Invite-only to start with: a channel is public only when chosen.
+    who.set_selection(1);
     let turns: Vec<&str> = TURNS.iter().map(|(l, _)| *l).collect();
     let turn = choice(&dialog, &sizer, "&Talk time limit", &turns);
     let presets = crate::retention_presets();

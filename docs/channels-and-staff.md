@@ -14,6 +14,10 @@ A channel is either:
 - **Invite-only**: only people with an invite or its link can join. The
   server does not know its name.
 
+A new channel is invite-only to start with, in the desktop app and the
+terminal clients. Make it public when you create it, or later in [Channel
+settings](#channel-settings).
+
 What is said in either kind is end-to-end encrypted. The server cannot
 hear or read it.
 
@@ -22,9 +26,9 @@ hear or read it.
 **Conversations** > **New channel...** (Ctrl+N) opens **New channel**:
 
 - **Name**.
-- **Who can join**: **Anyone on the server: they find it by its name**
-  (to start with), or **Only people with an invite: the server does not
-  know its name**.
+- **Who can join**: **Only people with an invite: the server does not
+  know its name** (to start with), or **Anyone on the server: they find
+  it by its name**.
 - **Talk time limit**: **The server's limit** (to start with), or 15
   seconds, 30 seconds, 1 minute, 2 minutes or 5 minutes.
 - **History kept on the server for offline members**: **The server's

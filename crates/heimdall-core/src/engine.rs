@@ -48,12 +48,14 @@ mod people;
 pub use moderation::Moderate;
 
 /// A new channel, and how it starts: see [`Command::NewChannel`].
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// Invite-only unless said otherwise.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewChannel {
     pub name: String,
     /// Only those invited can join, and the server does not know its
-    /// name; otherwise anyone on the server can find it and join.
-    #[serde(default)]
+    /// name; otherwise anyone on the server can find it and join. True
+    /// if not given.
+    #[serde(default = "invite_only_by_default")]
     pub invite_only: bool,
     /// Rules to set once it is made, as its admin: such as
     /// [`Moderate::TalkLimit`], [`Moderate::History`] and
@@ -65,6 +67,22 @@ pub struct NewChannel {
     pub invite: Vec<String>,
 }
 pub use people::{Hearer, describe_audience};
+
+/// New channels are invite-only unless made public.
+fn invite_only_by_default() -> bool {
+    true
+}
+
+impl Default for NewChannel {
+    fn default() -> NewChannel {
+        NewChannel {
+            name: String::new(),
+            invite_only: invite_only_by_default(),
+            rules: Vec::new(),
+            invite: Vec::new(),
+        }
+    }
+}
 
 /// How to log in.
 #[derive(Debug, Clone)]
@@ -382,7 +400,8 @@ pub enum Command {
     SetTalkMode(TalkMode),
     /// Add a channel that exists to the list.
     AddChannel(String),
-    /// Make a new channel and add it.
+    /// Make a new public channel and add it: anyone on the server can find
+    /// it by its name.
     CreateChannel(String),
     /// Make a new invite-only channel and add it: only those invited can
     /// join, and the server does not know its name.

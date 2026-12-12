@@ -1134,7 +1134,7 @@ Talking: F1, or Enter on an empty line, starts talking to the selected conversat
 Everyday: list (or l) numbers the conversations; go NAME or go NUMBER selects one, and a name can be shortened. msg TEXT writes to the selected conversation, msg NAME: TEXT to another. nudge [NAME] gets a contact's attention, or a whole channel's if you are on its staff.
   play [NAME] plays missed voice messages; play again repeats the last; play stop stops; missed says where they wait. solo [NAME] hears only that conversation; solo off hears them all. status available, away, busy or invisible, optionally followed by a status message. Invisible shows you offline to your contacts; the server still knows you are connected, and members of your conversations still see you in them.
 Commands come in groups: channel, contact, history, account, server, audio, sounds, settings. Each acts on the selected conversation unless you name one.
-Channels: channel create NAME, or channel create private NAME for an invite-only one. channel join NAME or LINK. channel leave [CHANNEL].
+Channels: channel create NAME creates an invite-only channel: only those invited can join, and the server does not know its name. channel create public NAME creates a public one, which anyone on the server can find by its name and join. channel join NAME or LINK. channel leave [CHANNEL].
   channel who, channel hear (who can hear, from the encryption, verified or not), channel info, channel share (its invite link), channel invite NAME. End with in CHANNEL for a channel other than the selected one, as in channel who in Lobby. ch is short for channel.
   channel mute and channel unmute mute or unmute its notifications (messages and nudges). channel voice off (or mute) mutes voice in it; channel voice on (or unmute) unmutes it. channel read on, off or default reads its messages aloud or not, whatever the app setting. channel volume PERCENT sets how loud it plays on every device of your account, 0 to 200, or default; a contact's own volume counts too. channel volume here PERCENT sets it for this computer only; channel volume here account follows the account's again. channel pin and channel unpin put it at the top of the lists or not, on every device; channel pin here and channel unpin here on this device only; channel pin here account follows the account's again.
   channel invites lists channel invites waiting; channel invites join N or decline N answers one; channel invites auto on joins those from verified contacts automatically, auto off has them wait.
@@ -1883,14 +1883,21 @@ fn channel_command(rest: &str, ctx: &Context) -> Input {
             "Type channel followed by create, join, who, hear, info, share, invite, invites, mute, voice or read; staff have more. help lists them."
                 .into(),
         ),
+        // Invite-only unless public is asked for.
         "create" | "new" => match args.split_once(char::is_whitespace) {
+            Some((first, name)) if first.eq_ignore_ascii_case("public") => {
+                Input::Engine(Command::CreateChannel(name.trim().to_string()))
+            }
             Some((first, name)) if first.eq_ignore_ascii_case("private") => {
                 Input::Engine(Command::CreatePrivateChannel(name.trim().to_string()))
             }
-            _ if args.is_empty() || args.eq_ignore_ascii_case("private") => {
+            _ if args.is_empty()
+                || args.eq_ignore_ascii_case("private")
+                || args.eq_ignore_ascii_case("public") =>
+            {
                 need("the channel's name")
             }
-            _ => Input::Engine(Command::CreateChannel(args.to_string())),
+            _ => Input::Engine(Command::CreatePrivateChannel(args.to_string())),
         },
         "join" | "add" if args.to_lowercase().starts_with("heimdall:") => {
             Input::Engine(Command::JoinLink(args.to_string()))
@@ -3432,10 +3439,16 @@ mod tests {
             run("channel create private Book club", None),
             Input::Engine(Command::CreatePrivateChannel(n)) if n == "Book club"
         ));
+        // Invite-only unless public is asked for.
         assert!(matches!(
             run("ch create Book club", None),
+            Input::Engine(Command::CreatePrivateChannel(n)) if n == "Book club"
+        ));
+        assert!(matches!(
+            run("channel create public Book club", None),
             Input::Engine(Command::CreateChannel(n)) if n == "Book club"
         ));
+        assert!(matches!(run("channel create public", None), Input::Say(_)));
         assert!(matches!(
             run("channel join heimdall://channel/example.org/Lab", None),
             Input::Engine(Command::JoinLink(_))

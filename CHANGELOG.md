@@ -40,6 +40,7 @@ What changed in each release of the Heimdall desktop app and terminal clients. E
 ### Changed
 
 - Every built-in sound, in every style, plays equally loud.
+- New channels are invite-only to start with: in the desktop app's New channel, Who can join starts at Only people with an invite; in the terminal clients, `channel create NAME` creates an invite-only channel and `channel create public NAME` a public one; and a script's `NewChannel` without `invite_only` is invite-only.
 
 ### Fixed
 

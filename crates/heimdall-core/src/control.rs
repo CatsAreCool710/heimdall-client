@@ -1498,6 +1498,21 @@ mod tests {
                 reply_to: None,
             }
         );
+        // A new channel is invite-only unless a script says otherwise.
+        let new = |json: &str| match serde_json::from_str::<Command>(json).unwrap() {
+            Command::NewChannel(new) => new,
+            other => panic!("{other:?}"),
+        };
+        let lab = new(r#"{"NewChannel":{"name":"Lab"}}"#);
+        assert!(lab.invite_only);
+        assert_eq!(
+            lab,
+            crate::engine::NewChannel {
+                name: "Lab".into(),
+                ..Default::default()
+            }
+        );
+        assert!(!new(r#"{"NewChannel":{"name":"Lab","invite_only":false}}"#).invite_only);
         let event = |e: &Event| serde_json::to_string(e).unwrap();
         assert_eq!(
             event(&Event::Talking {

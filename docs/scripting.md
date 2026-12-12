@@ -144,7 +144,7 @@ An item's `id` is its number on this computer, from an `Item` or
 | `{"AddChannel":"Lobby"}` | Joins a channel by name. |
 | `{"JoinLink":"LINK"}` | Joins a channel from its link. |
 | `{"CreateChannel":"NAME"}`, `{"CreatePrivateChannel":"NAME"}` | Creates a public or an invite-only channel. |
-| `{"NewChannel":{"name":"NAME","invite_only":false,"rules":[],"invite":[]}}` | Creates a channel and sets it up: `rules` are moderation requests to make once it exists (see `Moderate` below), and `invite` the contacts to invite. Only `name` is needed. |
+| `{"NewChannel":{"name":"NAME","invite_only":true,"rules":[],"invite":[]}}` | Creates a channel and sets it up: `invite_only` is `false` for a public channel, `rules` are moderation requests to make once it exists (see `Moderate` below), and `invite` the contacts to invite. Only `name` is needed; without `invite_only`, the channel is invite-only. |
 | `{"ChannelLink":"Lobby"}` | Asks for a channel's link, which comes as a `ChannelLink` event. |
 | `{"InviteToChannel":{"channel":"Lobby","who":"sam@example.org"}}` | Invites a contact to a channel. |
 | `{"AcceptInvitation":"ID"}`, `{"DeclineInvitation":"ID"}` | Answers a channel invite, by its `id` from the `Invitations` event. |

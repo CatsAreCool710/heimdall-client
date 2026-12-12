@@ -384,8 +384,8 @@ to type next.
 
 | Command | What it does |
 |---------|--------------|
-| `channel create NAME` (or `channel new`) | Creates a public channel. |
-| `channel create private NAME` | Creates an invite-only channel. |
+| `channel create NAME` (or `channel new`) | Creates an invite-only channel: only people with an invite or its link can join, and the server does not know its name. `channel create private NAME` does the same. |
+| `channel create public NAME` | Creates a public channel, which anyone on the server can find by its name and join. |
 | `channel join NAME` or `channel join LINK` (or `channel add`) | Joins a channel by name or link. |
 | `channel leave [CHANNEL]` | Leaves it. Leaving an invite-only channel asks first: rejoining needs a new invite, and its history on this computer is deleted. |
 | `channel who` | Says who is online in it. |
