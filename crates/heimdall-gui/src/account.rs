@@ -1666,10 +1666,17 @@ impl InvitesView {
 
 impl App {
     /// An invitation was made: its link and code go in their boxes, and
-    /// what it is for is said, without them.
-    pub(crate) fn invite_created(&mut self, invite: InviteInfo, code: String, link: String) {
+    /// what it is for is said, without them. One a script asked for is
+    /// that script's: only that it was made is said.
+    pub(crate) fn invite_created(
+        &mut self,
+        invite: InviteInfo,
+        code: String,
+        link: String,
+        scripted: bool,
+    ) {
         let said = invite_made_text(&invite);
-        match self.invites_view.clone() {
+        match self.invites_view.clone().filter(|_| !scripted) {
             Some(view) => {
                 view.link.change_value(&link);
                 view.code.change_value(&code);

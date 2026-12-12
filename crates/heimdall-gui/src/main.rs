@@ -1643,7 +1643,12 @@ impl App {
             }
             Event::Security(event) => account::soon(move |app| account::security_came(app, event)),
             Event::Devices(devices) => self.devices_came(devices),
-            Event::InviteCreated { invite, code, link } => self.invite_created(invite, code, link),
+            Event::InviteCreated {
+                invite,
+                code,
+                link,
+                scripted,
+            } => self.invite_created(invite, code, link, scripted),
             // Shown only when asked for here, not when a script asked.
             Event::LoginLink { link, seconds } => {
                 if std::mem::take(&mut self.phone_login_asked) {

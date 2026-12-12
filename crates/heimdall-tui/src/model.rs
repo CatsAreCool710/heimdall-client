@@ -1999,7 +1999,9 @@ impl Model {
                     }
                 }
             }
-            Event::InviteCreated { invite, code, link } => {
+            Event::InviteCreated {
+                invite, code, link, ..
+            } => {
                 if std::mem::take(&mut self.show_invites) {
                     self.say(commands::invite_made(&invite, &code, &link));
                 }
@@ -2976,6 +2978,7 @@ mod tests {
             invite: invite.clone(),
             code: "abcdefghijklmnop".into(),
             link: "heimdall://invite?domain=example.org&code=abcdefghijklmnop".into(),
+            scripted: false,
         };
         // Made by another program working this one: not shown here.
         let before = m.log.len();

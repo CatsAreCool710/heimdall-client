@@ -45,8 +45,9 @@ is not a request is ignored.
 As soon as you connect, Heimdall sends the current state, then every
 event as it happens. The current state is the newest of each of these, as
 far as there are any: `Connected` (or `Reconnecting`), `OwnStatus`,
-`OwnProfile`, `OwnBot`, `Admin` or `AdminChanged`, `Lists`,
-`Invitations`, `Missed`, `Talking`, `TalkTargets`, `Motd` and `Keep`.
+`OwnProfile`, `OwnBot`, `Deafened`, `ServerName`, `Vox`, `Admin` or
+`AdminChanged`, `Sort`, `Lists`, `Invitations`, `ContactRequests`,
+`Missed`, `Talking`, `TalkTargets`, `Motd` and `Keep`.
 
 For example:
 
@@ -159,6 +160,7 @@ An item's `id` is its number on this computer, from an `Item` or
 | `{"SetMuted":[TARGET,true]}` | Mute notifications, or with `false` unmute them. |
 | `{"SetVoiceMuted":[TARGET,true]}` | Mute voice, or with `false` unmute it. |
 | `{"SetReadAloud":[TARGET,true]}` | Reads its messages aloud, or not; `null` follows the app's own setting. |
+| `{"SetVolume":[TARGET,150]}` | A conversation's volume on every device of your account, 0 to 200; 100 plays it as it comes. A contact's is their voice everywhere, channels included. |
 | `{"SetLocalVolume":[TARGET,150]}` | This computer's own volume for a conversation, 0 to 200; `null` follows the account's. |
 | `{"SetPinned":[TARGET,true]}` | Pins a conversation on every device of your account, or not. |
 | `{"SetLocalPinned":[TARGET,true]}` | Pins it on this computer only, or not; `null` follows the account's. |
@@ -175,6 +177,7 @@ An item's `id` is its number on this computer, from an `Item` or
 | `{"SetDisplayName":"Sam Jones"}` | Sets your display name; `""` for none. |
 | `{"SetIdle":true}` | Says this computer is idle (`true`) or in use again (`false`); see [idle](#idle). |
 | `{"SetDeafened":true}` | Deafens you, or with `false` hears everyone again. |
+| `{"SetVox":true}` | Turns voice activity on, or with `false` off, on this computer. Off to start with. |
 | `{"UseDevices":{"microphone":"NAME","speakers":null}}` | The microphone and speakers to use, by name; `null` for the default. |
 | `{"SayListeners":true}` | Says who can hear as you start talking, or not. |
 | `{"Log":"Detailed"}` | Sets the diagnostic log's level: `"Off"`, `"Normal"`, `"Detailed"` or `"Everything"`, until Heimdall next starts. |
@@ -220,9 +223,12 @@ Their fields are the `AdminRequest` type in
 
 `{"Send":{"type":"invite","request":{"action":"list"}}}` lists server
 invites, and `{"action":"revoke","id":3}` revokes one;
-`{"action":"create","uses":1,"days":7}` creates one, but its code and
-link are not sent on the socket. `{"Send":{"type":"list_devices"}}` lists
-your devices, as a `Devices` event.
+`{"action":"create","uses":1,"days":7}` creates one. Its code and link
+come back as an `InviteCreated` event to your program only: no other
+program connected to the socket gets them, and the desktop app, when it
+runs Heimdall, says only "Created invite N."
+`{"Send":{"type":"list_devices"}}` lists your devices, as a `Devices`
+event.
 
 ## What the socket does not take
 
@@ -230,10 +236,9 @@ Not taken: linking a device, new keys, recovery, changing the password,
 logging out a device, logging out, two-step verification, and any other
 account request. Marking a contact verified and accepting a contact's new
 keys are not taken either: trusting someone's keys is for you to decide,
-after comparing safety words, not for a script. Setting a conversation's
-volume for your whole account (`SetVolume`) and voice activity (`SetVox`)
-are not taken. These are done in the program running Heimdall, which
-alone shows the codes and recovery key words they involve. A refused
+after comparing safety words, not for a script. These are done in the
+program running Heimdall, which alone shows the codes and recovery key
+words they involve. A refused
 request gets this back, to your program only:
 
 ```json
@@ -241,9 +246,10 @@ request gets this back, to your program only:
 ```
 
 Some events stay with the program running Heimdall too: the login token,
-a new recovery key, a login link for another device, two-step
-verification's setup key and backup codes, and a new server invite's code
-and link. On a device not linked yet, a program connected to the socket
+a new recovery key, a login link for another device, and two-step
+verification's setup key and backup codes. A new server invite's code
+and link go to no program on the socket unless it asked for that invite.
+On a device not linked yet, a program connected to the socket
 gets this instead of the code to link it:
 
 ```json
@@ -298,6 +304,7 @@ as `{"Say":"..."}`.
 | `AdminChanged` | Your place on the server's staff changed: `role`. |
 | `Admin` | For server staff, what their role lets them see: `pending`, `accounts`, `bots`, `settings`, `reports` and `blocked_names`. |
 | `ServerChannels` | For server staff, the server's channels. |
+| `InviteCreated` | To your program only, the server invite it asked for: `invite` (with `id`, `uses_left`, `used`, `created_at`, `expires_at` and `by`), `code`, `link` and `scripted`. The code and link are shown this once. |
 | `Devices` | Your logged-in devices, newest first. |
 | `Invites` | The server invites you may see. |
 | `PushKey` | The server's push key, or `null`; see [push](#push). |

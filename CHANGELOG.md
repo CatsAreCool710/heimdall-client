@@ -44,3 +44,6 @@ What changed in each release of the Heimdall desktop app and terminal clients. E
 ### Fixed
 
 - A browser login stays logged in when Stay logged in is checked, asks whether to stay logged in when it wasn't, and sets up a first device's keys.
+- A terminal program controlling another Heimdall, a one-shot command and a script can set a conversation's volume for the account and turn voice activity on or off: `channel volume`, `contact volume`, `audio vox` and F7 in heimdall-tui are no longer refused.
+- `server invite create` from a terminal program controlling another Heimdall, or from a script, gets the new invite's link and code, and only the program that asked gets them.
+- A program connecting to the control socket is told the contact requests waiting, whether you are deafened, whether voice activity is on, the lists' order and the server's name.

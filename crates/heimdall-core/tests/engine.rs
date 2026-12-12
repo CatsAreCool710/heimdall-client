@@ -2381,13 +2381,20 @@ async fn signing_up_with_an_invitation_from_an_admin() {
             days: None,
         },
     }));
-    let Event::InviteCreated { code, link, invite } = root
+    let Event::InviteCreated {
+        code,
+        link,
+        invite,
+        scripted,
+    } = root
         .wait(|e| matches!(e, Event::InviteCreated { .. }))
         .await
     else {
         unreachable!()
     };
     assert_eq!(invite.uses_left, 1);
+    // Asked for here, not by a program through the control socket.
+    assert!(!scripted);
     // The link is what the apps read when it is pasted.
     let Some(heimdall_core::links::HeimdallLink::Invite(parsed)) =
         heimdall_core::links::parse_link(&format!("<{link}>"))
@@ -2412,6 +2419,32 @@ async fn signing_up_with_an_invitation_from_an_admin() {
     }));
     root.wait(|e| matches!(e, Event::Invites(list) if list.is_empty()))
         .await;
+
+    // One a program asks for through the control socket is marked, so
+    // the socket gives its code to that program alone; the next one asked
+    // for here is not.
+    let create = || {
+        Command::Send(ClientMessage::Invite {
+            request: InviteRequest::Create {
+                uses: None,
+                days: None,
+            },
+        })
+    };
+    root.send(Command::Scripted(Box::new(create())));
+    root.wait(|e| matches!(e, Event::InviteCreated { scripted: true, .. }))
+        .await;
+    root.send(create());
+    root.wait(|e| {
+        matches!(
+            e,
+            Event::InviteCreated {
+                scripted: false,
+                ..
+            }
+        )
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -2178,7 +2178,9 @@ pub(crate) fn on_event(
                 }
             }
         }
-        Event::InviteCreated { invite, code, link } => {
+        Event::InviteCreated {
+            invite, code, link, ..
+        } => {
             if std::mem::take(&mut state.lock().show_invites) {
                 say(commands::invite_made(&invite, &code, &link));
             }

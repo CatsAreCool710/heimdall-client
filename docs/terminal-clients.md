@@ -825,9 +825,6 @@ is done the same way, with `account logout`.
 The same holds whenever a terminal program controls a Heimdall running
 elsewhere, the desktop app included. These are refused, with a message
 that they are done in the program running Heimdall: two-step
-verification, `contact
-verify`, `contact unverify` and `contact accept`, `channel volume
-PERCENT` and `contact volume PERCENT` (the `here` volumes work), and
-`audio vox` (and F7 in `heimdall-tui`). `server invite create` creates the
-invite, but its code and link are shown only in the program running
-Heimdall, if at all; create invites there.
+verification, `contact verify`, `contact unverify` and `contact accept`.
+`server invite create` shows the new invite's link and code only in the
+terminal program that asked for it.

@@ -18,7 +18,7 @@
 //! what changes the account's keys or this device's login is done in the
 //! program running Heimdall, and the secrets those show stay there.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -85,12 +85,14 @@ pub fn allowed(command: &Command) -> bool {
             | Command::DeclineInvitation(_)
             | Command::DeclineContact(_)
             | Command::SetVoiceMuted(..)
+            | Command::SetVolume(..)
             | Command::SetLocalVolume(..)
             | Command::SetPinned(..)
             | Command::SetLocalPinned(..)
             | Command::SetSort(_)
             | Command::SetLocalSort(_)
             | Command::SetDeafened(_)
+            | Command::SetVox(_)
             | Command::UseDevices { .. }
             | Command::SetAutoJoin(_)
             | Command::JoinLink(_)
@@ -358,10 +360,18 @@ const RECONNECTING: &str = "0a reconnecting";
 const TOLD: &str = "9 told";
 
 /// What the engine said that a client connecting later needs: the newest
-/// of each kind of state.
+/// of each kind of state. Also each connected client's own way in, for
+/// what is for one client alone.
 #[derive(Default)]
 struct State {
     latest: BTreeMap<&'static str, Event>,
+    /// Connected clients, by a number of their own.
+    clients: HashMap<u64, tokio::sync::mpsc::UnboundedSender<Event>>,
+    /// The number the next client gets.
+    next_client: u64,
+    /// The client that last asked for a server invite, which its code
+    /// goes to. The newest asker, as the engine marks the newest request.
+    invite_asker: Option<u64>,
 }
 
 impl State {
@@ -380,9 +390,15 @@ impl State {
             Event::OwnStatus(_) => "1 status",
             Event::OwnProfile { .. } => "1 profile",
             Event::OwnBot { .. } => "1 bot",
+            Event::Deafened(_) => "1 deafened",
+            Event::Vox(_) => "1 vox",
+            Event::ServerName(_) => "1 server name",
             Event::AdminChanged { .. } | Event::Admin { .. } => "2 admin",
+            // Before the lists, which it says the order of.
+            Event::Sort { .. } => "2 sort",
             Event::Lists { .. } => "3 lists",
             Event::Invitations { .. } => "4 invitations",
+            Event::ContactRequests { .. } => "4 requests",
             Event::Missed(_) => "5 missed",
             Event::Talking { .. } => "6 talking",
             Event::TalkTargets { .. } => "6 targets",
@@ -404,12 +420,13 @@ impl State {
     }
 }
 
-/// What of an engine event goes out on the socket. The login token, a
-/// login link for another device, the code for linking this device, a
-/// new recovery key, an authenticator app's secret and backup codes, and
-/// a new server invitation's code stay with the program running
-/// Heimdall, which shows them: account commands are its alone, and none
-/// of them is for scripts.
+/// What of an engine event goes out to every client on the socket. The
+/// login token, a login link for another device, the code for linking
+/// this device, a new recovery key, and an authenticator app's secret and
+/// backup codes stay with the program running Heimdall, which shows them:
+/// account commands are its alone, and none of them is for scripts. A new
+/// server invitation's code goes only to the client that asked for it
+/// (see [`Hub::publish`]), never to all.
 fn for_socket(event: &Event) -> Option<Event> {
     match event {
         Event::DeviceToken(_)
@@ -454,8 +471,18 @@ impl Hub {
     }
 
     /// Passes an event on to the connected clients, and keeps what a
-    /// client connecting later needs.
+    /// client connecting later needs. A new server invitation a client
+    /// asked for goes to that client alone, if it is still connected.
     pub fn publish(&self, event: &Event) {
+        if let Event::InviteCreated { scripted: true, .. } = event {
+            let mut state = self.0.state.lock();
+            if let Some(asker) = state.invite_asker.take()
+                && let Some(client) = state.clients.get(&asker)
+            {
+                let _ = client.send(event.clone());
+            }
+            return;
+        }
         let Some(event) = for_socket(event) else {
             return;
         };
@@ -622,14 +649,23 @@ fn start(
                     // The state so far, and the events after it: taken
                     // together under the lock publishing holds, so none
                     // comes twice or is missed.
-                    let (catch_up, events) = {
-                        let state = state.lock();
+                    let (own_tx, own) = tokio::sync::mpsc::unbounded_channel();
+                    let (catch_up, events, id) = {
+                        let mut state = state.lock();
                         let kept: Vec<Event> = state.latest.values().cloned().collect();
-                        (kept, events_rx.resubscribe())
+                        let id = state.next_client;
+                        state.next_client += 1;
+                        state.clients.insert(id, own_tx);
+                        (kept, events_rx.resubscribe(), id)
                     };
                     let commands = commands.clone();
+                    let mine = Mine {
+                        id,
+                        state: state.clone(),
+                        own,
+                    };
                     clients.spawn(async move {
-                        if let Err(e) = client(stream, catch_up, events, commands).await {
+                        if let Err(e) = client(stream, catch_up, events, mine, commands).await {
                             tracing::debug!("control client: {e}");
                         }
                     });
@@ -670,10 +706,29 @@ fn same_user(stream: &Stream) -> bool {
     }
 }
 
+/// What a client has of its own: its number, and the events for it alone.
+/// Dropping it takes the client off the list.
+struct Mine {
+    id: u64,
+    state: Arc<Mutex<State>>,
+    own: tokio::sync::mpsc::UnboundedReceiver<Event>,
+}
+
+impl Drop for Mine {
+    fn drop(&mut self) {
+        let mut state = self.state.lock();
+        state.clients.remove(&self.id);
+        if state.invite_asker == Some(self.id) {
+            state.invite_asker = None;
+        }
+    }
+}
+
 async fn client(
     stream: Stream,
     catch_up: Vec<Event>,
     mut events: broadcast::Receiver<Event>,
+    mut mine: Mine,
     commands: Arc<impl Fn(Command) + Send + Sync + 'static>,
 ) -> io::Result<()> {
     // `&Stream` reads and writes both.
@@ -695,6 +750,15 @@ async fn client(
                 Some(Err(e)) => return Err(io::Error::other(e)),
                 Some(Ok(line)) => match serde_json::from_str::<Command>(&line) {
                     Ok(command) if allowed(&command) => {
+                        if matches!(
+                            command,
+                            Command::Send(ClientMessage::Invite {
+                                request: heimdall_proto::InviteRequest::Create { .. }
+                            })
+                        ) {
+                            // Its code comes back to this client alone.
+                            mine.state.lock().invite_asker = Some(mine.id);
+                        }
                         commands(Command::Scripted(Box::new(command)));
                     }
                     Ok(command) => {
@@ -709,6 +773,7 @@ async fn client(
                     Err(e) => tracing::debug!("control: not a command: {e}"),
                 },
             },
+            Some(event) = mine.own.recv() => write_event(&mut write, &event).await?,
             event = events.recv() => match event {
                 Ok(event) => write_event(&mut write, &event).await?,
                 Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -1149,6 +1214,95 @@ mod tests {
         drop(hub);
     }
 
+    /// A conversation's volume and voice activity, as `channel volume`,
+    /// `contact volume`, `audio vox` and the terminal UI's F7 send them,
+    /// go through.
+    #[test]
+    fn volume_and_voice_activity_cross_the_socket() {
+        let (_guard, _dir) = use_test_socket();
+        let (got_tx, got_rx) = std::sync::mpsc::channel();
+        let hub = serve(move |c| drop(got_tx.send(c))).unwrap();
+        let (said_tx, said_rx) = std::sync::mpsc::channel();
+        let remote = connect(move |e| drop(said_tx.send(e))).unwrap();
+        remote.send(Command::SetVolume(Target::Channel("Lobby".into()), 150));
+        remote.send(Command::SetVox(true));
+        let got = got_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(scripted(got, |c| matches!(
+            c,
+            Command::SetVolume(Target::Channel(n), 150) if n == "Lobby"
+        )));
+        let got = got_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(scripted(got, |c| matches!(c, Command::SetVox(true))));
+        // Neither was refused.
+        assert!(said_rx.try_recv().is_err());
+        remote.finish();
+        drop(hub);
+    }
+
+    /// A new server invite's code goes to the program that asked for it,
+    /// and to no other; one made in the program running Heimdall goes to
+    /// none, and none is kept for programs connecting later.
+    #[test]
+    fn a_new_invite_goes_only_to_the_program_that_asked() {
+        let (_guard, _dir) = use_test_socket();
+        let (got_tx, got_rx) = std::sync::mpsc::channel();
+        let hub = serve(move |c| drop(got_tx.send(c))).unwrap();
+        let (asker_tx, asker_rx) = std::sync::mpsc::channel();
+        let asker = connect(move |e| drop(asker_tx.send(e))).unwrap();
+        let (other_tx, other_rx) = std::sync::mpsc::channel();
+        let other = connect(move |e| drop(other_tx.send(e))).unwrap();
+        let made = |id: i64, scripted: bool| Event::InviteCreated {
+            invite: heimdall_proto::InviteInfo {
+                id,
+                uses_left: 1,
+                used: 0,
+                created_at: 0,
+                expires_at: 0,
+                by: Some("kim".into()),
+            },
+            code: "abcdefghijklmnop".into(),
+            link: "heimdall://invite?domain=example.org&code=abcdefghijklmnop".into(),
+            scripted,
+        };
+
+        // Made in the program running Heimdall: no program gets it.
+        hub.publish(&made(1, false));
+        asker.send(Command::Send(ClientMessage::Invite {
+            request: heimdall_proto::InviteRequest::Create {
+                uses: None,
+                days: None,
+            },
+        }));
+        let got = got_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(scripted(got, |c| matches!(
+            c,
+            Command::Send(ClientMessage::Invite { .. })
+        )));
+        hub.publish(&made(2, true));
+        let came = asker_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(came, made(2, true));
+        // Once only: another made for a script that did not ask goes
+        // nowhere.
+        hub.publish(&made(3, true));
+        hub.publish(&Event::Say("after".into()));
+        for rx in [&asker_rx, &other_rx] {
+            let next = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(next, Event::Say("after".into()));
+            assert!(rx.try_recv().is_err());
+        }
+        assert!(
+            hub.0
+                .state
+                .lock()
+                .latest
+                .values()
+                .all(|e| !matches!(e, Event::InviteCreated { .. }))
+        );
+        asker.finish();
+        other.finish();
+        drop(hub);
+    }
+
     /// A program that connects late is told this device needs linking,
     /// but not the code, and no more once it is linked.
     #[test]
@@ -1168,6 +1322,57 @@ mod tests {
         assert_eq!(kept, vec![Event::Say(LINK_WHERE_RUNNING.into())]);
         state.keep(&Event::Linked);
         assert!(state.latest.is_empty());
+    }
+
+    /// A program connecting late gets contact requests, deafening, voice
+    /// activity, the lists' order and the server's name, the newest of
+    /// each.
+    #[test]
+    fn a_late_program_gets_requests_deafening_vox_order_and_name() {
+        let hub = Hub::new();
+        let requests = |name: &str| Event::ContactRequests {
+            waiting: vec![crate::engine::ContactRequestInfo {
+                name: name.into(),
+                address: format!("{name}@heimdall.test"),
+                display_name: None,
+                since: 1,
+            }],
+        };
+        let sort = Event::Sort {
+            account: heimdall_proto::SortOrder::Name,
+            here: None,
+        };
+        for event in [
+            requests("sam"),
+            requests("ana"),
+            Event::Deafened(false),
+            Event::Deafened(true),
+            Event::Vox(true),
+            sort.clone(),
+            Event::ServerName(Some("Example".into())),
+            Event::Lists {
+                channels: Vec::new(),
+                contacts: Vec::new(),
+            },
+        ] {
+            hub.publish(&event);
+        }
+        let kept: Vec<Event> = hub.0.state.lock().latest.values().cloned().collect();
+        assert_eq!(
+            kept,
+            vec![
+                Event::Deafened(true),
+                Event::ServerName(Some("Example".into())),
+                Event::Vox(true),
+                // The order comes before the lists it orders.
+                sort,
+                Event::Lists {
+                    channels: Vec::new(),
+                    contacts: Vec::new(),
+                },
+                requests("ana"),
+            ]
+        );
     }
 
     /// What the program running Heimdall tells, such as why it stops, is

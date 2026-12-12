@@ -922,15 +922,29 @@ pub enum Event {
     /// The account's devices that stay logged in, newest first.
     Devices(Vec<DeviceInfo>),
     /// A server invitation was made: `code` and `link` are shown this once.
+    /// `scripted` when a program connected through the control socket
+    /// asked for it: the socket gives it to that program alone.
     InviteCreated {
         invite: InviteInfo,
         code: String,
         link: String,
+        #[serde(default)]
+        scripted: bool,
     },
     /// The server invitations this account may see.
     Invites(Vec<InviteInfo>),
     /// The session is over; the text says why.
     Closed(String),
+}
+
+/// Whether `msg` asks the server for a new server invitation.
+fn asks_invite(msg: &ClientMessage) -> bool {
+    matches!(
+        msg,
+        ClientMessage::Invite {
+            request: heimdall_proto::InviteRequest::Create { .. }
+        }
+    )
 }
 
 /// An invitation from the server, with its maker's name on one line.
@@ -1815,6 +1829,9 @@ struct Session<'a, M: Mic, S: Speaker> {
     clock_told: HashMap<String, Instant>,
     /// Said this session that the device could not keep up.
     told_too_slow: bool,
+    /// The newest server invite asked for came from a program connected
+    /// through the control socket: its code goes to that program only.
+    invite_scripted: bool,
     /// The turn on was started by VOX, so VOX ends it.
     vox_turn: bool,
     /// When we asked for the floor, to give up if no answer comes.
@@ -2941,6 +2958,7 @@ async fn session<M: Mic, S: Speaker>(
         vox_turn: false,
         clock_told: HashMap::new(),
         told_too_slow: false,
+        invite_scripted: false,
         asked_at: None,
         stale_floor: 0,
         released_at: None,
@@ -6603,7 +6621,14 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 Command::Talk => self.talk(true),
                 Command::TalkToggle => self.talk_toggle(true),
                 Command::TalkReply => self.talk_reply(true),
-                other => Box::pin(self.command(other)).await?,
+                other => {
+                    let scripted_invite = matches!(&other, Command::Send(m) if asks_invite(m));
+                    let out = Box::pin(self.command(other)).await?;
+                    if scripted_invite {
+                        self.invite_scripted = true;
+                    }
+                    out
+                }
             },
             Command::Talk => self.talk(false),
             Command::TalkToggle => self.talk_toggle(false),
@@ -7065,6 +7090,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             }
             Command::Send(msg) => {
                 let mut out = Vec::new();
+                if asks_invite(&msg) {
+                    // Asked for here; a script's is marked after this.
+                    self.invite_scripted = false;
+                }
                 if msg == (ClientMessage::ForgetDevice { device: None }) {
                     self.wipe = true;
                     // Logged out for good: this device comes off the
@@ -7549,10 +7578,12 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 self.emit(Event::Devices(devices));
             }
             ServerMessage::InviteCreated { invite, code, link } => {
+                let scripted = std::mem::take(&mut self.invite_scripted);
                 self.emit(Event::InviteCreated {
                     invite: clean_invite(invite),
                     code: one_line(&code, MAX_SERVER_TEXT),
                     link: one_line(&link, MAX_SERVER_TEXT),
+                    scripted,
                 });
             }
             ServerMessage::Invites { invites } => {
