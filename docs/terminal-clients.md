@@ -606,6 +606,7 @@ when Heimdall starts again. See [settings](settings.md).
 | `sounds show` | Lists each sound, numbered, on or off. |
 | `sounds play N` | Plays one. |
 | `sounds off N`, `sounds on N` | Turns one off and on. |
+| `sounds off`, `sounds on` | Turns every sound off and on. |
 | `sounds set N FILE` | Gives it your own file. |
 | `sounds reset N` | Puts the built-in one back. |
 | `sounds volume PERCENT` | How loud sounds play, 0 to 100, or `default`; 50 to start with. It plays one at the new volume. |

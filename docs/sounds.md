@@ -147,12 +147,13 @@ What it changes holds for every Heimdall app on this computer. See
 | `sounds style` | Says the style in use and lists every style, with what it sounds like. `sounds styles` does the same. |
 | `sounds style NAME` | Uses a style, by its name or the start of it, in any case: `sounds style hand` chooses Handheld radio. It says "The built-in sounds are Handheld radio now." and plays its "You can talk" sound. |
 | `sounds NAME` | Uses the sound pack named NAME, in any case. |
-| `sounds built-in` | Goes back to the built-in sounds. `sounds builtin`, `sounds default` and `sounds off`, with nothing after them, do the same. |
+| `sounds built-in` | Goes back to the built-in sounds. `sounds builtin` and `sounds default` do the same. |
 | `sounds new NAME` | Makes a pack named NAME from the built-in sounds of the style in use, and uses it. |
 | `sounds show` | Lists each sound, numbered, as in "9: Someone starts talking: on, built in." or "the pack's own". `sounds each` does the same. |
 | `sounds play` | Plays every sound, one after another. `sounds test` does the same. |
 | `sounds play N` | Plays one sound, even when it is off. |
 | `sounds off N`, `sounds on N` | Turns one sound off or on. |
+| `sounds off`, `sounds on` | With nothing after them, turns every sound off or on. They say "Every sound is off. sounds on turns them all on again." and "Every sound is on." |
 | `sounds set N FILE` | Copies your WAV, OGG, FLAC or MP3 file into the pack in use as that sound. `sounds change N FILE` does the same. |
 | `sounds reset N` | Removes the pack's own file for that sound, so the style's sound plays again. |
 | `sounds volume` | Says the sound volume. |

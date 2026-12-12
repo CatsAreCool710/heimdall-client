@@ -218,8 +218,9 @@ pub fn chosen_text(name: Option<&str>, problems: &[String]) -> String {
 /// `sounds NAME` or `sounds built-in` chooses a pack, `sounds new NAME` makes
 /// a pack from the built-in sounds, `sounds play` plays them all.
 /// `sounds show` lists each sound; `sounds play N`, `on N`, `off N`,
-/// `set N FILE` and `reset N` act on one; `sounds volume [PERCENT]` says
-/// or sets how loud they play.
+/// `set N FILE` and `reset N` act on one, and `sounds on` and `sounds
+/// off` on every one; `sounds volume [PERCENT]` says or sets how loud
+/// they play.
 pub fn command(arg: &str) -> String {
     let arg = arg.trim();
     let (word, rest) = match arg.split_once(char::is_whitespace) {
@@ -285,7 +286,12 @@ pub fn command(arg: &str) -> String {
             }
             None => no_such_sound(rest),
         },
-        "on" | "off" if !rest.is_empty() => match tone_named(rest) {
+        "on" | "off" if rest.is_empty() => match set_all_on(word == "on") {
+            Ok(()) if word == "on" => "Every sound is on.".into(),
+            Ok(()) => "Every sound is off. sounds on turns them all on again.".into(),
+            Err(e) => format!("Could not change them: {e:#}."),
+        },
+        "on" | "off" => match tone_named(rest) {
             Some(tone) => match set_on(tone, word == "on") {
                 Ok(()) => format!("{}: {word}.", tone.describe()),
                 Err(e) => format!("Could not change it: {e:#}."),
@@ -355,7 +361,7 @@ pub fn command(arg: &str) -> String {
             },
             Err(e) => format!("Could not create the sound pack: {e:#}."),
         },
-        "built-in" | "builtin" | "default" | "off" if rest.is_empty() => match choose(None) {
+        "built-in" | "builtin" | "default" if rest.is_empty() => match choose(None) {
             Ok(p) => chosen_text(None, &p),
             Err(e) => format!("Could not change the sounds: {e:#}."),
         },
@@ -508,6 +514,17 @@ pub fn set_on(tone: Tone, on: bool) -> anyhow::Result<()> {
             s.sounds_off.remove(tone.name());
         } else {
             s.sounds_off.insert(tone.name().to_string());
+        }
+    })
+}
+
+/// Turns every sound on or off, for every Heimdall app on this computer.
+pub fn set_all_on(on: bool) -> anyhow::Result<()> {
+    crate::audio_settings::update(|s| {
+        s.sounds_off.clear();
+        if !on {
+            s.sounds_off
+                .extend(Tone::ALL.iter().map(|t| t.name().to_string()));
         }
     })
 }
@@ -738,6 +755,25 @@ mod tests {
         let clip = &pack.clips[&Tone::Granted];
         assert_eq!(clip.rate, 22_050);
         assert_eq!(clip.samples.len(), 22_050 * MAX_SECONDS as usize);
+    }
+
+    /// `sounds off` and `sounds on` with nothing after them turn every
+    /// sound off and on; with a sound after them, that sound alone.
+    #[test]
+    fn sounds_off_and_on_turn_every_sound_off_and_on() {
+        crate::audio_settings::in_memory_only();
+        let on = || rows().iter().filter(|r| r.on).count();
+        assert_eq!(
+            command("off"),
+            "Every sound is off. sounds on turns them all on again."
+        );
+        assert_eq!(on(), 0);
+        // The pack in use stays.
+        assert_eq!(current(), None);
+        assert_eq!(command("on 1"), format!("{}: on.", Tone::ALL[0].describe()));
+        assert_eq!(on(), 1);
+        assert_eq!(command("ON"), "Every sound is on.");
+        assert_eq!(on(), Tone::ALL.len());
     }
 
     #[test]
