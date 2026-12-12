@@ -10,8 +10,8 @@ Heimdall is very experimental. It has not been released, its encryption
 and login code have not had an independent security audit, and its
 protocol, database and saved files still change in ways that break what
 came before: an update can mean setting passwords again, linking devices
-again and losing local history. Don't rely on it yet to keep anything
-private or to reach anyone when it matters. It's written with AI help; see
+again and losing local history. Do not rely on it yet to keep anything
+private or to reach anyone when it matters. It is written with AI help; see
 [How Heimdall is made](#how-heimdall-is-made).
 
 ## Layout
@@ -20,8 +20,7 @@ private or to reach anyone when it matters. It's written with AI help; see
   (connections, encryption, talking, moderation), audio, saved logins
   and the diagnostic log.
 - `crates/heimdall-gui`: the desktop app for Windows and Linux, made with
-  native controls (wxWidgets through wxDragon) so screen readers work with
-  it out of the box. The program is called `heimdall`.
+  native controls (wxWidgets, through wxDragon). The program is called `heimdall`.
 - `crates/heimdall-cli`: the terminal client for Linux, `heimdall-cli`.
 - `crates/heimdall-tui`: the full-screen terminal app for Linux,
   `heimdall-tui`.
@@ -51,28 +50,29 @@ tools Windows builds need.
 
 ## Using it
 
-Log in with your address (`kim@example.org`) and password; the app finds
-the server from the address. The window then lists your conversations on
-the left, channels first and then contacts, with the history of the
-selected one beside it, a row of buttons, and an activity log of
-everything the app announced. Echo, a test contact, is in your list by default: talk
-to it and it plays back what you said. Remove it when you're done with it;
-adding a contact named echo brings it back.
+Log in with your address, such as `kim@example.org`, and password; the
+app finds the server from the address. The main window has your
+conversations, on a **Channels** tab and a **Contacts** tab, beside the
+history of the selected one, its buttons, and **Activity**, a log of
+everything the app announced. Echo, a test contact, is in your list to
+start with: talk to it and it plays back what you said. Remove it when you
+are done with it; adding a contact named echo brings it back.
 
-- Hold the backtick key (`` ` ``, left of 1) to talk to the selected
-  conversation and let go to stop, or press Ctrl+T to start and again to
-  stop.
+- Hold the push-to-talk key, the backtick (`` ` ``), to talk to the
+  selected conversation, and let it go to stop. Ctrl+T starts talking,
+  and Ctrl+T again stops.
 - Ctrl+M writes a message. Enter on a message in the history list replies
   to it, and Enter on a voice message plays it.
-- Ctrl+N creates a channel, Ctrl+Shift+A joins one, Ctrl+K adds a contact.
-- File, Account holds what goes with your account to every device; File,
-  Settings (Ctrl+comma) holds what this computer does.
+- Ctrl+N creates a channel, Ctrl+Shift+A joins one, and Ctrl+K adds a
+  contact.
+- **File** > **Account...** holds what goes with your account to every
+  device; **File** > **Settings...** (Ctrl+,) holds what this computer
+  does.
 - F1 lists the keys.
 
-[The desktop app's guide](docs/desktop-app.md) describes the window, every
-menu and dialog, and their shortcuts. `heimdall-cli` and `heimdall-tui`
-have their own: [the terminal client](docs/terminal-client.md) and
-[the terminal UI](docs/tui.md).
+[The desktop app](docs/desktop-app.md) describes the window, every menu
+and dialog, and every setting. `heimdall-cli` and `heimdall-tui` have
+[the terminal clients](docs/terminal-clients.md).
 
 ## Documentation
 
@@ -80,36 +80,43 @@ Start at the [documentation index](docs/index.md). In it:
 
 - [Installing and building](docs/install.md)
 - [The desktop app](docs/desktop-app.md)
+- [The terminal clients](docs/terminal-clients.md)
 - [Logging in](docs/logging-in.md)
 - [Keys and devices](docs/keys-and-devices.md)
-- [The terminal client](docs/terminal-client.md)
-- [The terminal UI](docs/tui.md)
-- [Scripting and the control socket](docs/scripting.md)
+- [Settings, profiles and who can hear](docs/settings.md)
+- [Channels and staff](docs/channels-and-staff.md)
 - [Sounds and sound packs](docs/sounds.md)
+- [Making a sound pack](docs/making-sound-packs.md)
+- [Scripting and the control socket](docs/scripting.md)
 - [Troubleshooting](docs/troubleshooting.md)
 
-How the encryption works and what the server
-can see are in the protocol repository:
-[encryption](protocol/docs/encryption.md) and
+How the encryption works and what the server can see are in the protocol
+repository: [encryption](protocol/docs/encryption.md) and
 [privacy](protocol/docs/privacy.md).
 
 ## How Heimdall is made
 
-Much of Heimdall's code and documentation is written with AI coding tools,
-directed by its maintainer, a programmer who uses a screen reader every
-day. The maintainer reviews the AI's changes before they go in,
-and changes are formatted, linted and tested on Windows and Linux before
-they're committed. Security-sensitive parts are built on established
-libraries (OpenMLS, SFrame, OPAQUE, WebAuthn, SQLCipher and others) rather
-than written from scratch, and AI reviews of the design and code are run
-along the way, but none of that replaces an independent audit.
+Much of Heimdall's code and documentation is written with AI coding
+tools, directed by its maintainer, a programmer who uses a screen reader
+every day. The maintainer reviews the AI's changes before they go in, and
+changes are formatted, linted and tested on Windows and Linux before they
+are committed. Security-sensitive parts are built on established
+libraries instead of being written from scratch, and AI reviews of the
+design and code are run along the way, but none of that replaces an
+independent audit.
 
-AI can get things wrong in ways that aren't obvious, including in security
-code. If something looks wrong, reads oddly or doesn't work with your screen
-reader, please report it.
+AI can get things wrong in ways that are not obvious, including in
+security code. If something looks wrong, reads oddly or does not work
+with your screen reader, please report it.
 
-If software made with AI isn't for you, that's completely fine, and no hard
-feelings.
+If software made with AI is not for you, that is completely fine, and no
+hard feelings.
+
+## Getting help
+
+[Report problems on GitHub](https://github.com/CatsAreCool710/heimdall-client/issues).
+See [reporting a problem](docs/troubleshooting.md#reporting-a-problem)
+for what to include.
 
 ## License
 
