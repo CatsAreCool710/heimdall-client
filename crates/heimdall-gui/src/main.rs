@@ -415,6 +415,9 @@ struct App {
     server_url: String,
     /// Whether the server has its web pages (account and admin pages).
     web: bool,
+    /// This device is not linked to the account yet: starting over with
+    /// new keys is offered only then, as the engine takes it only then.
+    unlinked: bool,
     admin: Option<AdminView>,
     /// The server's name as its owners set it, if they did.
     server_name: Option<String>,
@@ -1563,8 +1566,13 @@ impl App {
             // Every conversation is encrypted; nothing worth saying aloud.
             Event::Secured(_) => {}
             // The engine has said what to do; the menus have the commands.
-            event @ (Event::NeedsLink { .. } | Event::RecoveryKey { .. }) => return Some(event),
-            Event::Linked | Event::LinkRequested => {}
+            event @ Event::NeedsLink { .. } => {
+                self.unlinked = true;
+                return Some(event);
+            }
+            event @ Event::RecoveryKey { .. } => return Some(event),
+            Event::Linked => self.unlinked = false,
+            Event::LinkRequested => {}
             Event::KeysChanged { contact, verified } => {
                 if verified && !self.keys_changed.contains(&contact) {
                     self.keys_changed.push(contact);
@@ -1685,6 +1693,7 @@ impl App {
         self.engine_talking = false;
         self.talk_scripted = false;
         self.address.clear();
+        self.unlinked = false;
         self.admin = None;
         self.role = None;
         self.tokens.pending = None;
@@ -3866,7 +3875,7 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
         deafened,
         status,
     } = menus;
-    let file = Menu::builder()
+    let mut file = Menu::builder()
         .append_item(
             ID_ACCOUNT,
             "&Account...",
@@ -3897,7 +3906,17 @@ fn build_menus(frame: &Frame, menus: Menus<'_>) {
             ID_LINK_DEVICE,
             "Link a &device...\tCtrl+Shift+L",
             "Give a new device your account's keys, with the code it shows",
-        )
+        );
+    // Admins have it in the Admin menu. Anyone else may try, as in the
+    // terminal: the server says whether members can create invites.
+    if role < Some(ServerRole::Admin) {
+        file = file.append_item(
+            ID_SERVER_INVITE,
+            "&Invite someone to this server...",
+            "A link that lets someone sign up, if the server lets members invite",
+        );
+    }
+    let file = file
         .append_separator()
         .append_item(
             ID_LOG_OUT,
@@ -4852,6 +4871,7 @@ fn main() {
             address: String::new(),
             server_url: String::new(),
             web: true,
+            unlinked: false,
             admin: None,
             server_name: None,
             role: None,

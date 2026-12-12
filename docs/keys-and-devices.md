@@ -252,9 +252,11 @@ key is shown. The app says "Started over with new keys. Your other devices
 need linking again, and your lists start empty."
 
 **Start over with new keys...** is also on the **Keys and devices** tab of
-**File** > **Account...**, but a device that is linked already says "This
-device is linked already. Starting over is for a device that cannot be
-linked."
+**File** > **Account...** while this device is not linked. A device that
+is linked already does not offer it: use **Change keys and unlink other
+devices...** instead. In the terminal clients, `account startover` on a
+linked device says "This device is linked already. Starting over is for a
+device that cannot be linked."
 
 ## Login security
 
@@ -292,8 +294,9 @@ security** dialog has:
 - **Passkeys**: your passkeys, each with when it was added and last used.
 - **Remove passkey...**: removes the selected passkey, after asking. It
   will no longer log you in.
-- **Add a passkey in the browser**: opens your account web page, where
-  passkeys are added. Open this dialog again afterwards to see it.
+- **Add a passkey in the browser**, when the server has web pages: opens
+  your account web page, where passkeys are added. Open this dialog again
+  afterwards to see it.
 - **Set up an authenticator app...**: see below.
 - **Turn the authenticator app off...**: asks for a code from the app, or
   a backup code.

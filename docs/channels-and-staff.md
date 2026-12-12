@@ -187,7 +187,9 @@ Admin, Reports."
   server's command line.
 - **Invite someone to this server...**: opens **Invite someone to this
   server**. An invite lets people create an account on this server, even
-  when sign-ups are closed or need approval.
+  when sign-ups are closed or need approval. Everyone else has **Invite
+  someone to this server...** in the **File** menu, for one person at a
+  time, if the server lets members invite.
   - **How many people** and **For how many days**: leave them empty for
     one person and the server's default time.
   - **Create invite**: shows the **Invite link** and **Invite code** this

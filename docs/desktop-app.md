@@ -311,6 +311,12 @@ Every shortcut works from anywhere in the main window. **Help** >
 - **Link a device...** (Ctrl+Shift+L): asks for the 8-digit code a new
   device shows, and gives it your account's keys. See [keys and
   devices](keys-and-devices.md).
+- **Invite someone to this server...**, for everyone but the server's
+  admins and owners, who have it in the **Admin** menu: opens **Invite
+  someone to this server**, which makes an invite for one person. The
+  server decides whether members can create invites, and if it does not
+  let them, it says why. See [server
+  staff](channels-and-staff.md#for-admins) for the dialog.
 - **Log out** (Ctrl+L): logs out. If this computer stays logged in, it
   asks first, because logging out then also deletes this computer's
   encryption keys and history for the account. To keep them, close the
@@ -524,8 +530,8 @@ See [login security](keys-and-devices.md#login-security).
 - **Create a new recovery key...**: your current one stops working.
 - **Change keys and unlink other devices...**: for a lost or stolen
   device.
-- **Start over with new keys...**: only if you have no other device to
-  link this one with.
+- **Start over with new keys...**: only on a device that is not linked
+  yet, for when you have no other device to link it with.
 
 [Keys and devices](keys-and-devices.md) explains each of them.
 

@@ -1085,12 +1085,14 @@ pub(crate) fn describe_security(status: &SecurityStatus) -> String {
     lines.join("\n")
 }
 
-/// File, Login security: the authenticator app, backup codes and passkeys,
-/// and approving a browser's login with the code its page shows.
+/// File, Account, Security, Authenticator app, backup codes and
+/// passkeys: the authenticator app, backup codes and passkeys, and
+/// approving a browser's login with the code its page shows. Passkeys are
+/// added on the server's account page, offered only if it has web pages.
 pub(crate) fn security_dialog(app: &Shared) {
-    let (frame, logged_in, server) = {
+    let (frame, logged_in, server, web) = {
         let a = app.borrow();
-        (a.w.frame, a.logged_in(), a.server_url.clone())
+        (a.w.frame, a.logged_in(), a.server_url.clone(), a.web)
     };
     if !logged_in {
         app.borrow_mut().say("Log in first.");
@@ -1125,7 +1127,7 @@ pub(crate) fn security_dialog(app: &Shared) {
     let row = button_row(&dialog, &sizer);
     let remove = button(&dialog, &row, "&Remove passkey...");
     remove.enable(false);
-    let add = button(&dialog, &row, "&Add a passkey in the browser");
+    let add = web.then(|| button(&dialog, &row, "&Add a passkey in the browser"));
     let row = button_row(&dialog, &sizer);
     let totp_on = button(&dialog, &row, "Set up an au&thenticator app...");
     let totp_off = button(&dialog, &row, "Turn the authenticator app &off...");
@@ -1173,7 +1175,7 @@ pub(crate) fn security_dialog(app: &Shared) {
             }
         });
     }
-    {
+    if let Some(add) = add {
         let app = app.clone();
         add.on_click(move |_| match engine::account_page(&server) {
             Some(page) if webbrowser::open(&page).is_ok() => tell(
@@ -1413,7 +1415,8 @@ fn backup_codes_dialog(app: &Shared, codes: &[String]) {
 // ---------------------------------------------------------------------
 // Changing the password.
 
-/// File, Change password: the current one and the new one twice, unseen.
+/// File, Account, Security, Change password: the current one and the new
+/// one twice, unseen.
 /// The server answers with a new login for this device, or says why not.
 pub(crate) fn change_password_dialog(app: &Shared) {
     let (frame, logged_in) = {
@@ -1550,8 +1553,8 @@ impl App {
     }
 }
 
-/// File, Devices: the devices and browsers that stay logged in as you,
-/// and forgetting one, which logs it out.
+/// File, Account, Keys and devices, Devices: the devices and browsers that
+/// stay logged in as you, and forgetting one, which logs it out.
 pub(crate) fn devices_dialog(app: &Shared) {
     let (frame, logged_in) = {
         let a = app.borrow();
@@ -1715,10 +1718,11 @@ impl App {
     }
 }
 
-/// File, Invite someone to this server: makes an invitation, shows its
-/// code and link to copy, and lists those waiting to withdraw one. Admins
-/// may say how many people and days; others make one for one person, if
-/// the server lets them, and hear why not if it does not.
+/// Invite someone to this server, in the Admin menu for admins and the
+/// File menu for everyone else: makes an invitation, shows its code and
+/// link to copy, and lists those waiting to withdraw one. Admins may say
+/// how many people and days; others make one for one person, if the
+/// server lets them, and hear why not if it does not.
 pub(crate) fn invite_dialog(app: &Shared) {
     let (frame, logged_in, admin) = {
         let a = app.borrow();

@@ -216,7 +216,7 @@ impl Paged {
 /// File, Account: what the account shows of you and what it does on every
 /// device, and its security.
 pub(crate) fn account_dialog(app: &Shared) {
-    let (frame, logged_in, name, status, auto_join, web) = {
+    let (frame, logged_in, name, status, auto_join, web, unlinked) = {
         let a = app.borrow();
         (
             a.w.frame,
@@ -225,6 +225,7 @@ pub(crate) fn account_dialog(app: &Shared) {
             a.status.clone(),
             a.auto_join,
             a.web,
+            a.unlinked,
         )
     };
     if !logged_in {
@@ -290,7 +291,11 @@ pub(crate) fn account_dialog(app: &Shared) {
         app,
         crate::ID_CHANGE_KEYS,
     );
-    paged.command(3, "&Start over with new keys...", app, crate::ID_START_OVER);
+    // Only for a device not linked yet: a linked one changes its keys
+    // above instead, keeping the lists.
+    if unlinked {
+        paged.command(3, "&Start over with new keys...", app, crate::ID_START_OVER);
+    }
 
     let sort_now = app.borrow().sort;
     let sort_names: Vec<String> = SortOrder::ALL.iter().map(|o| sort_name(*o)).collect();
