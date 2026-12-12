@@ -42,7 +42,7 @@ impl Item {
                 } else {
                     "channel"
                 };
-                let muted = if c.muted { ", muted" } else { "" };
+                let muted = if c.muted { ", notifications muted" } else { "" };
                 let staff = match c.level {
                     Some(level) => format!(", you are {}", level_article(level)),
                     None => String::new(),
@@ -51,7 +51,7 @@ impl Item {
                     "{}: {kind}{staff}, {}{muted}{}{}",
                     c.name,
                     crate::engine::describe_audience(c.can_hear, c.online),
-                    if c.voice_muted { ", voices muted" } else { "" },
+                    if c.voice_muted { ", voice muted" } else { "" },
                     volume_words(c.volume, c.local_volume)
                 ) + pin_words(c.pinned, c.local_pinned)
             }
@@ -60,7 +60,7 @@ impl Item {
             }
             Item::Contact(c) => {
                 let state = if !c.mutual {
-                    "has not added you back".to_string()
+                    "request pending".to_string()
                 } else if !c.online {
                     "offline".to_string()
                 } else if c.status == Status::default() {
@@ -69,7 +69,7 @@ impl Item {
                     format!("online, {}", describe_status(&c.status))
                 };
                 let verified = if c.verified { ", verified" } else { "" };
-                let muted = if c.muted { ", muted" } else { "" };
+                let muted = if c.muted { ", notifications muted" } else { "" };
                 let strangers = if c.strangers.is_empty() {
                     ""
                 } else {
@@ -116,7 +116,7 @@ pub fn event_lines(event: &Event, attached: bool) -> Vec<String> {
             private,
         } => vec![if *private {
             format!(
-                "Link to {channel}: {link} Anyone with it can join, until the channel moves to a new key."
+                "Link to {channel}: {link} Anyone with it can join until the channel's key changes."
             )
         } else {
             format!("Link to {channel}: {link}")
@@ -260,7 +260,7 @@ pub fn admin_lines(
         if admin {
             lines.extend(settings_lines(settings));
             if pending.is_empty() {
-                lines.push("Nobody is waiting for an account.".into());
+                lines.push("No sign-up requests.".into());
             }
             for p in pending {
                 let note = if p.note.is_empty() {
@@ -339,17 +339,17 @@ pub fn server_channel_lines(channels: &[heimdall_proto::ServerChannel]) -> Vec<S
     }];
     lines.extend(channels.iter().map(server_channel_line));
     lines.push(
-        "Type server close CHANNEL to close one, server channel-remove NAME from CHANNEL to keep someone out, or server channel-allow NAME in CHANNEL to let them back. An invite-only channel goes by its room.".into(),
+        "Type server delete CHANNEL to delete one, server channel-remove NAME from CHANNEL to remove someone and stop them rejoining, or server channel-allow NAME in CHANNEL to let them back. An invite-only channel goes by its ID.".into(),
     );
     lines
 }
 
 /// One of the server's channels: "Lobby: owners Kim; 12 members, 3 online
-/// now", or "Invite-only, room ab12...: ...".
+/// now", or "Invite-only, ID ab12...: ...".
 pub fn server_channel_line(c: &heimdall_proto::ServerChannel) -> String {
     let mut line = match &c.name {
         Some(name) => format!("{name}:"),
-        None => format!("Invite-only, room {}:", c.room),
+        None => format!("Invite-only, ID {}:", c.room),
     };
     if c.owners.is_empty() {
         line.push_str(" no owners;");
@@ -363,7 +363,7 @@ pub fn server_channel_line(c: &heimdall_proto::ServerChannel) -> String {
         c.online
     ));
     if !c.removed.is_empty() {
-        line.push_str(&format!("; kept out: {}", c.removed.join(", ")));
+        line.push_str(&format!("; removed: {}", c.removed.join(", ")));
     }
     line.push('.');
     line
@@ -373,7 +373,7 @@ pub fn server_channel_line(c: &heimdall_proto::ServerChannel) -> String {
 pub fn devices_shown(devices: &[DeviceInfo]) -> Vec<String> {
     let mut lines = vec![device_lines(devices)];
     if devices.iter().any(|d| !d.this_device) {
-        lines.push("To log one out, type account forget-device and its number.".into());
+        lines.push("To log one out, type account logout-device and its number.".into());
     }
     lines
 }
@@ -396,16 +396,16 @@ pub fn asked(command: &Command) -> Option<Asked> {
     }
 }
 
-/// How many turns wait to be played, where, one line each.
+/// How many voice messages wait to be played, where, one line each.
 pub fn missed_lines(missed: &[(Target, u32)]) -> Vec<String> {
     if missed.is_empty() {
-        return vec!["No missed turns.".into()];
+        return vec!["No missed voice messages.".into()];
     }
     missed
         .iter()
         .map(|(target, n)| {
             format!(
-                "{}: {n} missed turn{}.",
+                "{}: {n} missed voice message{}.",
                 crate::engine::printable(crate::engine::target_name(target)),
                 if *n == 1 { "" } else { "s" }
             )
@@ -456,7 +456,7 @@ pub fn complete_address(text: &str, domain: Option<&str>) -> Result<String, Stri
             .is_some_and(|d| !d.eq_ignore_ascii_case(domain))
     {
         return Err(format!(
-            "The invitation is for {domain}, so the address must end in @{domain}."
+            "The invite is for {domain}, so the address must end in @{domain}."
         ));
     }
     Ok(address)
@@ -729,7 +729,7 @@ pub fn reaction(
 /// What the terminal clients say of a new request to be marked as a bot.
 pub fn bot_request_line(b: &heimdall_proto::PendingBot) -> String {
     format!(
-        "{} asks to be marked as a bot. What it does: {}. Type server approve-bot {} or server reject-bot {}.",
+        "{} asks for the bot label. What it does: {}. Type server approve-bot {} or server reject-bot {}.",
         b.name,
         b.about.trim_end_matches('.'),
         b.name,
@@ -739,7 +739,6 @@ pub fn bot_request_line(b: &heimdall_proto::PendingBot) -> String {
 
 /// The admin's account list in the terminal clients: "3 accounts: Bo,
 /// Kim (admin), Sam (bot)".
-/// The server's longest turn, as the terminal clients show admins.
 /// The server's settings, a line each, for owners and admins.
 pub fn settings_lines(s: &heimdall_proto::ServerSettings) -> Vec<String> {
     let h = s.history;
@@ -751,23 +750,26 @@ pub fn settings_lines(s: &heimdall_proto::ServerSettings) -> Vec<String> {
         },
         format!("Sign-ups: {}.", s.signups.as_str()),
         format!(
-            "Turns anywhere on the server can be up to {}.",
+            "Talk time limit: {}.",
             heimdall_proto::duration_words(s.talk_seconds)
         ),
         format!(
-            "History kept: text {} days, at most {} messages a conversation; voice {} hours, at most {} turns a conversation.",
+            "History: text kept {} days, up to {} messages per conversation; voice kept {} hours, up to {} voice messages per conversation.",
             h.text_days, h.text_count, h.voice_hours, h.voice_count
         ),
         if i.members {
             format!(
-                "Invitations: every member may invite, lasting {} days, at most {} waiting per member.",
+                "Invites: any member can create them; they last {} days, up to {} unused per member.",
                 i.days, i.per_member
             )
         } else {
-            format!("Invitations: only admins invite, lasting {} days.", i.days)
+            format!(
+                "Invites: only admins can create them; they last {} days.",
+                i.days
+            )
         },
         format!(
-            "Announcements wait {} days for those away.",
+            "Announcements are kept {} days for people who are offline.",
             s.announcement_days
         ),
         channel_rules_line(&s.channels),
@@ -784,7 +786,7 @@ pub fn channel_rules_line(c: &heimdall_proto::ChannelRules) -> String {
         }
     };
     format!(
-        "Channels: public ones made by {}, invite-only ones by {}; channels per account: {}; members per channel: {}; {}.",
+        "Channels: public ones created by {}, invite-only ones by {}; channels per account: {}; members per channel: {}; {}.",
         c.public.name(),
         c.private.name(),
         limit(c.per_account),
@@ -829,10 +831,10 @@ fn settings_change(rest: &str) -> Result<heimdall_proto::SettingsChange, String>
                     .ok_or("Sign-ups are closed, approval or open.")?,
             )
         }
-        "turn" => {
+        "talk-limit" | "turn" => {
             c.talk_seconds =
                 Some(turn_seconds(value).ok_or_else(|| {
-                    format!("{value} is not a length of turn: try 90s, 2m or 60.")
+                    format!("{value} is not a talk time limit: try 90s, 2m or 60.")
                 })?)
         }
         "text-days" => c.text_days = Some(number()?),
@@ -880,7 +882,7 @@ fn settings_change(rest: &str) -> Result<heimdall_proto::SettingsChange, String>
     Ok(c)
 }
 
-const SETTING_NAMES: &str = "name, signups, turn, text-days, text-count, voice-hours, voice-count, member-invites, invite-days, invites-per-member, announcement-days, public-channels, private-channels, channels-per-account, members-per-channel or auto-join";
+const SETTING_NAMES: &str = "name, signups, talk-limit, text-days, text-count, voice-hours, voice-count, member-invites, invite-days, invites-per-member, announcement-days, public-channels, private-channels, channels-per-account, members-per-channel or auto-join";
 
 pub fn accounts_line(accounts: &[heimdall_proto::AccountInfo]) -> String {
     let names: Vec<String> = accounts
@@ -945,7 +947,7 @@ pub fn original_line(
     }
 }
 
-/// The account commands about logging in safely: second factors, and
+/// The account commands about logging in safely: two-step verification, and
 /// approving a browser's login. `sub` is the word after `account`.
 fn account_security(sub: &str, args: &str) -> Input {
     let security = |request: SecurityRequest| {
@@ -1005,7 +1007,7 @@ fn account_security(sub: &str, args: &str) -> Input {
     }
 }
 
-/// What an answer about the account's second factors says, for a terminal.
+/// What an answer about the account's two-step verification says, for a terminal.
 pub fn security_lines(event: &SecurityEvent) -> String {
     let domain_time = crate::history::when;
     match event {
@@ -1035,14 +1037,14 @@ pub fn security_lines(event: &SecurityEvent) -> String {
             }
             if status.second_factor() {
                 lines.push(format!(
-                    "Backup codes left: {}. account backup-codes CODE makes new ones.",
+                    "Backup codes left: {}. account backup-codes CODE creates new ones.",
                     status.backup_codes_left
                 ));
             }
             lines.join("\n")
         }
         SecurityEvent::TotpSetup { secret, uri } => format!(
-            "Add Heimdall to your authenticator app with this secret (time-based, 6 digits, every 30 seconds):\n{}\nOr open this link with the app: {}\nThen type account totp confirm followed by the code the app shows. Until then nothing changes.",
+            "Add Heimdall to your authenticator app with this setup key (time-based, 6 digits, every 30 seconds):\n{}\nOr open this setup link with the app: {}\nThen type account totp confirm followed by the code the app shows. Until then nothing changes.",
             crate::engine::printable(secret),
             crate::engine::printable(uri)
         ),
@@ -1066,30 +1068,30 @@ pub struct Context<'a> {
 }
 
 pub const HELP: &str = "\
-Talking: F1, or Enter on an empty line, starts talking to the chosen conversation; press again to stop. stop also stops.
-  talk NAME talks to a conversation; talk to NAME if it is called on, off or the like. talk on starts talking where talking goes; talk off stops; talk toggle does either. talk reply talks to whoever talked last. talk mode reply makes talking go to whoever talked last, talk mode selected to the chosen conversation. talk status says whether you are talking and where talking goes.
-Everyday: list (or l) numbers the conversations; go NAME or go NUMBER chooses one, and a name can be shortened. msg TEXT writes to the chosen conversation, msg NAME: TEXT to another. nudge [NAME] gets a contact's attention, or a channel's admins'.
-  play [NAME] plays missed turns; play again repeats the last; play stop stops; missed says where turns wait. solo [NAME] hears only that conversation; solo off hears them all. status available, away, busy or invisible, and a message if you like. Invisible shows you offline to your contacts; the server still knows you are connected, and members of your conversations still see you in them.
-Commands come in groups: channel, contact, history, account, server, audio, sounds, settings. Each acts on the chosen conversation unless you name one.
+Talking: F1, or Enter on an empty line, starts talking to the selected conversation; press again to stop. stop also stops.
+  talk NAME talks to a conversation; talk to NAME if it is called on, off or the like. talk on starts talking where talking goes; talk off stops; talk toggle does either. talk reply talks to whoever talked last. talk mode reply makes talking go to whoever talked last, talk mode selected to the selected conversation. talk status says whether you are talking and where talking goes.
+Everyday: list (or l) numbers the conversations; go NAME or go NUMBER selects one, and a name can be shortened. msg TEXT writes to the selected conversation, msg NAME: TEXT to another. nudge [NAME] gets a contact's attention, or a whole channel's if you are on its staff.
+  play [NAME] plays missed voice messages; play again repeats the last; play stop stops; missed says where they wait. solo [NAME] hears only that conversation; solo off hears them all. status available, away, busy or invisible, optionally followed by a status message. Invisible shows you offline to your contacts; the server still knows you are connected, and members of your conversations still see you in them.
+Commands come in groups: channel, contact, history, account, server, audio, sounds, settings. Each acts on the selected conversation unless you name one.
 Channels: channel create NAME, or channel create private NAME for an invite-only one. channel join NAME or LINK. channel leave [CHANNEL].
-  channel who, channel hear (who can hear, from the encryption, verified or not), channel info, channel share (a link to give out), channel invite NAME. End with in CHANNEL for another than the chosen one, as in channel who in Lobby. ch is short for channel.
-  channel mute and channel unmute; channel read on, off or default reads its messages aloud or not, whatever the app's setting. channel volume PERCENT sets how loud it plays on every device of your account, 0 to 200, or default; a contact's own volume counts too. channel volume here PERCENT sets it for this computer only; channel volume here account follows the account's again. channel voice off mutes its voices; channel voice on hears them again. channel pin and channel unpin put it at the top of the lists or not, on every device; channel pin here and channel unpin here on this device only; channel pin here account follows the account's again.
-  channel invitations lists invitations waiting; channel invitations join N or decline N answers one; channel invitations auto on joins those from verified contacts at once, auto off has them wait.
-Contacts: contact add ADDRESS, contact remove [NAME], contact words [NAME] shows the safety words, contact verify [NAME], contact unverify [NAME], contact accept [NAME] takes their new keys. contact requests lists who added you; contact requests accept N or decline N answers one. contact report NAME REASON tells the server's moderators about someone; channel report NAME REASON does it for someone in the chosen channel. contact hear [NAME] says who can hear your conversation. contact mute [NAME], contact unmute [NAME], contact read on, off or default [NAME]. contact volume PERCENT [NAME] sets how loud they play, everywhere, channels too, on every device of your account: 0 to 200, or default. contact volume here PERCENT [NAME] sets it for this computer only; contact volume here account [NAME] follows the account's again. contact voice off [NAME] mutes their voice everywhere; contact voice on hears it again. contact pin [NAME] and contact unpin [NAME] put them at the top of the lists or not, on every device; contact pin here [NAME] and contact unpin here [NAME] on this device only; contact pin here account [NAME] follows the account's again. settings set sort added, name, online or recent orders the lists on every device; settings set sort-here does it on this device only, or account to follow the account's.
-History: history [NAME] shows what this device kept, each item with a number. history reply N TEXT answers item N of the history last shown, and history reply last TEXT the newest message from someone else in it; the answer says which message it answers, sealed with it. history original N shows the message that item N answers. history react N EMOJI reacts to item N, and the same again takes it back. history report N REASON reports whoever sent item N to the server's moderators, with its words copied in as plain text. history emoji WORDS finds emoji by name, with their short codes: a short code such as :thumbsup: becomes the emoji in messages and reactions. history clear [NAME], or history clear all, deletes it from this device. history keep [NAME] DAYS HOURS sets how long the server keeps a conversation's messages and voice; history keep [NAME] off keeps none.
-Account: account devices lists the devices that stay logged in as you; account forget-device N logs out number N. account password changes your password and logs out your other devices. account paste asks for a Heimdall link (not shown) and opens it. account link CODE links a new device. account recovery makes a new recovery key. account recover WORDS restores keys on an unlinked device. account startover makes new keys on an unlinked device. account changekeys shuts out every other device. account login after a disconnect. account logout forgets this computer's login and keys, after asking.
-  account security shows your second factors. account totp on sets up an authenticator app; account totp confirm CODE finishes; account totp off CODE turns it off. account backup-codes CODE makes new backup codes. account passkeys lists passkeys; account passkey remove N removes one. account code CODE answers a login that asks for a code. account approve CODE logs in a browser that shows that code.
-Channel staff: channel info lists the staff (owners, admins and moderators) and the rules. Moderators: channel kick NAME puts someone out; they can come back. Each can end with in CHANNEL.
-Channel admins: channel limit SECONDS, ban NAME, unban NAME, keep DAYS HOURS or keep off, quality LOWEST HIGHEST or quality any; channel mod NAME makes someone a moderator, channel unstaff NAME takes them off the staff. Each can end with in CHANNEL. channel welcome TEXT or welcome off sets the chosen channel's welcome message.
-Channel owners: channel admin NAME and channel owner NAME, or channel staff NAME LEVEL (owner, admin, moderator or none), choose the staff. channel private makes it invite-only, channel public makes it public. channel close closes it for everyone: its history and settings are deleted on the server, and this cannot be undone.
-Invitations: server invite create makes a code that lets one person sign up, even when sign-ups are closed; admins may add how many people and how many days, as in server invite create 5 30. server invite list lists those waiting; server invite revoke ID withdraws one. Members may make them only if the server allows it.
-Server: server motd says the server's message of the day again; it is said by itself when you log in only if it changed.
-Server moderators: server shows what your role lets you see, with the reports waiting; server reports does too. server dismiss N deletes report N once it is dealt with. server channels lists the server's channels; server close CHANNEL closes one for everyone; server channel-remove NAME from CHANNEL keeps someone out of one, and server channel-allow NAME in CHANNEL lets them back. An invite-only channel goes by its room from server channels.
-Server admins: server shows the settings, who is waiting and the accounts too. server signups closed, approval or open. server approve NAME, reject NAME, disable NAME, enable NAME. server announce TEXT tells everyone. server motd TEXT sets the message of the day; server motd off clears it. server block NAME stops anyone making a public channel by that name; server unblock NAME allows it again.
-Server owners: server restart 5m REASON restarts the server in five minutes, telling everyone now and as it comes closer; the reason is optional. server restart off calls it off. server turn 90s sets the longest turn anywhere on the server, up to 10m. server set NAME VALUE changes any server setting: name (off for none), signups, turn, text-days, text-count, voice-hours, voice-count, member-invites (on or off), invite-days, invites-per-member, announcement-days, public-channels and private-channels (everyone, staff or nobody), channels-per-account and members-per-channel (0 for no limit), auto-join (channels everyone joins once, separated by commas, or none). server staff NAME moderator, admin or none chooses its staff; owners are made on the server itself.
-Audio: audio says the microphone and speakers in use, and whether you are deafened. audio devices lists them, numbered; audio microphone N and audio speakers N choose one, or default. audio deafen stops every voice playing, and again starts them; audio deafen on or off for one way. audio vox turns hands-free on or off: your turn starts when you speak and ends once you stop. They hold for every Heimdall app on this computer.
+  channel who, channel hear (who can hear, from the encryption, verified or not), channel info, channel share (its invite link), channel invite NAME. End with in CHANNEL for a channel other than the selected one, as in channel who in Lobby. ch is short for channel.
+  channel mute and channel unmute mute or unmute its notifications (messages and nudges). channel voice off (or mute) mutes voice in it; channel voice on (or unmute) unmutes it. channel read on, off or default reads its messages aloud or not, whatever the app setting. channel volume PERCENT sets how loud it plays on every device of your account, 0 to 200, or default; a contact's own volume counts too. channel volume here PERCENT sets it for this computer only; channel volume here account follows the account's again. channel pin and channel unpin put it at the top of the lists or not, on every device; channel pin here and channel unpin here on this device only; channel pin here account follows the account's again.
+  channel invites lists channel invites waiting; channel invites join N or decline N answers one; channel invites auto on joins those from verified contacts automatically, auto off has them wait.
+Contacts: contact add ADDRESS, contact remove [NAME], contact words [NAME] shows the safety words, contact verify [NAME], contact unverify [NAME], contact accept [NAME] accepts their new keys. contact requests lists contact requests; contact requests accept N or decline N answers one. contact report NAME REASON tells the server's moderators about someone; channel report NAME REASON does it for someone in the selected channel. contact hear [NAME] says who can hear your conversation. contact mute [NAME] and contact unmute [NAME] mute or unmute their notifications (messages and nudges). contact voice off [NAME] mutes their voice everywhere, channels included; contact voice on [NAME] unmutes it. contact read on, off or default [NAME]. contact volume PERCENT [NAME] sets how loud they play, everywhere, channels too, on every device of your account: 0 to 200, or default. contact volume here PERCENT [NAME] sets it for this computer only; contact volume here account [NAME] follows the account's again. contact pin [NAME] and contact unpin [NAME] put them at the top of the lists or not, on every device; contact pin here [NAME] and contact unpin here [NAME] on this device only; contact pin here account [NAME] follows the account's again. settings set sort added, name, online or recent orders the lists on every device; settings set sort-here does it on this device only, or account to follow the account's.
+History: history [NAME] shows what this device saved, each item with a number. history reply N TEXT answers item N of the history last shown, and history reply last TEXT the newest message from someone else in it; which message it answers is encrypted with the reply. history original N shows the message that item N answers. history react N EMOJI reacts to item N, and the same again removes the reaction. history report N REASON reports whoever sent item N to the server's moderators, with its words copied in as plain text. history emoji WORDS finds emoji by name, with their short codes: a short code such as :thumbsup: becomes the emoji in messages and reactions. history clear [NAME], or history clear all, deletes it from this device. history keep [NAME] DAYS HOURS sets how long the server keeps a conversation's messages and voice; history keep [NAME] off keeps none.
+Account: account devices lists your logged-in devices; account logout-device N (or forget-device N) logs out number N. account password changes your password and logs out your other devices. account paste asks for a Heimdall link (not shown) and opens it. account link CODE links a new device. account recovery creates a new recovery key. account recover WORDS restores keys on an unlinked device. account startover makes new keys on an unlinked device. account changekeys makes new keys and logs out every other device. account login after a disconnect. account logout forgets this computer's login and keys, after asking.
+  account security shows your two-step verification. account totp on sets up an authenticator app; account totp confirm CODE finishes; account totp off CODE turns it off. account backup-codes CODE creates new backup codes. account passkeys lists passkeys; account passkey remove N removes one. account code CODE answers a login that asks for a code. account approve CODE logs in a browser that shows that code.
+Channel staff: channel info lists the staff (owners, admins and moderators) and the rules. Moderators: channel kick NAME removes someone; they can rejoin. Each can end with in CHANNEL.
+Channel admins: channel limit SECONDS sets the talk time limit; channel ban NAME, unban NAME, keep DAYS HOURS or keep off, quality LOWEST HIGHEST or quality any. channel mod NAME makes someone a moderator, channel unstaff NAME removes their role. Each can end with in CHANNEL. channel welcome TEXT or welcome off sets the selected channel's welcome message.
+Channel owners: channel admin NAME and channel owner NAME, or channel staff NAME LEVEL (owner, admin, moderator or none), set someone's role. channel private makes it invite-only, channel public makes it public. channel delete (or close) deletes it for everyone: its history and settings are deleted on the server, and this cannot be undone.
+Invites: server invite create creates a code that lets one person sign up, even when sign-ups are closed; admins can add the number of people and days, as in server invite create 5 30. server invite list lists unused invites; server invite revoke ID revokes one. Members can create them only if the server allows it.
+Server: server motd says the server's message of the day again; it is said automatically when you log in only if it changed.
+Server moderators: server shows what your role lets you see, with the reports waiting; server reports does too. server dismiss N deletes report N once it is dealt with. server channels lists the server's channels; server delete CHANNEL (or close) deletes one for everyone; server channel-remove NAME from CHANNEL removes someone from one and stops them rejoining, and server channel-allow NAME in CHANNEL lets them back. An invite-only channel goes by its ID from server channels.
+Server admins: server shows the settings, sign-up requests and the accounts too. server signups closed, approval or open. server approve NAME, reject NAME, disable NAME, enable NAME. server approve-bot NAME and reject-bot NAME answer bot requests; reject-bot also removes the bot label. server announce TEXT sends an announcement to everyone. server motd TEXT sets the message of the day; server motd off clears it. server block NAME stops anyone creating a public channel by that name; server unblock NAME allows it again.
+Server owners: server restart 5m REASON restarts the server in five minutes, warning everyone now and as it gets closer; the reason is optional. server restart off cancels it. server talk-limit 90s (or turn 90s) sets the talk time limit for the whole server, up to 10m. server set NAME VALUE changes any server setting: name (off for none), signups, talk-limit, text-days, text-count, voice-hours, voice-count, member-invites (on or off), invite-days, invites-per-member, announcement-days, public-channels and private-channels (everyone, staff or nobody), channels-per-account and members-per-channel (0 for no limit), auto-join (channels everyone joins once, separated by commas, or none). server staff NAME moderator, admin or none sets someone's role; owners are made on the server itself.
+Audio: audio says the microphone and speakers in use, and whether you are deafened. audio devices lists them, numbered; audio microphone N and audio speakers N choose one, or default. audio deafen stops every voice playing, and again starts them; audio deafen on or off for one way. audio vox (or audio voice-activity) turns voice activity on or off: talking starts when you speak and stops when you go quiet. They hold for every Heimdall app on this computer.
 Settings: settings list shows every setting, its value and what it does. settings get NAME; settings set NAME VALUE, as in settings set display-name Sam Jones or settings set say-listeners off.
-Sounds: sounds show lists each sound, numbered, on or off; sounds play N plays one, sounds off N and sounds on N turn it off and on, sounds set N FILE gives it your own file, sounds reset N the built-in one. sounds volume PERCENT sets how loud sounds play, 0 to 100, 50 at first. sounds lists the sound packs. sounds NAME uses one; sounds built-in goes back to the built-in sounds. sounds new NAME makes a pack from the built-in sounds, to change. sounds play plays them all.
+Sounds: sounds show lists each sound, numbered, on or off; sounds play N plays one, sounds off N and sounds on N turn it off and on, sounds set N FILE gives it your own file, sounds reset N the built-in one. sounds volume PERCENT sets how loud sounds play, 0 to 100, 50 by default. sounds lists the sound packs. sounds NAME uses one; sounds built-in goes back to the built-in sounds. sounds new NAME creates a pack from the built-in sounds, to change. sounds play plays them all.
   settings report FILE saves a diagnostic report to that file, to attach to a bug report: the version, this computer's settings and the last two log files. Nothing is sent anywhere.
 Other: log off, normal, detailed or everything; everything is for hunting one bug, and goes back to normal when Heimdall next starts. quit, or F10.";
 
@@ -1197,7 +1199,7 @@ pub fn parse(line: &str, ctx: &Context) -> Input {
         (
             "account",
             "link" | "recovery" | "recover" | "startover" | "changekeys" | "login" | "logout"
-            | "password" | "devices" | "forget-device" | "paste",
+            | "password" | "devices" | "forget-device" | "logout-device" | "paste",
         ) => sub.as_str(),
         ("account", "passwd") => "password",
         (
@@ -1210,9 +1212,9 @@ pub fn parse(line: &str, ctx: &Context) -> Input {
         (
             "server",
             "signups" | "approve" | "reject" | "approve-bot" | "reject-bot" | "disable" | "enable"
-            | "announce" | "motd" | "restart" | "turn" | "set" | "make-admin" | "remove-admin"
-            | "staff" | "channels" | "close" | "channel-remove" | "channel-allow" | "block"
-            | "unblock" | "reports" | "dismiss",
+            | "announce" | "motd" | "restart" | "turn" | "talk-limit" | "set" | "make-admin"
+            | "remove-admin" | "staff" | "channels" | "close" | "delete" | "channel-remove"
+            | "channel-allow" | "block" | "unblock" | "reports" | "dismiss",
         ) => sub.as_str(),
         (_, "") => {
             return Input::Say(format!(
@@ -1251,7 +1253,7 @@ fn command(group: &str, word: &str, rest: &str, ctx: &Context) -> Input {
                         Input::Engine(Command::SetTalkMode(TalkMode::LastHeard))
                     }
                     _ => Input::Say(
-                        "Type talk mode selected, to talk to the chosen conversation, or talk mode reply, to talk to whoever talked last."
+                        "Type talk mode selected, to talk to the selected conversation, or talk mode reply, to talk to whoever talked last."
                             .into(),
                     ),
                 },
@@ -1275,7 +1277,7 @@ fn command(group: &str, word: &str, rest: &str, ctx: &Context) -> Input {
         "logout" => Input::Logout,
         "password" => Input::ChangePassword,
         "devices" => Input::Engine(Command::Send(ClientMessage::ListDevices)),
-        "forget-device" => match rest.trim().parse::<usize>() {
+        "forget-device" | "logout-device" => match rest.trim().parse::<usize>() {
             Ok(n) if n > 0 => Input::ForgetDevice(n),
             _ => need("the device's number from account devices"),
         },
@@ -1455,17 +1457,19 @@ fn command(group: &str, word: &str, rest: &str, ctx: &Context) -> Input {
             Ok(change) => admin(AdminRequest::SetSettings { change }),
             Err(e) => Input::Say(e),
         },
-        // Short for server set signups and server set turn.
+        // Short for server set signups and server set talk-limit.
         "signups" if !rest.is_empty() => match settings_change(&format!("signups {rest}")) {
             Ok(change) => admin(AdminRequest::SetSettings { change }),
             Err(e) => Input::Say(e),
         },
         "signups" => need("closed, approval or open"),
-        "turn" if !rest.is_empty() => match settings_change(&format!("turn {rest}")) {
-            Ok(change) => admin(AdminRequest::SetSettings { change }),
-            Err(e) => Input::Say(e),
-        },
-        "turn" => need("the longest turn, as in 90s or 2m"),
+        "turn" | "talk-limit" if !rest.is_empty() => {
+            match settings_change(&format!("talk-limit {rest}")) {
+                Ok(change) => admin(AdminRequest::SetSettings { change }),
+                Err(e) => Input::Say(e),
+            }
+        }
+        "turn" | "talk-limit" => need("the talk time limit, as in 90s or 2m"),
         // Short for server staff NAME admin, and NAME none.
         "make-admin" | "remove-admin" if !rest.is_empty() => admin(AdminRequest::SetRole {
             name: rest.to_string(),
@@ -1489,13 +1493,13 @@ fn command(group: &str, word: &str, rest: &str, ctx: &Context) -> Input {
             None => need("the account's name and moderator, admin or none"),
         },
         "channels" => admin(AdminRequest::Channels),
-        "close" if !rest.is_empty() => Input::Confirm(
+        "close" | "delete" if !rest.is_empty() => Input::Confirm(
             Command::ServerChannel(ServerChannelAction::Close, rest.to_string()),
             format!(
-                "Close {rest} for everyone? Its history and settings are deleted on the server, and this cannot be undone."
+                "Delete {rest} for everyone? Its history and settings are deleted on the server, and this cannot be undone."
             ),
         ),
-        "close" => need("the channel's name, or its room from server channels"),
+        "close" | "delete" => need("the channel's name, or its ID from server channels"),
         // server channel-remove NAME from CHANNEL, server channel-allow
         // NAME in CHANNEL.
         "channel-remove" | "channel-allow" => {
@@ -1569,7 +1573,7 @@ fn server_invite(args: &str) -> Input {
     match words.first().map(|w| w.to_lowercase()).as_deref() {
         Some("create" | "new" | "make") => match (number(words.get(1)), number(words.get(2))) {
             (Some(Err(_)), _) | (_, Some(Err(_))) => Input::Say(
-                "Type server invite create, then if you like how many people and how many days, as in server invite create 5 30.".into(),
+                "Type server invite create, optionally followed by the number of people and days, as in server invite create 5 30.".into(),
             ),
             (uses, days) => invite(InviteRequest::Create {
                 uses: uses.and_then(Result::ok),
@@ -1581,7 +1585,7 @@ fn server_invite(args: &str) -> Input {
             match words.get(1).and_then(|w| w.parse::<i64>().ok()) {
                 Some(id) => invite(InviteRequest::Revoke { id }),
                 None => Input::Say(
-                    "Type server invite revoke followed by the invitation's number from server invite list.".into(),
+                    "Type server invite revoke followed by the invite's number from server invite list.".into(),
                 ),
             }
         }
@@ -1602,7 +1606,7 @@ pub fn forget_device(n: usize, devices: &[DeviceInfo]) -> Result<(Command, Strin
         });
     };
     if d.this_device {
-        return Err("That is this device. To log it out for good, type account logout.".into());
+        return Err("That is this device. To log it out, type account logout.".into());
     }
     Ok((
         Command::Send(ClientMessage::ForgetDevice { device: Some(d.id) }),
@@ -1613,10 +1617,10 @@ pub fn forget_device(n: usize, devices: &[DeviceInfo]) -> Result<(Command, Strin
     ))
 }
 
-/// The devices, numbered for `account forget-device N`.
+/// The devices, numbered for `account logout-device N`.
 pub fn device_lines(devices: &[DeviceInfo]) -> String {
     if devices.is_empty() {
-        return "No device stays logged in as you.".into();
+        return "No devices are logged in.".into();
     }
     devices
         .iter()
@@ -1626,10 +1630,10 @@ pub fn device_lines(devices: &[DeviceInfo]) -> String {
         .join("\n")
 }
 
-/// The server invitations listed, one a line.
+/// The server invites listed, one a line.
 pub fn invite_lines(invites: &[InviteInfo]) -> String {
     if invites.is_empty() {
-        return "No invitations are waiting.".into();
+        return "No unused invites.".into();
     }
     invites
         .iter()
@@ -1638,7 +1642,7 @@ pub fn invite_lines(invites: &[InviteInfo]) -> String {
         .join("\n")
 }
 
-/// What to say of an invitation just made: how to pass it on.
+/// What to say of an invite just created: how to pass it on.
 pub fn invite_made(invite: &InviteInfo, code: &str, link: &str) -> String {
     let people = if invite.uses_left == 1 {
         "one person".to_string()
@@ -1646,13 +1650,13 @@ pub fn invite_made(invite: &InviteInfo, code: &str, link: &str) -> String {
         format!("{} people", invite.uses_left)
     };
     format!(
-        "Invitation {} lets {people} sign up, until {}. Give them the link, or the code with this server's address. It is shown only now.\nLink: {link}\nCode: {code}",
+        "Invite {}: {people} can sign up until {}. Give them the link, or the code with this server's address. It is shown only now.\nLink: {link}\nCode: {code}",
         invite.id,
         crate::history::when(invite.expires_at)
     )
 }
 
-/// A turn's length: a bare number is seconds, or as in 90s or 2m.
+/// A talk time limit: a bare number is seconds, or as in 90s or 2m.
 fn turn_seconds(word: &str) -> Option<u32> {
     match word.parse::<u32>() {
         Ok(seconds) => Some(seconds),
@@ -1803,7 +1807,7 @@ fn channel_command(rest: &str, ctx: &Context) -> Input {
     let need = |what: &str| Input::Say(format!("Type channel {sub} followed by {what}."));
     match sub.as_str() {
         "" => Input::Say(
-            "Type channel followed by create, join, who, hear, info, share, invite, invitations, mute or read; admins have more. help lists them."
+            "Type channel followed by create, join, who, hear, info, share, invite, invites, mute, voice or read; staff have more. help lists them."
                 .into(),
         ),
         "create" | "new" => match args.split_once(char::is_whitespace) {
@@ -1825,7 +1829,7 @@ fn channel_command(rest: &str, ctx: &Context) -> Input {
             Ok(name) if is_private(&name, ctx) => Input::Confirm(
                 Command::Remove(Target::Channel(name.clone())),
                 format!(
-                    "Leave {name}? It is invite-only, so coming back takes a new invitation, and its history on this device is deleted."
+                    "Leave {name}? It is invite-only, so rejoining needs a new invite, and its history on this device is deleted."
                 ),
             ),
             Ok(name) => Input::Engine(Command::Remove(Target::Channel(name))),
@@ -1853,7 +1857,7 @@ fn channel_command(rest: &str, ctx: &Context) -> Input {
                 (
                     None,
                     "who" | "hear" | "info" | "show" | "rules" | "share" | "link" | "private"
-                    | "public" | "mute" | "unmute" | "close",
+                    | "public" | "mute" | "unmute" | "close" | "delete",
                 ) if !args.is_empty() => ("", Some(args)),
                 (named, _) => (args, named),
             };
@@ -1952,17 +1956,19 @@ fn is_private(name: &str, ctx: &Context) -> bool {
 fn confirm_moderation(channel: &str, what: &Moderate, ctx: &Context) -> Option<String> {
     Some(match what {
         Moderate::MakePrivate => format!(
-            "Make {channel} invite-only? Its members move to a new key, the server forgets its name, and anyone else then needs an invitation."
+            "Make {channel} invite-only? The channel gets a new key, the server forgets its name, and anyone else then needs an invite to join."
         ),
         Moderate::MakePublic => format!(
-            "Make {channel} public? The server learns its name, and anyone can add it by its name."
+            "Make {channel} public? The server learns its name, and anyone on the server can find and join it by name."
         ),
         Moderate::Ban(who) if is_private(channel, ctx) => format!(
-            "Ban {who} from {channel}? They are put out and kept out, and the channel moves to a new key."
+            "Ban {who} from {channel}? They are removed and cannot rejoin, and the channel gets a new key."
         ),
-        Moderate::Ban(who) => format!("Ban {who} from {channel}? They are put out and kept out."),
+        Moderate::Ban(who) => {
+            format!("Ban {who} from {channel}? They are removed and cannot rejoin.")
+        }
         Moderate::Close => format!(
-            "Close {channel} for everyone? Its history and settings are deleted on the server, and this cannot be undone."
+            "Delete {channel} for everyone? Its history and settings are deleted on the server, and this cannot be undone."
         ),
         _ => return None,
     })
@@ -2031,16 +2037,16 @@ fn moderate(what: &str, arg: &str) -> Result<Moderate, String> {
         "private" => Ok(Moderate::MakePrivate),
         "public" => Ok(Moderate::MakePublic),
         "limit" => arg.parse::<u32>().map(Moderate::TalkLimit).map_err(|_| {
-            "Type channel limit followed by the longest turn in seconds, or 0 for the server's."
+            "Type channel limit followed by the talk time limit in seconds, or 0 for the server's."
                 .into()
         }),
         "kick" => who(Moderate::Kick),
         "ban" => who(Moderate::Ban),
         "unban" => who(Moderate::Unban),
-        "close" if !arg.is_empty() => {
-            Err("Type channel close, or channel close followed by the channel's name.".into())
-        }
-        "close" => Ok(Moderate::Close),
+        "close" | "delete" if !arg.is_empty() => Err(format!(
+            "Type channel {what}, or channel {what} followed by the channel's name."
+        )),
+        "close" | "delete" => Ok(Moderate::Close),
         // Short for channel staff NAME admin, and so on.
         "owner" | "admin" | "moderator" | "mod" => {
             let level = Level::named(if what == "mod" { "moderator" } else { what });
@@ -2174,7 +2180,7 @@ pub fn invitations(
             .and_then(|n| n.checked_sub(1))
             .and_then(|n| waiting.get(n))
             .map(|i| i.id.clone())
-            .ok_or_else(|| "Give the invitation's number from channel invitations.".to_string())
+            .ok_or_else(|| "Give the invite's number from channel invites.".to_string())
     };
     match words.first().map(|w| w.to_lowercase()).as_deref() {
         None | Some("list") => {
@@ -2203,12 +2209,12 @@ pub fn invitations(
                 })
                 .collect();
             if lines.is_empty() {
-                lines.push("No invitations waiting.".into());
+                lines.push("No channel invites waiting.".into());
             }
             lines.push(if auto_join {
-                "Invitations from verified contacts join you at once.".into()
+                "Invites from verified contacts join automatically.".into()
             } else {
-                "Invitations wait for you to join or decline them.".into()
+                "Invites wait for you to join or decline them.".into()
             });
             Err(lines.join("\n"))
         }
@@ -2217,9 +2223,9 @@ pub fn invitations(
         Some("auto") => match words.get(1).map(|w| w.to_lowercase()).as_deref() {
             Some("on") => Ok(Command::SetAutoJoin(true)),
             Some("off") => Ok(Command::SetAutoJoin(false)),
-            _ => Err("Type channel invitations auto on, or channel invitations auto off.".into()),
+            _ => Err("Type channel invites auto on, or channel invites auto off.".into()),
         },
-        _ => Err("Type channel invitations, then join N, decline N, or auto on or off.".into()),
+        _ => Err("Type channel invites, then join N, decline N, or auto on or off.".into()),
     }
 }
 
@@ -2358,14 +2364,18 @@ pub fn audio(arg: &str, deafened: bool) -> Result<Command, String> {
             _ => Err("Type audio deafen, or audio deafen on or off.".into()),
         },
         "undeafen" => Ok(Command::SetDeafened(false)),
-        "vox" | "hands-free" | "handsfree" => match rest.trim().to_lowercase().as_str() {
-            "" => Ok(Command::SetVox(!crate::audio_settings::get().vox)),
-            "on" => Ok(Command::SetVox(true)),
-            "off" => Ok(Command::SetVox(false)),
-            _ => Err("Type audio vox, or audio vox on or off.".into()),
-        },
+        "vox" | "voice-activity" | "hands-free" | "handsfree" => {
+            match rest.trim().to_lowercase().as_str() {
+                "" => Ok(Command::SetVox(!crate::audio_settings::get().vox)),
+                "on" => Ok(Command::SetVox(true)),
+                "off" => Ok(Command::SetVox(false)),
+                _ => Err(
+                    "Type audio vox (voice activity), or audio vox on or off.".into(),
+                ),
+            }
+        }
         _ => Err(
-            "Type audio, audio devices, audio microphone N, audio speakers N, audio deafen or audio vox."
+            "Type audio, audio devices, audio microphone N, audio speakers N, audio deafen or audio vox (voice activity)."
                 .into(),
         ),
     }
@@ -2454,6 +2464,7 @@ mod tests {
         assert_eq!(audio("deafen off", false), Ok(Command::SetDeafened(false)));
         assert_eq!(audio("vox on", false), Ok(Command::SetVox(true)));
         assert_eq!(audio("hands-free off", false), Ok(Command::SetVox(false)));
+        assert_eq!(audio("voice-activity on", false), Ok(Command::SetVox(true)));
         assert!(audio("microphone", false).is_err());
         assert!(audio("loud", false).is_err());
     }
@@ -2745,10 +2756,16 @@ mod tests {
             })
         );
         assert!(matches!(run("server reports", None), Input::AdminShow));
-        assert!(matches!(
-            run("server close Lobby", None),
-            Input::Confirm(Command::ServerChannel(ServerChannelAction::Close, c), _) if c == "Lobby"
-        ));
+        for line in ["server close Lobby", "server delete Lobby"] {
+            assert!(
+                matches!(
+                    run(line, None),
+                    Input::Confirm(Command::ServerChannel(ServerChannelAction::Close, c), q)
+                        if c == "Lobby" && q.starts_with("Delete Lobby")
+                ),
+                "{line}"
+            );
+        }
         assert!(matches!(
             run("server channel-remove Sam from Lobby", None),
             Input::Engine(Command::ServerChannel(ServerChannelAction::Remove(n), c))
@@ -2769,7 +2786,12 @@ mod tests {
             run("channel staff Sam none", Some(&lobby)),
             Input::Engine(Command::Moderate { what: Moderate::Staff(n, None), .. }) if n == "Sam"
         ));
-        for line in ["channel close", "channel close Lobby"] {
+        for line in [
+            "channel close",
+            "channel close Lobby",
+            "channel delete",
+            "channel delete Lobby",
+        ] {
             assert!(
                 matches!(
                     run(line, Some(&lobby)),
@@ -2839,7 +2861,7 @@ mod tests {
         let shown = admin_lines(true, &mut seen, Some(ServerRole::Admin), &event);
         assert!(shown.contains(&"Blocked channel names: Help.".to_string()));
         assert!(shown.contains(&"Waiting: ana.".to_string()));
-        assert!(shown.contains(&"Channels: public ones made by everyone, invite-only ones by staff; channels per account: 5; members per channel: no limit; everyone joins Lobby.".to_string()), "{shown:?}");
+        assert!(shown.contains(&"Channels: public ones created by everyone, invite-only ones by staff; channels per account: 5; members per channel: no limit; everyone joins Lobby.".to_string()), "{shown:?}");
         assert!(admin_lines(true, &mut seen, None, &Event::Say("x".into())).is_empty());
         assert_eq!(report_lines(&[]), ["No reports are waiting."]);
     }
@@ -2868,11 +2890,11 @@ mod tests {
         assert_eq!(lines[0], "2 channels on the server:");
         assert_eq!(
             lines[1],
-            "Lobby: owners kim@example.org; 12 members, 3 online now; kept out: sam@example.org."
+            "Lobby: owners kim@example.org; 12 members, 3 online now; removed: sam@example.org."
         );
         assert_eq!(
             lines[2],
-            "Invite-only, room ab12: no owners; 1 member, 0 online now."
+            "Invite-only, ID ab12: no owners; 1 member, 0 online now."
         );
         assert_eq!(server_channel_lines(&[]), ["The server has no channels."]);
     }
@@ -3345,6 +3367,10 @@ mod tests {
             Input::ForgetDevice(2)
         ));
         assert!(matches!(parse("account forget-device x"), Input::Say(_)));
+        assert!(matches!(
+            parse("account logout-device 3"),
+            Input::ForgetDevice(3)
+        ));
         let security = |line: &str| match parse(line) {
             Input::Engine(Command::Send(ClientMessage::Security { request })) => Some(request),
             Input::Confirm(Command::Send(ClientMessage::Security { request }), _) => Some(request),
@@ -3519,6 +3545,9 @@ mod tests {
             ("server turn 90s", 90),
             ("server turn 2m", 120),
             ("server turn 45", 45),
+            ("server talk-limit 90s", 90),
+            ("server set talk-limit 2m", 120),
+            ("server set turn 30", 30),
         ] {
             assert!(
                 matches!(
@@ -3548,7 +3577,7 @@ mod tests {
         assert_eq!(items[0].label(), "Lobby: channel, 3 can hear, 2 online");
         assert_eq!(
             items[1].label(),
-            "Lab: invite-only channel, nobody else can hear, nobody online, muted"
+            "Lab: invite-only channel, nobody else can hear, nobody online, notifications muted"
         );
         assert_eq!(
             items[2].label(),
