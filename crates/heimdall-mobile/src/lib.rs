@@ -47,6 +47,9 @@ pub enum MobileError {
     /// A self-check found a problem (see `checks`).
     #[error("{0}")]
     Check(String),
+    /// A browser login could not start or finish: what to show.
+    #[error("{0}")]
+    Login(String),
 }
 
 impl From<uniffi::UnexpectedUniFFICallbackError> for MobileError {
@@ -170,6 +173,12 @@ pub enum LoginSecret {
     Link {
         link: String,
     },
+    /// A browser login once approved ([`BrowserLogin::finish`]); its
+    /// server is used when `server` is empty. Its token stays in the
+    /// engine.
+    Browser {
+        login: Arc<BrowserLogin>,
+    },
     /// Make the account first, then log in.
     Signup {
         password: String,
@@ -200,6 +209,20 @@ impl TryFrom<LoginInfo> for engine::Login {
                     server = link.server;
                 }
                 engine::Secret::Token(link.token)
+            }
+            LoginSecret::Browser { login } => {
+                let Some(token) = login
+                    .token
+                    .lock()
+                    .map_err(|_| "The browser login failed.")?
+                    .take()
+                else {
+                    return Err("Approve the login in the browser first.".into());
+                };
+                if server.is_empty() {
+                    server = login.websocket.clone();
+                }
+                engine::Secret::Token(token)
             }
             LoginSecret::Signup {
                 password,
@@ -238,6 +261,92 @@ fn filter(tokens: &mut links::Tokens, event: Event) -> Option<Event> {
             }
             Some(other)
         }
+    }
+}
+
+/// Logging in through the browser: the app shows [`BrowserLogin::user_code`]
+/// and opens [`BrowserLogin::page`], where the person logs in (a passkey,
+/// a password manager, two-step verification) and approves the code.
+/// [`BrowserLogin::finish`] waits for that; then
+/// [`LoginSecret::Browser`] logs in. The login it gets is used up by the
+/// server, which gives one for this phone in its place: kept when
+/// `remember_as` is set.
+#[derive(uniffi::Object)]
+pub struct BrowserLogin {
+    user_code: String,
+    page: String,
+    expires_in_seconds: u64,
+    websocket: String,
+    waiting: std::sync::Mutex<Option<heimdall_core::oauth::DeviceLogin>>,
+    cancel: std::sync::atomic::AtomicBool,
+    token: std::sync::Mutex<Option<Hidden>>,
+}
+
+#[uniffi::export]
+impl BrowserLogin {
+    /// Finds the server (`server` as typed, or from `address`), and gets
+    /// a code to approve. Blocks: call it off the main thread.
+    #[uniffi::constructor]
+    pub fn start(
+        server: String,
+        address: String,
+        app_name: String,
+    ) -> Result<Arc<Self>, MobileError> {
+        let login = heimdall_core::oauth::DeviceLogin::start(&server, &address, &app_name)
+            .map_err(|e| MobileError::Login(format!("{e:#}.")))?;
+        Ok(Arc::new(BrowserLogin {
+            user_code: login.user_code.clone(),
+            // The page with the code filled in, where the server offers it.
+            page: login
+                .verification_uri_complete
+                .clone()
+                .unwrap_or_else(|| login.verification_uri.clone()),
+            expires_in_seconds: login.expires_in.as_secs(),
+            websocket: login.websocket.clone(),
+            waiting: std::sync::Mutex::new(Some(login)),
+            cancel: std::sync::atomic::AtomicBool::new(false),
+            token: std::sync::Mutex::new(None),
+        }))
+    }
+
+    /// The code to check on the page, such as BCDF-GHJK.
+    pub fn user_code(&self) -> String {
+        self.user_code.clone()
+    }
+
+    /// The page to open in the browser.
+    pub fn page(&self) -> String {
+        self.page.clone()
+    }
+
+    /// How long the code lasts.
+    pub fn expires_in_seconds(&self) -> u64 {
+        self.expires_in_seconds
+    }
+
+    /// Waits until the code is approved, denied or expires, or
+    /// [`BrowserLogin::cancel`]. Blocks: call it off the main thread.
+    pub fn finish(&self) -> Result<(), MobileError> {
+        let login = self
+            .waiting
+            .lock()
+            .map_err(|_| MobileError::Login("The browser login failed.".into()))?
+            .take()
+            .ok_or_else(|| MobileError::Login("This browser login was used already.".into()))?;
+        let token = login
+            .finish(&self.cancel)
+            .map_err(|e| MobileError::Login(format!("{e:#}.")))?;
+        *self
+            .token
+            .lock()
+            .map_err(|_| MobileError::Login("The browser login failed.".into()))? = Some(token);
+        Ok(())
+    }
+
+    /// Stops waiting: [`BrowserLogin::finish`] returns an error.
+    pub fn cancel(&self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -1154,6 +1263,40 @@ mod tests {
             .map(|d| d.flatten().map(|e| e.file_name()).collect())
             .unwrap_or_default();
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn a_browser_login_logs_in_once_approved_and_once_only() {
+        let browser = |token: Option<&str>| {
+            Arc::new(BrowserLogin {
+                user_code: "BCDF-GHJK".into(),
+                page: "https://heimdall.test/oauth/device".into(),
+                expires_in_seconds: 600,
+                websocket: "wss://heimdall.test/ws".into(),
+                waiting: std::sync::Mutex::new(None),
+                cancel: std::sync::atomic::AtomicBool::new(false),
+                token: std::sync::Mutex::new(token.map(Hidden::new)),
+            })
+        };
+        let info = |login: Arc<BrowserLogin>, server: &str| LoginInfo {
+            server: server.into(),
+            username: "kim@heimdall.test".into(),
+            secret: LoginSecret::Browser { login },
+            remember_as: Some("Phone".into()),
+            key_store: None,
+            keep_trying: false,
+        };
+        // Not approved yet: nothing to log in with.
+        assert!(engine::Login::try_from(info(browser(None), "")).is_err());
+        assert!(browser(None).finish().is_err());
+        // Approved: its token, at its server unless one is given.
+        let approved = browser(Some("t"));
+        let login = engine::Login::try_from(info(approved.clone(), "")).unwrap();
+        assert_eq!(login.server, "wss://heimdall.test/ws");
+        assert!(matches!(&login.secret, engine::Secret::Token(t) if t.expose() == "t"));
+        assert_eq!(login.remember_as.as_deref(), Some("Phone"));
+        // The token is used once.
+        assert!(engine::Login::try_from(info(approved, "heimdall.test")).is_err());
     }
 
     #[test]
