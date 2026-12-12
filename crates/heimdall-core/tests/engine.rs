@@ -19,7 +19,7 @@ async fn bad_password_closes_with_the_reason() {
     let Event::Closed(reason) = c.wait(|e| matches!(e, Event::Closed(_))).await else {
         unreachable!()
     };
-    assert!(reason.contains("wrong username or password"), "{reason}");
+    assert!(reason.contains("Wrong address or password"), "{reason}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -83,7 +83,7 @@ async fn talk_goes_to_the_chosen_conversation_or_whoever_talked_last() {
 
     // Nothing chosen, no one heard: said, not talked.
     kim.send(Command::Talk);
-    kim.wait_say("No conversation is chosen").await;
+    kim.wait_say("No conversation is selected").await;
     kim.send(Command::TalkReply);
     kim.wait_say("No one has talked to you yet").await;
 
@@ -160,7 +160,7 @@ async fn hands_free_talks_while_you_speak_but_never_ends_a_key_turn() {
     // On: a turn while you speak.
     kim.send(Command::SetVox(true));
     kim.wait(|e| matches!(e, Event::Vox(true))).await;
-    kim.wait_say("Hands-free on").await;
+    kim.wait_say("Voice activity on").await;
     kim.send(Command::VoiceHeard(true));
     assert_eq!(kim.wait(is_talking).await, talking(true, &echo()));
     kim.send(Command::VoiceHeard(false));
@@ -176,7 +176,7 @@ async fn hands_free_talks_while_you_speak_but_never_ends_a_key_turn() {
     assert_eq!(kim.wait(is_talking).await, talking(false, &echo()));
 
     kim.send(Command::SetVox(false));
-    kim.wait_say("Hands-free off").await;
+    kim.wait_say("Voice activity off").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -556,7 +556,7 @@ async fn admins_get_the_admin_state_and_status_is_echoed() {
             },
         },
     )));
-    kim.wait_say("the server's owners can do that").await;
+    kim.wait_say("Only server owners can do that").await;
 
     let away = Status {
         availability: Availability::Away,
@@ -586,18 +586,19 @@ async fn channel_admins_take_over_set_limits_and_ban() {
 
     // Kim made it, so Kim is its admin; Sam is not.
     sam.send(moderate(Moderate::Show));
-    sam.wait_say("Admins: Kim").await;
+    sam.wait_say("Owners: Kim").await;
     sam.send(moderate(Moderate::TalkLimit(5)));
-    sam.wait_say("Only the staff of General").await;
+    sam.wait_say("Only General's owners, admins and moderators")
+        .await;
 
     kim.send(moderate(Moderate::TalkLimit(5)));
-    sam.wait_say("can now be up to 5 seconds").await;
+    sam.wait_say("is now 5 seconds").await;
 
     // An admin takes the floor.
     sam.send(Command::TalkStart(general.clone()));
     kim.wait_say("Sam talking in General").await;
     kim.send(Command::TalkStart(general.clone()));
-    sam.wait_say("a channel admin took over").await;
+    sam.wait_say("channel staff interrupted you").await;
     sam.wait_say("Kim talking in General").await;
     kim.send(Command::TalkStop);
     sam.wait_say("Kim done").await;
@@ -653,7 +654,7 @@ async fn channel_admins_take_over_set_limits_and_ban() {
     // time the device has no signed rules saying so, only the server's
     // word, so nothing of it is taken away.
     sam.send(Command::AddChannel("General".into()));
-    sam.wait_say("The server says you are not allowed in General, but the rules its admins signed do not say so")
+    sam.wait_say("The server says you are not allowed in General, but the rules its staff signed do not say so")
         .await;
 }
 
@@ -694,7 +695,7 @@ async fn invite_only_channels_and_their_sealed_welcome() {
     sam.wait_say("Kim invites you to the invite-only channel Book club")
         .await;
     accept_invitation(&mut sam, "Book club").await;
-    sam.wait_say("Added the invite-only channel Book club")
+    sam.wait_say("Joined the invite-only channel Book club")
         .await;
     sam.wait(|e| *e == Event::Secured(club.clone())).await;
     sam.wait_say("Welcome to Book club: One chapter a week, no spoilers.")
@@ -737,8 +738,7 @@ async fn a_new_channel_starts_with_its_rules_and_invitations() {
         invite: vec!["Sam".into()],
     }));
     kim.wait_say("Created the invite-only channel Garden").await;
-    kim.wait_say("Turns in Garden can be up to 30 seconds")
-        .await;
+    kim.wait_say("Talk time limit in Garden: 30 seconds").await;
     kim.wait_say("Invited Sam to Garden").await;
 
     sam.wait_say("Kim invites you to the invite-only channel Garden")
@@ -749,7 +749,7 @@ async fn a_new_channel_starts_with_its_rules_and_invitations() {
         channel: "Garden".into(),
         what: Moderate::Show,
     });
-    sam.wait_say("Turns up to 30 seconds").await;
+    sam.wait_say("Talk time limit: 30 seconds").await;
 }
 
 /// Joins the waiting invitation to `channel`.
@@ -798,8 +798,8 @@ async fn a_ban_moves_an_invite_only_channel_to_a_new_key() {
         what: Moderate::Ban("Bo".into()),
     });
     bo.wait_say("You are not allowed in Den").await;
-    sam.wait_say("Den moved to a new key").await;
-    kim.wait_say("Den moved to a new key").await;
+    sam.wait_say("Den changed its key").await;
+    kim.wait_say("Den changed its key").await;
     sam.wait(|e| *e == Event::Secured(den.clone())).await;
     kim.wait(|e| *e == Event::Secured(den.clone())).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -815,7 +815,7 @@ async fn a_ban_moves_an_invite_only_channel_to_a_new_key() {
     // when banned, Bo has no admin key to check the move with, and hears
     // it is the server's word.
     bo.send(Command::JoinLink(link));
-    bo.wait_say("The server says Den moved to a new key").await;
+    bo.wait_say("The server says Den changed its key").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -839,7 +839,7 @@ async fn channels_turn_invite_only_and_public_again() {
     // Its rules came along.
     tokio::time::sleep(Duration::from_millis(500)).await;
     sam.send(moderate(Moderate::Show));
-    sam.wait_say("Admins: Kim").await;
+    sam.wait_say("Owners: Kim").await;
 
     kim.send(moderate(Moderate::MakePublic));
     sam.wait_say("Lab is public now").await;
@@ -872,7 +872,7 @@ async fn invitations_wait_unless_from_verified_contacts_with_auto_join() {
     };
     assert!(waiting[0].contact && !waiting[0].verified);
     sam.send(Command::DeclineInvitation(waiting[0].id.clone()));
-    sam.wait_say("Declined the invitation to Lobby").await;
+    sam.wait_say("Declined the invite to Lobby").await;
     // Invitations sent before declining are dropped if they come again; a
     // new one, sent later, is not. Times are in whole seconds.
     tokio::time::sleep(Duration::from_millis(1100)).await;
@@ -880,7 +880,7 @@ async fn invitations_wait_unless_from_verified_contacts_with_auto_join() {
     // Verified, with joining at once on.
     sam.send(Command::SetVerified("Kim".into(), true));
     sam.send(Command::SetAutoJoin(true));
-    sam.wait_say("join you at once").await;
+    sam.wait_say("join automatically").await;
     kim.send(Command::InviteToChannel {
         channel: "Lobby".into(),
         who: "Sam".into(),
@@ -947,23 +947,24 @@ async fn channel_admin_rights_are_handed_on_and_taken() {
     )
     .await;
     sam.send(moderate(Moderate::TalkLimit(7)));
-    kim.wait_say("can now be up to 7 seconds").await;
+    kim.wait_say("is now 7 seconds").await;
 
     // Taken back: Sam comes off the channel's list of admins, and what
     // Sam signs counts for nothing.
     kim.send(moderate(Moderate::Staff("Sam".into(), None)));
     wait_say_and_admin(
         &mut sam,
-        "no longer on the staff of General",
+        "You no longer have a role in General",
         "General",
         None,
     )
     .await;
     sam.send(moderate(Moderate::TalkLimit(9)));
-    sam.wait_say("Only the staff of General").await;
+    sam.wait_say("Only General's owners, admins and moderators")
+        .await;
     // Kim is still one.
     kim.send(moderate(Moderate::TalkLimit(11)));
-    sam.wait_say("can now be up to 11 seconds").await;
+    sam.wait_say("is now 11 seconds").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1007,7 +1008,7 @@ async fn admins_changing_the_rules_at_once_both_count() {
                 .wait(|e| matches!(e, Event::Say(t) if t.starts_with("General:")))
                 .await
             {
-                both = text.contains("Turns up to 20 seconds") && text.contains("Banned:");
+                both = text.contains("Talk time limit: 20 seconds") && text.contains("Banned:");
                 last = text;
             }
             if both {
@@ -1028,7 +1029,7 @@ async fn volumes_of_channels_and_people_multiply() {
     let general = share_channel(&mut kim, &mut sam, "General").await;
 
     sam.send(Command::SetVolume(general.clone(), 50));
-    sam.wait_say("General: not muted").await;
+    sam.wait_say("General: notifications on").await;
     sam.send(Command::SetVolume(Target::Contact("Kim".into()), 150));
     sam.wait_say("volume 150%").await;
 
@@ -1098,7 +1099,7 @@ async fn contacts_become_mutual_and_presence_is_announced() {
     kim.wait(|e| matches!(e, Event::Lists { contacts, .. } if contacts.iter().any(|c| c.name == "Sam" && !c.mutual)))
         .await;
     kim.send(Command::TalkStart(Target::Contact("Sam".into())));
-    kim.wait_say("has not added you back").await;
+    kim.wait_say("has not accepted your contact request").await;
 
     sam.send(Command::AddContact("Kim".into()));
     kim.wait(|e| matches!(e, Event::Lists { contacts, .. } if contacts.iter().any(|c| c.name == "Sam" && c.mutual)))
@@ -2298,10 +2299,8 @@ async fn channel_keys_never_go_to_or_come_from_a_contact_s_changed_keys() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     new_phone.send(invite());
     new_phone.wait_say("Kim is not in your contacts").await;
-    kim.wait_say(
-        "An invitation to a channel from Sam was signed with keys you have not accepted for them",
-    )
-    .await;
+    kim.wait_say("A channel invite from Sam was signed with keys you have not accepted for them")
+        .await;
 }
 
 // --- accounts from the app ------------------------------------------------
@@ -2361,7 +2360,7 @@ async fn signing_up_with_an_invitation_from_an_admin() {
 
     // Used up.
     let mut max = Client::start_with(signup_login(&server, "Max", Some(code)));
-    max.wait(|e| matches!(e, Event::Closed(why) if why.contains("invitation is not valid")))
+    max.wait(|e| matches!(e, Event::Closed(why) if why.contains("invite is not valid")))
         .await;
     root.send(Command::Send(ClientMessage::Invite {
         request: InviteRequest::List,
@@ -2404,7 +2403,7 @@ async fn devices_listed_and_the_password_changed_from_the_app() {
         current: "not the password".into(),
         new: "another good password".into(),
     });
-    laptop.wait_say("current password is not right").await;
+    laptop.wait_say("Current password is wrong").await;
     // Too short a new one is never sent.
     laptop.send(Command::ChangePassword {
         current: PASSWORD.into(),
@@ -2552,7 +2551,7 @@ async fn a_second_factor_is_asked_for_at_login() {
     // Giving up ends the login quietly.
     fourth.send(Command::Quit);
     let closed = fourth.wait(|e| matches!(e, Event::Closed(_))).await;
-    assert_eq!(closed, Event::Closed("Login cancelled.".into()));
+    assert_eq!(closed, Event::Closed("Login canceled.".into()));
 
     // A wrong password is found out here, before any code.
     let mut wrong = Client::start(&server, "Kim", "not the password");

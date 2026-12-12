@@ -1798,20 +1798,22 @@ impl Tone {
             Tone::ConnectionLost => "The connection is lost or the session ends",
             Tone::ContactOnline => "A contact comes online",
             Tone::ContactOffline => "A contact goes offline",
-            Tone::CutOff => "Your turn is ended for you: time limit, admin or room",
-            Tone::TimeWarning => "Five seconds of your turn are left",
+            Tone::CutOff => {
+                "You are cut off: talk time limit, an admin interrupts, or the conversation closes"
+            }
+            Tone::TimeWarning => "Five seconds of talk time left",
             Tone::Invitation => "Someone invites you to a channel",
             Tone::ContactRequest => "Someone asks to add you as a contact",
             Tone::Reply => "Someone answers one of your messages",
             Tone::Reaction => "Someone reacts to one of your messages",
-            Tone::Deafened => "You deafen this device",
-            Tone::Undeafened => "You undeafen it",
-            Tone::ChannelChanged => "You choose another conversation to talk to",
+            Tone::Deafened => "You deafen",
+            Tone::Undeafened => "You undeafen",
+            Tone::ChannelChanged => "You select another conversation to talk to",
             Tone::KeysChanged => "A contact's keys changed",
-            Tone::Message => "A text message comes",
+            Tone::Message => "A text message arrives",
             Tone::MessageSent => "Your text message is sent",
             Tone::Nudge => "Someone nudges you",
-            Tone::Missed => "Turns you missed wait to be played",
+            Tone::Missed => "Missed voice messages are waiting",
             Tone::Announcement => "An announcement from the server's admins",
         }
     }

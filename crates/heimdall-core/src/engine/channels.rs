@@ -127,7 +127,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             .iter()
             .filter_map(|rule| match rule {
                 Moderate::TalkLimit(seconds) if *seconds > 0 => {
-                    Some(format!("Turns in {name} can be up to {seconds} seconds."))
+                    Some(format!("Talk time limit in {name}: {seconds} seconds."))
                 }
                 Moderate::History(retention) => Some(format!(
                     "{name} keeps {}.",
@@ -241,7 +241,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             return Vec::new();
         }
         self.say(format!(
-            "Created the invite-only channel {name}. Invite people to it from the Channel menu."
+            "Created the invite-only channel {name}. Invite people to it now."
         ));
         let told = self
             .first_rules_told
@@ -349,7 +349,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             Ok(data) => {
                 self.say(if trust == Trust::Stranger {
                     format!(
-                        "Invited {who} to {channel}. {who} is not in your contacts, so the invitation went to keys nobody has verified: if the server gave the wrong ones, someone else could join. Add {who} and compare safety words to be sure."
+                        "Invited {who} to {channel}. {who} is not in your contacts, so the invite went to keys nobody has verified: if the server gave the wrong ones, someone else could join. Add {who} and compare safety words to be sure."
                     )
                 } else {
                     format!("Invited {who} to {channel}.")
@@ -376,7 +376,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         if trust == Trust::Changed {
             tracing::warn!("a channel invitation signed with a key not trusted for {from}");
             self.say(format!(
-                "An invitation to a channel from {from} was signed with keys you have not accepted for them, so it was ignored."
+                "A channel invite from {from} was signed with keys you have not accepted for them, so it was ignored."
             ));
             return Vec::new();
         }
@@ -422,10 +422,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             format!(" {from} is not in your contacts.")
         };
         self.say(format!(
-            "{from} invites you to {kind}{channel}.{stranger} Join or decline it in Invitations."
+            "{from} invites you to {kind}{channel}.{stranger} Join or decline it in Invites and requests."
         ));
         self.notify(
-            "Invitation",
+            "Channel invite",
             &format!("{from} invites you to {kind}{channel}."),
         );
         let invitation = Invitation {
@@ -471,7 +471,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         };
         if !self.room_clean(id) {
             self.say(format!(
-                "Checking who is in {channel}, or taking out someone who should not be there. Try again in a moment."
+                "Checking who is in {channel} and removing anyone who should not be there. Try again in a moment."
             ));
             return Vec::new();
         }
@@ -677,7 +677,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 self.moves.remove(id);
                 let name = self.room_name(id);
                 self.say(format!(
-                    "Could not move {name} to a new key: {message}. Anyone it should shut out may still hold the old key. It is tried again when you next connect."
+                    "Could not change {name}'s encryption key: {message}. Anyone it should shut out may still hold the old key. It is tried again when you next connect."
                 ));
                 Some(Vec::new())
             }
@@ -1022,7 +1022,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     r.moved = None;
                 }
                 self.say(format!(
-                    "The server said {name} moved, but its admins did not sign that move, or it is an old one, so it was ignored."
+                    "The server said {name} changed its key, but its staff did not sign that change, or it is an old one, so it was ignored."
                 ));
                 return Vec::new();
             }
@@ -1083,11 +1083,11 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         let checked = m.checked;
         self.say(if checked {
             format!(
-                "{name} moved to a new key that this device was not given, so you cannot hear it now. Ask a member for a new invitation. Its history stays here."
+                "{name} changed its key, and this device was not given the new one, so you cannot hear it now. Ask a member for a new invite. Its history stays here."
             )
         } else {
             format!(
-                "The server says {name} moved to a new key, which this device cannot check or follow. Ask a member for a new invitation."
+                "The server says {name} changed its key, which this device cannot check or follow. Ask a member for a new invite."
             )
         });
         Vec::new()
@@ -1110,12 +1110,14 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             self.people_changed = true;
         }
         self.say(match (was_private, public) {
-            (_, true) => format!("{name} is public now: anyone can add it by its name."),
+            (_, true) => {
+                format!("{name} is public now: anyone on the server can find and join it by name.")
+            }
             (false, false) => format!(
-                "{name} is invite-only now: its members moved to a new key, and others need an invitation."
+                "{name} is invite-only now: the channel has a new key, and others need an invite."
             ),
             (true, false) => format!(
-                "{name} moved to a new key, so anyone shut out cannot come back with the old one."
+                "{name} changed its key, so anyone shut out cannot rejoin with the old one."
             ),
         });
         let k = heimdall_proto::channel_key(name);
@@ -1187,7 +1189,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         if public && self.has_channel(&channel) {
             // Its key comes from its name, so it cannot go under another.
             self.say(format!(
-                "You have another channel called {channel}. Remove it first to add this one."
+                "You are in another channel called {channel}. Leave it first to join this one."
             ));
             return Vec::new();
         }
@@ -1200,8 +1202,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         self.say(match (from, public) {
             (Some(from), true) => format!("{from} added you to {name}."),
             (Some(from), false) => format!("{from} added you to the invite-only channel {name}."),
-            (None, true) => format!("Added {name}."),
-            (None, false) => format!("Added the invite-only channel {name}."),
+            (None, true) => format!("Joined {name}."),
+            (None, false) => format!("Joined the invite-only channel {name}."),
         });
         let k = heimdall_proto::channel_key(&name);
         let room_key = to_b64(&key);
@@ -1258,14 +1260,14 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             .find(|i| i.id() == id)
             .cloned()
         else {
-            self.say("That invitation is no longer waiting.");
+            self.say("That invite is no longer waiting.");
             return Vec::new();
         };
         let Some(key) = from_b64(&invite.key).and_then(|k| <[u8; 32]>::try_from(k).ok()) else {
             return Vec::new();
         };
         if !join {
-            self.say(format!("Declined the invitation to {}.", invite.channel));
+            self.say(format!("Declined the invite to {}.", invite.channel));
             let room = RoomKey::from_bytes(key).id();
             return self.edit(move |v| {
                 v.invitations.retain(|i| i.key != invite.key);
@@ -1350,9 +1352,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
 
     pub(super) fn set_auto_join(&mut self, on: bool) -> Vec<Out> {
         self.say(if on {
-            "Invitations from verified contacts now join you at once."
+            "Invites from verified contacts now join automatically."
         } else {
-            "Invitations now wait for you to join or decline them."
+            "Invites now wait for you to join or decline them."
         });
         self.edit(move |v| v.auto_join = on)
     }

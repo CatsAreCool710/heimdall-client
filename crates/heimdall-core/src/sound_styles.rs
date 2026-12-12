@@ -72,7 +72,7 @@ impl SoundStyle {
     pub fn describe(self) -> &'static str {
         match self {
             SoundStyle::Dispatch => {
-                "A business radio: a quick high talk permit, a low bonk when someone else is talking, and a data burst as someone starts"
+                "A business radio: a quick high go-ahead tone, a low busy tone when someone else is talking, and a data burst as someone starts"
             }
             SoundStyle::Handheld => {
                 "A walkie-talkie: a chirp to talk, a roger beep as you let go, and a squelch tail as others stop"
@@ -81,7 +81,7 @@ impl SoundStyle {
                 "A digital radio: short chirps, and a warbled squawk as others start and stop"
             }
             SoundStyle::Soft => "Gentle plucks and tones, with no radio sounds",
-            SoundStyle::Classic => "Plain beeps, as Heimdall first had",
+            SoundStyle::Classic => "Plain beeps, Heimdall's original sounds",
         }
     }
 

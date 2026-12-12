@@ -342,18 +342,18 @@ pub fn command(arg: &str) -> String {
         "play" | "test" => {
             crate::audio::preview(Tone::ALL.to_vec());
             let names: Vec<&str> = Tone::ALL.iter().map(|t| t.describe()).collect();
-            format!("Playing every sound in turn: {}.", names.join("; "))
+            format!("Playing every sound, one after another: {}.", names.join("; "))
         }
         "new" if rest.is_empty() => "Type sounds new followed by the new pack's name.".into(),
         "new" => match write_default_pack(rest) {
             Ok(dir) => match choose(Some(rest)) {
                 Ok(_) => format!(
-                    "Made the sound pack {rest} in {}, and it is in use. Replace its files with your own sounds.",
+                    "Created the sound pack {rest} in {}, and it is in use. Replace its files with your own sounds.",
                     dir.display()
                 ),
-                Err(e) => format!("Made {}, but it would not load: {e:#}", dir.display()),
+                Err(e) => format!("Created {}, but it would not load: {e:#}", dir.display()),
             },
-            Err(e) => format!("Could not make the sound pack: {e:#}."),
+            Err(e) => format!("Could not create the sound pack: {e:#}."),
         },
         "built-in" | "builtin" | "default" | "off" if rest.is_empty() => match choose(None) {
             Ok(p) => chosen_text(None, &p),
@@ -525,7 +525,7 @@ pub fn preview_all() {
 /// The folder of the pack in use.
 fn current_dir() -> anyhow::Result<PathBuf> {
     let name = current().ok_or_else(|| {
-        anyhow!("the built-in sounds are in use: make a sound pack first, to hold your own")
+        anyhow!("the built-in sounds are in use: create a sound pack first, to hold your own")
     })?;
     Ok(sounds_dir()
         .ok_or_else(|| anyhow!("there is no data folder for sound packs"))?

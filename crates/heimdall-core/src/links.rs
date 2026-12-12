@@ -298,13 +298,13 @@ impl std::fmt::Display for NotSaved {
         if self.new_password {
             write!(
                 f,
-                "Could not keep the new login on this computer, so you will need your new password next time: {}.",
+                "Could not save the new login on this computer, so you will need your new password next time: {}.",
                 self.why
             )
         } else {
             write!(
                 f,
-                "Could not keep the login on this computer, so you will need your password next time: {}.",
+                "Could not save the login on this computer, so you will need your password next time: {}.",
                 self.why
             )
         }
@@ -784,7 +784,7 @@ impl HeimdallLink {
                 Ok(host) => format!("a login link for {} on {host}", l.address),
                 Err(_) => format!("a login link for {}", l.address),
             },
-            HeimdallLink::Invite(i) => format!("an invitation to sign up on {}", i.domain),
+            HeimdallLink::Invite(i) => format!("an invite to sign up on {}", i.domain),
             HeimdallLink::Channel(c) if c.key.is_some() => {
                 format!(
                     "a link to the invite-only channel {} on {}",

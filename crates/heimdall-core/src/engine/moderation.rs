@@ -349,7 +349,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 tracing::warn!(channel = %name, "admins that do not follow from the known ones");
                 if !before.broken {
                     self.say(format!(
-                        "The server gave {name} a list of admins that does not follow from the one you knew, so it and its rules are ignored."
+                        "The server gave {name} a staff list that does not follow from the one you knew, so it and its rules are ignored."
                     ));
                 }
                 (known.admins, known.pin.index, None)
@@ -377,7 +377,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             tracing::warn!(channel = %name, ?incoming, ?seen, "channel rules rolled back");
             if missing && !before.missing {
                 self.say(format!(
-                    "The server gave {name} older rules than you have seen, or none, perhaps to undo a ban. Your talk does not go to {name} until the newest rules come back."
+                    "The server gave {name} older rules than you have seen, or none, perhaps to undo a ban. Nothing you say goes to {name} until the newest rules come back."
                 ));
             } else if !missing && !before.missing && incoming.is_some() {
                 self.say(format!(
@@ -417,7 +417,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
         if before.talk_limit != 0 && before.talk_limit != talk_limit {
             self.say(format!(
-                "Turns in {name} can now be up to {talk_limit} seconds."
+                "Talk time limit in {name} is now {talk_limit} seconds."
             ));
         }
         // The roster changed who the staff are: perhaps us.
@@ -425,7 +425,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         if level != was_level {
             self.say(match level {
                 Some(level) => format!("You are now {} of {name}.", article(Some(level))),
-                None => format!("You are no longer on the staff of {name}."),
+                None => format!("You no longer have a role in {name}."),
             });
             // The lists say which channels we admin.
             self.lists_changed();
@@ -599,7 +599,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             if let Some(Target::Channel(name)) = self.rooms.get(id).map(|r| r.conversation.clone())
             {
                 self.say(format!(
-                    "Could not change the rules of {name}: other admins kept changing them at the same time. Try again."
+                    "Could not change the rules of {name}: other staff kept changing them at the same time. Try again."
                 ));
             }
             return out;
@@ -624,7 +624,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             r.opened = false;
         }
         self.say(format!(
-            "An admin put you out of {name}. It stays in your channels, with its history; it opens again when you next connect, unless they banned you."
+            "You were kicked from {name}. It stays in your channels, with its history; it opens again when you next connect, unless you were banned."
         ));
         Vec::new()
     }
@@ -649,7 +649,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             }
             tracing::warn!(channel = %name, "the server shut us out of a channel its rules do not");
             self.say(format!(
-                "The server says you are not allowed in {name}, but the rules its admins signed do not say so. It stays in your channels, with its history; remove it if you no longer want it."
+                "The server says you are not allowed in {name}, but the rules its staff signed do not say so. It stays in your channels, with its history; leave it if you no longer want it."
             ));
             return Vec::new();
         }
@@ -673,7 +673,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             return self.show_rules(channel, &id);
         }
         let Some(mine) = self.my_level(channel) else {
-            self.say(format!("Only the staff of {channel} can do that."));
+            self.say(format!(
+                "Only {channel}'s owners, admins and moderators can do that."
+            ));
             return Vec::new();
         };
         let needs = what.needs();
@@ -708,14 +710,14 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             Moderate::Show => unreachable!(),
             Moderate::TalkLimit(seconds) => {
                 self.say(if seconds == 0 {
-                    format!("Turns in {channel} now follow the server's limit.")
+                    format!("{channel} now uses the server's talk time limit.")
                 } else {
-                    format!("Turns in {channel} can be up to {seconds} seconds.")
+                    format!("Talk time limit in {channel}: {seconds} seconds.")
                 });
                 self.publish(&id, RuleChange::TalkLimit(seconds))
             }
             Moderate::Kick(name) | Moderate::Ban(name) if self.contact_address(&name) == me => {
-                self.say("You cannot put yourself out.");
+                self.say("You cannot kick yourself.");
                 Vec::new()
             }
             Moderate::Kick(name) => {
@@ -724,7 +726,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 if out.is_empty() {
                     self.say(format!("{name} is not in {channel} right now."));
                 } else {
-                    self.say(format!("Put {name} out of {channel}."));
+                    self.say(format!("Kicked {name} from {channel}."));
                 }
                 out.extend(self.tidy(&id));
                 out
@@ -737,7 +739,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 if self.is_private(channel) {
                     // They may still hold the key: the channel moves on.
                     self.say(format!(
-                        "Banned {name} from {channel}. It moves to a new key, so they cannot come back with the old one or a link."
+                        "Banned {name} from {channel}. The channel's key changes, so they cannot rejoin with the old key or a link."
                     ));
                     out.extend(self.start_move(&id, channel, false));
                 } else {
@@ -747,12 +749,14 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             }
             Moderate::Unban(name) => {
                 let address = self.contact_address(&name);
-                self.say(format!("{name} may join {channel} again."));
+                self.say(format!(
+                    "Unbanned {name} from {channel}: they can join again."
+                ));
                 self.publish(&id, RuleChange::Unban(address))
             }
             Moderate::Staff(name, level) => self.set_staff(channel, &id, &name, level, mine),
             Moderate::Close => {
-                self.say(format!("Closing {channel} for everyone."));
+                self.say(format!("Deleting {channel} for everyone."));
                 vec![room(RoomRequest::CloseChannel {
                     room: id.clone(),
                     signature: admin.sign_admin_action(&challenge, &id, "close"),
@@ -779,7 +783,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             }
             Moderate::MakePrivate => {
                 self.say(format!(
-                    "Making {channel} invite-only: its members move to a new key, and the server forgets its name."
+                    "Making {channel} invite-only: the channel gets a new key, and the server forgets its name."
                 ));
                 self.start_move(&id, channel, false)
             }
@@ -789,7 +793,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             }
             Moderate::MakePublic => {
                 self.say(format!(
-                    "Making {channel} public: the server learns its name, and anyone can add it by its name."
+                    "Making {channel} public: the server learns its name, and anyone on the server can find and join it by name."
                 ));
                 self.start_move(&id, channel, true)
             }
@@ -987,7 +991,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             parts.push(format!("You are {}.", article(Some(level))));
         }
         if info.talk_limit > 0 {
-            parts.push(format!("Turns up to {} seconds.", info.talk_limit));
+            parts.push(format!("Talk time limit: {} seconds.", info.talk_limit));
         }
         if let Some(r) = &info.rules
             && !r.banned.is_empty()

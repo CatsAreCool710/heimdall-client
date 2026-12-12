@@ -265,7 +265,7 @@ pub async fn discover_at(url: &str) -> anyhow::Result<Discovery> {
     }
     if doc.protocol != PROTOCOL_VERSION {
         anyhow::bail!(
-            "the server speaks protocol version {}, and this app speaks version {PROTOCOL_VERSION}. One of them needs updating",
+            "the server uses protocol version {} and this app uses version {PROTOCOL_VERSION}. One of them needs updating",
             doc.protocol
         );
     }
@@ -326,7 +326,7 @@ pub(crate) async fn find_server(
 }
 
 /// Said when talking to the chosen conversation with none chosen.
-pub const NOTHING_SELECTED: &str = "No conversation is chosen to talk to. Choose one in Heimdall, or name it, as in heimdall-cli talk Lobby.";
+pub const NOTHING_SELECTED: &str = "No conversation is selected to talk to. Select one in Heimdall, or name it, as in heimdall-cli talk Lobby.";
 
 /// Said when replying with no one heard from yet.
 pub const NO_ONE_HEARD: &str =
@@ -958,8 +958,8 @@ pub fn describe_device(d: &DeviceInfo) -> String {
     text
 }
 
-/// How an invitation reads in a list: "Invitation 3: 1 use left, until
-/// 17 Dec 14:05, made by Kim".
+/// How an invite reads in a list: "Invite 3: 1 use left, expires
+/// 17 Dec 14:05, created by Kim".
 pub fn describe_invite(i: &InviteInfo) -> String {
     let left = if i.uses_left == 1 {
         "1 use left".to_string()
@@ -967,11 +967,11 @@ pub fn describe_invite(i: &InviteInfo) -> String {
         format!("{} uses left", i.uses_left)
     };
     let by = match &i.by {
-        Some(by) => format!(", made by {by}"),
-        None => ", made on the server".to_string(),
+        Some(by) => format!(", created by {by}"),
+        None => ", created on the server".to_string(),
     };
     format!(
-        "Invitation {}: {left}, until {}{by}",
+        "Invite {}: {left}, expires {}{by}",
         i.id,
         crate::history::when(i.expires_at)
     )
@@ -999,16 +999,21 @@ pub enum Refusal {
 /// [`Refusal::Invalid`]; anything not known is [`Refusal::ForNow`], so a
 /// good saved login is never thrown away on a passing fault.
 pub fn refusal(message: &str) -> Refusal {
-    let m = message.trim();
+    // Older servers word these in lower case with no final stop; newer
+    // ones as sentences. Both count.
+    let m = message.trim().trim_end_matches('.').to_lowercase();
     let starts = |s: &str| m.starts_with(s);
     if m == "wrong username or password"
+        || m == "wrong address or password"
         || starts("that login link or saved login is no longer valid")
         || starts("this app was not given the right to talk")
+        || starts("this app is not allowed to talk")
     {
         Refusal::Invalid
     } else if m == "this account is disabled"
         || m == "this account is waiting for an admin to approve it"
         || starts("this server speaks protocol version")
+        || starts("this server uses protocol version")
         || m == "that device id is not valid"
     {
         Refusal::Blocked
@@ -1110,7 +1115,7 @@ pub fn volume_words(volume: Option<u16>, local: Option<u16>) -> String {
 /// What is said when someone adds you as a contact.
 pub fn contact_request_text(address: &str) -> String {
     format!(
-        "{address} wants to add you as a contact. Answer it under Invitations, or with contact requests."
+        "{address} wants to add you as a contact. Answer it under Invites and requests, or with contact requests."
     )
 }
 
@@ -2320,9 +2325,9 @@ fn set_vox(on: bool, events: &mut dyn FnMut(Event)) {
 
 fn vox_words(on: bool) -> &'static str {
     if on {
-        "Hands-free on: your turn starts when you speak and ends once you stop."
+        "Voice activity on: talking starts when you speak and stops when you go quiet."
     } else {
-        "Hands-free off: talk with the talk key."
+        "Voice activity off: talk with the push-to-talk key."
     }
 }
 
@@ -2461,7 +2466,8 @@ async fn run_kept<M: Mic, S: Speaker>(
             }
         }
         let Some(attempt) = kept.login(login) else {
-            break "The connection was lost, and this device has no login kept to come back with. Log in again.".to_string();
+            break "The connection was lost, and this device has no saved login. Log in again."
+                .to_string();
         };
         let resumed = kept.got_in;
         kept.in_now = false;
@@ -2576,8 +2582,9 @@ async fn connect(login: &Login) -> anyhow::Result<(Route, Option<String>)> {
 /// How long to wait for the server to give us the floor.
 const FLOOR_WAIT: Duration = Duration::from_secs(5);
 
-/// What the server says to a message past its budget, which it drops.
-const SLOW_DOWN: &str = "slow down";
+/// What the server says to a message past its budget, which it drops:
+/// older servers say the first, newer ones the second.
+const SLOW_DOWN: [&str; 2] = ["slow down", "You are sending too fast. Slow down."];
 
 /// How long the encoder has to hand over a turn's last frame after
 /// letting go, before the turn ends without it.
@@ -2593,7 +2600,7 @@ const LOGGED_OUT: &str = "Logged out.";
 /// How long quitting waits for changes to the vault to be saved.
 const QUIT_SAVING: Duration = Duration::from_secs(3);
 /// What a login given up while it asked for a code says.
-const LOGIN_CANCELLED: &str = "Login cancelled.";
+const LOGIN_CANCELLED: &str = "Login canceled.";
 /// The server closed the connection without saying why.
 const SERVER_CLOSED: &str = "The server closed the connection.";
 /// How long audio may wait for its turn's start message.
@@ -2655,11 +2662,11 @@ fn capitalize_sentence(text: &str) -> String {
 /// Turns an OPAQUE failure into words for the person.
 fn opaque_problem(e: heimdall_opaque::Error) -> String {
     match e {
-        heimdall_opaque::Error::WrongPassword => "wrong username or password".into(),
+        heimdall_opaque::Error::WrongPassword => "Wrong address or password.".into(),
         heimdall_opaque::Error::Malformed => {
-            "the server's answer to the login was not valid; try again".into()
+            "Login failed: the server's reply was not valid. Try again.".into()
         }
-        heimdall_opaque::Error::Internal(e) => format!("the login could not be worked out: {e}"),
+        heimdall_opaque::Error::Internal(e) => format!("Login failed: {e}"),
     }
 }
 
@@ -3701,7 +3708,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             }
             (None, None) => Vault::default(),
             (Some(_), None) => {
-                self.say("Your saved lists were sealed with keys this account no longer has, so they start empty.");
+                self.say("Your saved lists were encrypted with keys this account no longer has, so they start empty.");
                 overwrite = true;
                 Vault::default()
             }
@@ -5149,7 +5156,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             }
         };
         self.say(format!(
-            "Added {}. You can talk once they add you back.",
+            "Added {}. You can talk once they accept your contact request.",
             self.full_address(address)
         ));
         let (key, verified, new_key) = self.trust_for(&name, &key);
@@ -5217,7 +5224,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         if listing.identity.as_ref().map(|i| &i.identity_key) != Some(&invite.identity.identity_key)
         {
             self.say(format!(
-                "An invitation from {name} did not match their published keys, so it was ignored."
+                "An invite from {name} did not match their published keys, so it was ignored."
             ));
             return out;
         }
@@ -5276,7 +5283,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             Some(c) if c.key != key => {
                 tracing::warn!("an invitation signed with a key not trusted for {name}");
                 self.say(format!(
-                    "An invitation from {name} was signed with keys you have not accepted for them, so it was ignored."
+                    "An invite from {name} was signed with keys you have not accepted for them, so it was ignored."
                 ));
             }
             Some(c) => {
@@ -5583,7 +5590,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         self.speaker
             .tone(if on { Tone::Deafened } else { Tone::Undeafened });
         self.say(if on {
-            "Deafened: nobody's voice plays until you turn it off. Turns are still said."
+            "Deafened: you hear no one until you turn it off. Who is talking is still announced."
         } else {
             "Not deafened: you hear everyone again."
         });
@@ -5710,7 +5717,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
         if self.talk != Talk::Idle {
             // The last turn is still being sent.
-            return refuse(self, "Still finishing your last turn. Press again.".into());
+            return refuse(
+                self,
+                "Still sending what you just said. Press again.".into(),
+            );
         }
         // A new id for every turn: its audio opens only with it.
         let turn = new_turn();
@@ -5733,7 +5743,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     && let Some(c) = self.contact(&name).cloned()
                 {
                     if !self.mutual(&c) {
-                        return refuse(self, format!("{name} has not added you back yet."));
+                        return refuse(
+                            self,
+                            format!("{name} has not accepted your contact request yet."),
+                        );
                     }
                     if c.new_key.is_some() {
                         return refuse(
@@ -5775,9 +5788,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                         "Before you talk in {name}: {who} {have} joined since you last spoke there, and {} not verified. They will hear what you say. {}",
                         if names.len() == 1 { "is" } else { "are" },
                         if self.vox_asking {
-                            "Hands-free does not go ahead past this: press the talk key to."
+                            "Voice activity does not start past this warning: press the push-to-talk key to talk anyway."
                         } else {
-                            "Talk again to go ahead."
+                            "Press talk again to talk anyway."
                         }
                     );
                     self.speaker.tone(Tone::Busy);
@@ -5855,7 +5868,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 self.auto_quality = lower;
                 tracing::info!(quality = lower.name(), "connection poor: quality lowered");
                 self.say(format!(
-                    "Your connection could not keep up: your voice now goes at {} quality.",
+                    "Your connection could not keep up: your voice is now sent at {} quality.",
                     words(lower)
                 ));
             }
@@ -5867,7 +5880,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 self.auto_quality = higher;
                 tracing::info!(quality = higher.name(), "connection better: quality raised");
                 self.say(format!(
-                    "Your connection is better: your voice goes at {} quality again.",
+                    "Your connection is better: your voice is sent at {} quality again.",
                     words(higher)
                 ));
             }
@@ -6179,7 +6192,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     fn solo_changed(&mut self) {
         let Some(solo) = self.solo.clone() else {
             if self.streams.values().any(|i| i.ignored) {
-                self.say("Turns already under way stay silent until they end.");
+                self.say("Anyone already talking stays silent until they stop.");
             }
             return;
         };
@@ -6393,14 +6406,14 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     /// server, and the words to the user.
     fn set_up_recovery(&mut self) -> Vec<Out> {
         let Some(secret) = self.keys.secret() else {
-            self.say("This device has to be linked before it can make a recovery key.");
+            self.say("This device has to be linked before it can create a recovery key.");
             return Vec::new();
         };
         let words = heimdall_e2ee::recovery_key();
         let data = match secret.seal_for_recovery(&self.address, &words.join(" ")) {
             Ok(data) => data,
             Err(e) => {
-                self.say(format!("Could not make a recovery key: {e}."));
+                self.say(format!("Could not create a recovery key: {e}."));
                 return Vec::new();
             }
         };
@@ -6557,7 +6570,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         let safe = one_line(address, MAX_SERVER_TEXT);
         if !same_address(address, &format!("{name}@{domain}")) {
             return Some(format!(
-                "The server's answer did not add up: it named the account {safe} and {}. The session was ended.",
+                "The server's reply was inconsistent: it named the account {safe} and {}. The session was ended.",
                 one_line(&format!("{name}@{domain}"), MAX_SERVER_TEXT)
             ));
         }
@@ -6645,9 +6658,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 self.forget_history(&id);
                 let private = self.is_private(&name);
                 self.say(if private {
-                    format!("Removed {name}. To come back, you need a new invitation.")
+                    format!("Left {name}. To rejoin, you need a new invite.")
                 } else {
-                    format!("Removed {name}.")
+                    format!("Left {name}.")
                 });
                 self.edit(move |v| {
                     channels::decline(v, &id);
@@ -6926,9 +6939,9 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 if !self.told_too_slow {
                     self.told_too_slow = true;
                     self.emit(Event::Warning(if turned_off {
-                        "This device could not keep up with echo cancellation, automatic gain and noise suppression, so they were off for the rest of that turn. Turn some off in the audio settings if it happens again.".into()
+                        "This device could not keep up with echo cancellation, automatic gain and noise suppression, so they were off until you stopped talking. Turn some off in the audio settings if it happens again.".into()
                     } else {
-                        "This device cannot keep up with echo cancellation, automatic gain and noise suppression: your voice may reach others late. Turn some off in the audio settings.".into()
+                        "This device cannot keep up with echo cancellation, automatic gain and noise suppression: your voice may lag. Turn some off in the audio settings.".into()
                     }));
                 }
                 Vec::new()
@@ -7135,7 +7148,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 record,
             })]),
             Err(heimdall_opaque::Error::WrongPassword) => {
-                self.say("Your current password is not right. The password was not changed.");
+                self.say("Current password is wrong. Your password was not changed.");
                 Ok(Vec::new())
             }
             Err(e) => {
@@ -7440,7 +7453,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 self.say(restart_planned_text(seconds, reason.as_deref()));
             }
             ServerMessage::RestartCancelled => {
-                self.say("The planned server restart is called off.");
+                self.say("The planned server restart is canceled.");
             }
             ServerMessage::Restarting { seconds } => {
                 // The server closes the connection next; the session is
@@ -7453,7 +7466,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     Some(ServerRole::Owner) => "You now own the server.",
                     Some(ServerRole::Admin) => "You are now a server admin.",
                     Some(ServerRole::Moderator) => "You are now a server moderator.",
-                    None => "You are no longer on the server's staff.",
+                    None => "You no longer have a server role.",
                 });
                 self.emit(Event::AdminChanged { role });
             }
@@ -7488,7 +7501,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     address: address.clone(),
                 });
                 self.end = Some(format!(
-                    "Your account {address} is made, and waits for an admin of the server to approve it. Log in once they have."
+                    "Your account {address} is created and is waiting for an admin to approve it. Log in once they have."
                 ));
             }
             ServerMessage::PasswordChallenge {
@@ -7558,7 +7571,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 // is about something else, and the turn waits on.
                 if self.talk_to == Some(Source::Echo)
                     && self.awaiting_floor()
-                    && message == SLOW_DOWN
+                    && SLOW_DOWN.contains(&message.as_str())
                 {
                     self.refused(message)
                 } else {
@@ -7575,7 +7588,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         match event {
             RoomEvent::Ready { challenge } => {
                 if challenge.len() != 32 {
-                    self.end = Some("The server sent a bad challenge.".into());
+                    self.end = Some("Login failed: the server's reply was not valid.".into());
                     return out;
                 }
                 self.challenge = Some(challenge);
@@ -7637,7 +7650,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                         }));
                     }
                     None if create => self.say(format!(
-                        "There is a channel called {} already. Add it instead.",
+                        "There is a channel called {} already. Join it instead.",
                         query.trim()
                     )),
                     None => self.say(format!("There is no channel called {}.", query.trim())),
@@ -7739,7 +7752,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 self.keys.forget(&id);
                 self.room_gone(&id);
                 if let Target::Channel(name) = &r.conversation {
-                    self.say(format!("{name} was closed."));
+                    self.say(format!("{name} was deleted."));
                     let (name, room) = (name.clone(), id.clone());
                     out.extend(self.edit(move |v| channels::forget_channel(v, &name, &room)));
                 }
@@ -7889,10 +7902,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                     self.ignore_stream(stream, from, Source::Room(id), talker);
                     self.say(match conversation {
                         Target::Channel(c) => {
-                            format!("You're talking in {c} from another device.")
+                            format!("You are talking in {c} from another device.")
                         }
                         Target::Contact(c) => {
-                            format!("You're talking to {c} from another device.")
+                            format!("You are talking to {c} from another device.")
                         }
                     });
                     return out;
@@ -8005,9 +8018,9 @@ pub fn describe_retention(r: &Retention) -> String {
         }
     };
     format!(
-        "{} and {}",
+        "{}, and {}",
         part(r.text_days, "day", r.text_count, "messages"),
-        part(r.voice_hours, "hour", r.voice_count, "voice")
+        part(r.voice_hours, "hour", r.voice_count, "voice messages")
     )
 }
 
@@ -8475,8 +8488,10 @@ mod tests {
         use super::{Refusal, refusal};
         for m in [
             "wrong username or password",
+            "Wrong address or password.",
             "that login link or saved login is no longer valid; log in with your password",
             "this app was not given the right to talk; approve it again with talk ticked",
+            "This app is not allowed to talk. Approve it again and allow talking.",
         ] {
             assert_eq!(refusal(m), Refusal::Invalid, "{m}");
         }
@@ -8484,6 +8499,7 @@ mod tests {
             "this account is disabled",
             "this account is waiting for an admin to approve it",
             "this server speaks protocol version 9, the client speaks 8; update the client",
+            "This server uses protocol version 9 and your app uses 8. Update the app or the server.",
         ] {
             assert_eq!(refusal(m), Refusal::Blocked, "{m}");
         }
@@ -8493,6 +8509,8 @@ mod tests {
             "this account already has 8 connections; close some first",
             "server error",
             "timed out waiting for login",
+            "Login timed out. Try again.",
+            "Too many attempts. Wait a minute and try again.",
             "the server is busy; try again in a moment",
             "this login was revoked or the account disabled while logging in",
             "something new",

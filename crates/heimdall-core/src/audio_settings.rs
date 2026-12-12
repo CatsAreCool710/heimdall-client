@@ -37,7 +37,7 @@ pub const REPLAY_SPEEDS: [u16; 5] = [100, 125, 150, 175, 200];
 /// How a replay speed reads.
 pub fn replay_speed_words(percent: u16) -> String {
     match percent {
-        100 => "As it was said".into(),
+        100 => "Normal speed".into(),
         n => format!("{} times as fast", f32::from(n) / 100.0),
     }
 }
@@ -107,9 +107,9 @@ impl NoiseSuppression {
     pub fn describe(self) -> &'static str {
         match self {
             NoiseSuppression::Off => "Off",
-            NoiseSuppression::Low => "Low: some noise out, the room kept",
-            NoiseSuppression::Medium => "Medium: as much noise out as it can",
-            NoiseSuppression::High => "High: that, and silence between words",
+            NoiseSuppression::Low => "Low: removes some noise, keeps room sound",
+            NoiseSuppression::Medium => "Medium: removes as much noise as it can",
+            NoiseSuppression::High => "High: also silences gaps between words",
         }
     }
 
@@ -185,7 +185,7 @@ impl QualityChoice {
     /// How it reads in a list of choices.
     pub fn describe(self) -> &'static str {
         match self.fixed() {
-            None => "Auto: standard, lower by itself when your connection cannot keep up",
+            None => "Auto: standard, lowered automatically on a poor connection",
             Some(q) => quality_words(q),
         }
     }
@@ -200,7 +200,7 @@ pub fn quality_words(quality: Quality) -> &'static str {
         Quality::Low => "Low: about 26 kbit/s, a little less clear",
         Quality::Medium => "Medium: about 37 kbit/s",
         Quality::Standard => "Standard: about 67 kbit/s",
-        Quality::High => "High: about 91 kbit/s, full band, clearest",
+        Quality::High => "High: about 91 kbit/s, clearest",
     }
 }
 
@@ -234,9 +234,9 @@ impl WhenTooSlow {
 
     pub fn describe(self) -> &'static str {
         match self {
-            WhenTooSlow::TurnOff => "Turn them off for that turn, and say so",
-            WhenTooSlow::Warn => "Keep them on, and say your voice may come late",
-            WhenTooSlow::Nothing => "Keep them on, and say nothing",
+            WhenTooSlow::TurnOff => "Turn them off until I stop talking, and tell me",
+            WhenTooSlow::Warn => "Keep them on, and warn that my voice may lag",
+            WhenTooSlow::Nothing => "Keep them on silently",
         }
     }
 
@@ -361,8 +361,8 @@ impl Duplex {
     /// For a list of choices.
     pub fn describe(self) -> &'static str {
         match self {
-            Duplex::Full => "Full: others and sounds play while you talk",
-            Duplex::Half => "Half: nothing plays while you talk",
+            Duplex::Full => "Full duplex: hear others and sounds while you talk",
+            Duplex::Half => "Half duplex: hear nothing while you talk",
         }
     }
 

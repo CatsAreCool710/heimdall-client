@@ -37,7 +37,7 @@ async fn muted_voices_and_deafening_are_not_heard() {
 
     // Deafened: said, but not heard.
     sam.send(Command::SetVoiceMuted(Target::Contact("Kim".into()), false));
-    sam.wait_say("voice heard").await;
+    sam.wait_say("voice on").await;
     sam.send(Command::SetDeafened(true));
     sam.wait(|e| matches!(e, Event::Deafened(true))).await;
     kim.send(Command::TalkStart(general.clone()));
@@ -144,7 +144,7 @@ async fn your_other_device_says_your_turn_but_does_not_play_it() {
     // At first: the phone says it, and does not play it; Sam hears it.
     talk(&mut laptop).await;
     phone
-        .wait_say("You're talking in General from another device.")
+        .wait_say("You are talking in General from another device.")
         .await;
     assert_eq!(frames(&phone), 0, "{:?}", phone.played());
     assert!(frames(&sam) > 0, "{:?}", sam.played());

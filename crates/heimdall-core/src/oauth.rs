@@ -226,7 +226,7 @@ fn callback(path_and_query: &str, state: &str) -> Callback {
     }
     let error = get("error").unwrap_or_else(|| "no code".into());
     Callback::Refused(match error.as_str() {
-        "access_denied" => "You did not allow the app on the page".into(),
+        "access_denied" => "Access was denied on the web page".into(),
         _ => format!(
             "The server could not log the app in ({})",
             engine::printable(&error)
@@ -283,7 +283,7 @@ impl BrowserLogin {
         let started = Instant::now();
         let code = loop {
             if cancel.load(Ordering::Relaxed) {
-                anyhow::bail!("Browser login cancelled");
+                anyhow::bail!("Browser login canceled");
             }
             if started.elapsed() >= wait {
                 anyhow::bail!("The browser did not come back in time. Try again");
@@ -391,7 +391,7 @@ impl DeviceLogin {
     }
 
     /// Asks the server now and then, as often as it allows, until the code
-    /// is approved (a login token), turned down, expires, or `cancel` is
+    /// is approved (a login token), denied, expires, or `cancel` is
     /// set.
     pub fn finish(self, cancel: &AtomicBool) -> anyhow::Result<Hidden> {
         let Registration { runtime, http, .. } = self.registration;
@@ -405,7 +405,7 @@ impl DeviceLogin {
                 token = asking => token.map_err(|e| match &e {
                     oauth2::RequestTokenError::ServerResponse(r) => match r.error() {
                         oauth2::DeviceCodeErrorResponseType::AccessDenied => {
-                            anyhow::anyhow!("The login was turned down on the page")
+                            anyhow::anyhow!("The login was denied on the web page")
                         }
                         oauth2::DeviceCodeErrorResponseType::ExpiredToken => {
                             anyhow::anyhow!("The code expired before it was approved. Try again")
@@ -414,7 +414,7 @@ impl DeviceLogin {
                     },
                     _ => anyhow::anyhow!("the server did not log the app in: {e}"),
                 }),
-                _ = cancelled(cancel) => Err(anyhow::anyhow!("Login cancelled")),
+                _ = cancelled(cancel) => Err(anyhow::anyhow!("Login canceled")),
             }
         })?;
         Ok(Hidden::new(token.access_token().secret().clone()))
@@ -646,7 +646,7 @@ mod tests {
         let login = BrowserLogin::start(&server, "kim@example.org", "Heimdall test").unwrap();
         let cancel = AtomicBool::new(true);
         let e = login.finish(&cancel, Duration::from_secs(10)).unwrap_err();
-        assert!(e.to_string().contains("cancelled"), "{e}");
+        assert!(e.to_string().contains("canceled"), "{e}");
 
         let login = BrowserLogin::start(&server, "kim@example.org", "Heimdall test").unwrap();
         let url = reqwest::Url::parse(&login.url).unwrap();
@@ -665,7 +665,7 @@ mod tests {
         let e = login
             .finish(&AtomicBool::new(false), Duration::from_secs(10))
             .unwrap_err();
-        assert!(e.to_string().contains("did not allow"), "{e}");
+        assert!(e.to_string().contains("denied"), "{e}");
         assert!(browser.join().unwrap().1.contains("Not logged in"));
     }
 
@@ -685,7 +685,7 @@ mod tests {
             "asked again after pending"
         );
 
-        for (answer, words) in [(Answer::Deny, "turned down"), (Answer::Expire, "expired")] {
+        for (answer, words) in [(Answer::Deny, "denied"), (Answer::Expire, "expired")] {
             let (server, _) = pretend_server(answer);
             let login = DeviceLogin::start(&server, "kim@example.org", "Heimdall test").unwrap();
             let e = login.finish(&AtomicBool::new(false)).unwrap_err();
@@ -694,7 +694,7 @@ mod tests {
         let (server, _) = pretend_server(Answer::Approve);
         let login = DeviceLogin::start(&server, "kim@example.org", "Heimdall test").unwrap();
         let e = login.finish(&AtomicBool::new(true)).unwrap_err();
-        assert!(e.to_string().contains("cancelled"), "{e}");
+        assert!(e.to_string().contains("canceled"), "{e}");
     }
 
     #[test]
@@ -746,7 +746,7 @@ mod tests {
         assert_eq!(callback("/favicon.ico", "s1"), Callback::Other);
         assert!(matches!(
             callback("/callback?error=access_denied&state=s1", "s1"),
-            Callback::Refused(why) if why.contains("did not allow")
+            Callback::Refused(why) if why.contains("denied")
         ));
     }
 }

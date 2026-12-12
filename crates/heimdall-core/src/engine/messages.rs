@@ -766,8 +766,8 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             if let Some(conversation) = self.conversation_of(&id) {
                 let name = super::target_name(&conversation).to_string();
                 self.say(match new {
-                    1 => format!("1 missed turn in {name}."),
-                    n => format!("{n} missed turns in {name}."),
+                    1 => format!("1 missed voice message in {name}."),
+                    n => format!("{n} missed voice messages in {name}."),
                 });
             }
             self.missed_changed();
@@ -948,7 +948,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             && let Some(c) = self.contact(&name).cloned()
         {
             if !self.mutual(&c) {
-                return Err(format!("{name} has not added you back yet."));
+                return Err(format!("{name} has not accepted your contact request yet."));
             }
             if c.new_key.is_some() {
                 return Err(format!(
@@ -966,7 +966,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         }
         if !self.room_clean(&id) {
             return Err(format!(
-                "Checking who is in {name}, or taking out someone who should not be there. Try again in a moment."
+                "Checking who is in {name} and removing anyone who should not be there. Try again in a moment."
             ));
         }
         Ok(id)
@@ -1074,7 +1074,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             Target::Channel(_) => match self.admin_signature(&id, "nudge") {
                 Some(sig) => Some(sig),
                 None => {
-                    self.say(format!("Only admins of {name} can nudge it."));
+                    self.say(format!("Only {name}'s staff can nudge the whole channel."));
                     return Vec::new();
                 }
             },
@@ -1190,7 +1190,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             // or from one of the channel's admins.
             let admin = matches!(&of, Target::Channel(c) if self.is_admin_of(c));
             if !found.own && !admin {
-                self.say("Only its sender, or a channel's admins, can delete it for everyone.");
+                self.say("Only its sender, or the channel's staff, can delete it for everyone.");
                 return out;
             }
             let note = Note::Remove {
@@ -1306,7 +1306,10 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         match self.history.next_missed(&id, 0) {
             Ok(Some(item)) => self.play(id, item, true, false),
             _ => {
-                self.say(format!("No missed turns in {}.", super::target_name(&of)));
+                self.say(format!(
+                    "No missed voice messages in {}.",
+                    super::target_name(&of)
+                ));
                 Vec::new()
             }
         }
@@ -1361,7 +1364,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         let frames = match kept {
             Ok(Some(frames)) => frames,
             _ if item.seq > 0 && !paused_download => {
-                self.say("Downloading the turn.");
+                self.say("Downloading the voice message.");
                 self.replay = Some(Replay {
                     room: id.clone(),
                     item: item.id,
@@ -1381,7 +1384,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                 })];
             }
             _ => {
-                self.say("That turn's audio is gone.");
+                self.say("That voice message is no longer available.");
                 return Vec::new();
             }
         };
@@ -1431,7 +1434,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
             .open_turn_note(&id, epoch, &note)
             .filter(|(m, (t, _), _)| to_b64(t) == item.uid && m.address == item.from)
         else {
-            self.say("That turn would not open.");
+            self.say("That voice message could not be opened.");
             self.stop_replay();
             return Vec::new();
         };
@@ -1451,7 +1454,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         opened.dedup_by_key(|(n, _)| *n);
         let frames: Vec<Vec<u8>> = opened.into_iter().map(|(_, f)| f).collect();
         if frames.is_empty() {
-            self.say("That turn would not open.");
+            self.say("That voice message could not be opened.");
             self.stop_replay();
             return Vec::new();
         }
@@ -1500,7 +1503,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         if let Some(asked) = r.asked {
             if now >= asked + DOWNLOAD_WAIT {
                 self.stop_replay();
-                self.say("The turn did not come from the server.");
+                self.say("The voice message could not be downloaded.");
             }
             return Vec::new();
         }
@@ -1553,7 +1556,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         if done.chain {
             match self.history.next_missed(&done.room, done.item) {
                 Ok(Some(next)) => return self.play(done.room, next, true, true),
-                _ => self.say("No more missed turns."),
+                _ => self.say("No more missed voice messages."),
             }
         }
         Vec::new()

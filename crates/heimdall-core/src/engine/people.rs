@@ -386,7 +386,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
     pub(super) fn ask_bot(&mut self, about: Option<String>) -> Vec<Out> {
         let about = about.map(|a| a.trim().to_string());
         if about.as_ref().is_some_and(|a| a.is_empty()) {
-            self.say("Say what the bot does and who runs it, for the server's admins.");
+            self.say("Describe what the bot does and who runs it, for the server's admins.");
             return Vec::new();
         }
         vec![super::account(ClientMessage::BotRequest {
@@ -405,11 +405,11 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         self.own_bot = Some(now);
         if !first || bot || pending {
             self.say(match now {
-                (true, _) => "This account is marked as a bot: people see that it is a program.",
+                (true, _) => "This account has the bot label: people see that it is a program.",
                 (false, true) => {
-                    "Asked to be marked as a bot. It shows once a server admin approves it."
+                    "Asked for the bot label. It shows once a server admin approves it."
                 }
-                (false, false) => "This account is not marked as a bot.",
+                (false, false) => "This account does not have the bot label.",
             });
         }
         self.emit(Event::OwnBot { bot, pending });
@@ -582,7 +582,7 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
                         .collect();
                     let name = name.clone();
                     self.emit(Event::Warning(format!(
-                        "Someone besides you and {name} is in your conversation with {name}: {}. Nothing is sent there or played from there until they are taken out.",
+                        "Someone besides you and {name} is in your conversation with {name}: {}. Nothing is sent there or played from there until they are removed.",
                         names.join(", ")
                     )));
                 }
@@ -866,14 +866,22 @@ impl<M: Mic, S: Speaker> Session<'_, M, S> {
         change(&mut now);
         let name = target_name(&target).to_string();
         self.say(format!(
-            "{name}: {}{}; voice {}; messages {}; volume {}%.",
+            "{name}: {}{}; {}; messages {}; volume {}%.",
             if now.pinned { "pinned; " } else { "" },
-            if now.muted { "muted" } else { "not muted" },
-            if now.voice_muted { "muted" } else { "heard" },
+            if now.muted {
+                "notifications muted"
+            } else {
+                "notifications on"
+            },
+            if now.voice_muted {
+                "voice muted"
+            } else {
+                "voice on"
+            },
             match now.read_aloud {
                 Some(true) => "read aloud",
                 Some(false) => "not read aloud",
-                None => "read aloud as the app's setting says",
+                None => "read aloud as the app setting says",
             },
             now.volume.unwrap_or(100)
         ));
