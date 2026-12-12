@@ -2930,7 +2930,7 @@ mod tests {
         ));
         m.event(Event::Devices(devices()));
         assert!(m.log.iter().any(|l| l.starts_with("1: Phone")));
-        assert!(m.log.last().unwrap().contains("forget-device"));
+        assert!(m.log.last().unwrap().contains("logout-device"));
 
         assert!(m.submit("account forget-device 2").is_empty());
         assert!(m.log.last().unwrap().contains("account logout"));
