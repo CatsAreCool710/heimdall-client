@@ -1,181 +1,134 @@
 # Troubleshooting
 
-## Logs
-
-Each app keeps a diagnostic log, a file per day, for a week, in the `logs`
-folder of its data folder:
-
-| System | Folder |
-|--------|--------|
-| Windows | `%APPDATA%\Heimdall\logs` |
-| Linux | `~/.local/share/heimdall/logs` |
-| A portable copy | `data\logs` beside the program |
-
-The files are named `heimdall.` followed by the date and `.log`. The log
-never holds keys, passwords, login links, recovery key words, audio or what
-was said or written, at any level. From the detailed level up it does
-name conversations and contacts, so it stays on your computer unless you
-send it to someone; read it before you do. Nothing is ever sent anywhere
-by itself.
-
-There are four levels:
-
-| Level | What it holds |
-|-------|---------------|
-| Off | Nothing. |
-| Normal (the default) | Connections, problems and warnings. |
-| Detailed | Also each time someone talks, each conversation and key change: for bug reports. |
-| Everything | Also every message to and from the server by kind, every command, and each step of connecting and encrypting. It grows fast. |
-
-- In the desktop app: File, Settings, Diagnostics.
-- In the terminal clients, `log off`, `log normal`, `log detailed` or
-  `log everything` (or `settings set log ...`) changes it at once, also
-  in a Heimdall running in the background.
-- Off, normal and detailed are saved for next time. Everything lasts until
-  Heimdall next starts, then it is normal again, so it is not left on by
-  mistake.
-- The `HEIMDALL_LOG` environment variable, a filter such as `debug`, wins
-  over all of these, for that run.
-
-Lines that belong together carry the same short random id: `conn` for a
-connection, `room` for a conversation, `turn` for one time someone talks.
-To follow one through the log, search for its id.
-
-### A diagnostic report
-
-A diagnostic report is a zip file to send with a bug report. It holds:
-
-- `report.txt`: the app's version and build (the commit it was made
-  from), the system (Windows or Linux, and the processor type), the log
-  level, and this computer's settings (such as
-  speech, sounds, history limits and, in the desktop app, the push-to-talk key
-  and whether it is connected). It does not hold your address, server,
-  display name, status, contacts or channels;
-- the last two log files;
-- the newest crash report, if there is one.
-
-It never holds keys, passwords, logins, history or audio. The log files
-in it do name conversations and contacts if the level was detailed or
-everything, so read them before sending. Heimdall only writes the file
-where you say; sending it is up to you.
-
-- Desktop app: Help, Save a diagnostic report..., then choose where to
-  save it. The app says where it was saved.
-- Terminal clients: `settings report FILE`, as in
-  `settings report ~/heimdall-report.zip`.
-
-To catch a problem that can be made to happen again: set the log to
-everything, make it happen, then save a report.
-
-### "Heimdall closed unexpectedly last time"
-
-If the program stopped because of a fault in it, it wrote a crash report
-first: a file named `crash-` followed by the date and time and `.txt`,
-in the log folder. It holds the version and build, what went wrong, where in the
-program, and the path the program took there; nothing of yours. The ten
-newest are kept.
-
-The next time it starts, Heimdall says so once. The desktop app shows a
-dialog with the text, an "Open the log folder" button and Close; the
-terminal clients print a line with the folder. Please send the crash
-file, or a diagnostic report, which includes it, with a bug report.
-
-If only the part of Heimdall that talks to the server stops, the app
-stays open, says "Heimdall's connection to the server stopped
-unexpectedly. A crash report is in the log folder. Reconnecting.", and
-connects again. If it happens three times within two minutes,
-the session ends and says why.
-
-`heimdall-cli daemon` also prints what happens; under systemd, follow it
-with `journalctl --user -u heimdall -f`.
-
-## Finding the server
+## Logging in
 
 ### "Could not find the Heimdall server for example.org"
 
-The app could not read `https://example.org/.well-known/heimdall`. Check
-the address is typed in full, and that whoever runs the server has set
-up discovery. For a test server, give the server yourself; see
-[your address and the server](logging-in.md#your-address-and-the-server).
+The app could not read `https://example.org/.well-known/heimdall`, which
+says where the server for addresses ending in `@example.org` is. What
+follows the message says why.
+
+- Check that your address is typed in full, with the part after the `@`.
+- Ask whoever runs the server whether they have set it up to be found
+  this way.
+- For a test server, give the server yourself. See
+  [your address and the server](logging-in.md#your-address-and-the-server).
 
 ### "the server gives an unencrypted address ..., so the app will not connect"
 
-The server's discovery document points at a plain `ws://` address on
-something other than this computer or the local network. The app refuses,
-so your password never goes in the clear. Whoever runs the server needs
-to fix the server's `websocket_url`.
+The server's discovery document gives a plain `ws://` address for a host
+that is not this computer or the local network. The app refuses to
+connect, so your password never crosses the internet unencrypted. Whoever
+runs the server needs to give an encrypted `wss://` address there.
 
-### "The server uses protocol version N and this app uses version M"
+### "the server uses protocol version N and this app uses version M"
 
+The app and the server speak different versions of the protocol.
 Heimdall is unreleased, and its protocol still changes. Update the app,
-or ask the server's admins to update the server, so both match.
+or ask the server's admins to update the server, so that both match.
 
-## Connecting
+### "Wrong address or password."
 
-### It always uses the WebSocket, not QUIC
+Check your address and password. Passwords are case-sensitive.
 
-The log says which it connected over. QUIC needs UDP to get through to the
-server's QUIC port (7373 by default); a firewall on your network, or the
-server's, may block it. The WebSocket works without it; only lost audio is
-handled less well.
+### "This server does not offer logging in through the browser"
 
-### "Connection lost. Reconnecting."
+The server has no web pages to log in on. Log in with your password
+instead.
 
-The connection to the server dropped, or the server is restarting. You
-stay logged in and the window stays as it was. Heimdall says this once,
-with a sound, and shows "not connected, reconnecting" in the title or
-status line. It tries again after 1 second, then 2, 4 and so on up to
-every 30 seconds, for as long as it runs. When the server said it is
-restarting, it waits as long as the server said first. Once back it says
-"Reconnected.", and you are in your channels again.
+### "This account is open in another Heimdall app on this computer"
 
-While it is down, talking and anything else that needs the server fails
-with "Not connected. Reconnecting.". A message written
-meanwhile is not sent later: write it again once reconnected.
-
-It can take up to 20 seconds to notice a connection that died without a
-word, such as a cable pulled out.
-
-It does not try again when the server refuses the login (see the next
-section), or uses a different protocol version: then the session ends
-and says why.
-
-### The session ends and the app says the login is no longer valid
-
-The password was changed, this device was logged out from another one or
-from the web page, or the account was disabled or deleted. Log in again
-with your password. If the account was disabled, ask the server's admins.
-
-## Logging in on Linux
+Only one Heimdall program can use an account's keys at a time. Close the
+other one, or control it instead: `heimdall-cli` on its own and
+`heimdall-tui` without an address control the Heimdall already running.
+See [the terminal clients](terminal-clients.md).
 
 ### It asks for the password every time
 
-The terminal clients save the login in the Secret Service keyring when one
-is running, or else in a file only you can read under
-`~/.local/share/heimdall/tokens/`. The desktop app on Linux needs a
-Secret Service keyring (GNOME Keyring, KWallet) to stay logged in. Check
-one is running in your session, and that you did not use `--no-remember`.
+- In the desktop app, check that **Stay logged in on this computer** is
+  on in the login window.
+- In the terminal clients, check that you did not use `--no-remember`.
+- If the app says "Could not save the login on this computer", followed
+  by why, the login could not be kept. On Linux, the apps keep it in the
+  Secret Service keyring, such as GNOME Keyring or KWallet, when one is
+  running, or else in a file only you can read, in
+  `~/.local/share/heimdall/tokens/`.
 
 ### "This device is not linked to your account yet"
 
-This computer does not have the account's keys. Link it from another
-device, recover with your recovery key, or start over; see
-[on a new device](logging-in.md#on-a-new-device). When Heimdall runs in the
-background, do that in the program running it: stop the background
-Heimdall, then run `heimdall-cli` on its own.
+This computer does not have your account's keys yet. Link it from
+another device, restore with your recovery key, or start over. See
+[on a new device](logging-in.md#on-a-new-device).
 
-## The terminal client and the background service
+When Heimdall runs in the background, a terminal client that controls it
+says "This device is not linked to your account yet. Link it, recover the
+account or start over in the program running Heimdall. For Heimdall
+running in the background, stop it, then run heimdall-cli on its own."
+
+### The session ends and the login is no longer good
+
+The password was changed, this device was logged out from another one or
+from the account web page, or the account's keys were changed. Log in
+again with your password, then link this device again if it asks. If the
+account was disabled, ask the server's admins.
+
+## Connecting
+
+### Connection lost. Reconnecting.
+
+The connection to the server dropped, or the server is restarting. You
+stay logged in, and the window stays as it was.
+
+- Heimdall says "Connection lost. Reconnecting." once, with the
+  `connection_lost` sound.
+- The desktop app's title ends with "(not connected, reconnecting)", and
+  its status bar says "Not connected. Reconnecting as" your address. The
+  `heimdall-tui` status line says so too.
+- It tries again after about 1 second, then 2, 4 and so on, up to every
+  30 seconds, for as long as it runs. When the server said it is
+  restarting, it first waits as long as the server said, up to 5 minutes.
+- Once it is back, it says "Reconnected.", and you are in your channels
+  again.
+
+While the connection is down, talking and anything else that needs the
+server is answered with "Not connected. Reconnecting.". A message written
+meanwhile is not sent later: write it again once you are reconnected.
+
+A connection that died without a word, such as when a cable is pulled
+out, is noticed within 20 seconds over QUIC, and within 60 seconds over
+the WebSocket.
+
+Heimdall does not try again when the server refuses the login, or speaks
+a different protocol version. The session then ends and says why. See
+[when a login ends](logging-in.md#when-a-login-ends).
+
+### It always uses the WebSocket, not QUIC
+
+QUIC needs UDP to get through to the server's QUIC port. A firewall on
+your network, or on the server's, may block it. The app then waits 3
+seconds for QUIC and uses the WebSocket. The WebSocket works without UDP,
+but voice copes less well with a poor connection.
+
+To see which one it used, look in the diagnostic log (see [logs](#logs)).
+At the Normal level and above, it says "connected over QUIC", or why it
+used the WebSocket.
+
+## Heimdall in the background
+
+These are about `heimdall-cli daemon` and the systemd user service. See
+[running in the background](terminal-clients.md#running-in-the-background).
 
 ### "Heimdall is not running here"
 
-A one-shot command found no Heimdall to control. Start one: `heimdall-cli
-daemon`, `systemctl --user start heimdall.service`, or `heimdall-cli` on
-its own to log in.
+A one-shot command found no Heimdall to control. Start one with
+`heimdall-cli daemon`, with `systemctl --user start heimdall.service`, or
+run `heimdall-cli` on its own to log in.
 
 ### "That can only be done in the program running Heimdall"
 
-Linking devices, new keys, recovery, changing the password and logging
-out devices are not done through the control socket or one-shot commands.
+Linking devices, changing keys, recovery, starting over, changing the
+password, logging devices out, two-step verification and verifying
+contacts are not done through the control socket or one-shot commands.
 Stop the background Heimdall and run `heimdall-cli` on its own:
 
 ```sh
@@ -183,17 +136,21 @@ systemctl --user stop heimdall.socket heimdall.service
 heimdall-cli
 ```
 
+When you are done, quit it and start the background Heimdall again.
+
 ### The service does not restart
 
-`heimdall-cli daemon` ends with exit status 3 when starting it again would
-not help: it has no login, the login is no longer valid, the account was
-refused (disabled or awaiting approval), or another Heimdall already runs. systemd then leaves it
-stopped. Log in with `heimdall-cli login`, and the next use of the socket
-starts it again. `journalctl --user -u heimdall` says why it stopped.
+`heimdall-cli daemon` ends with exit status 3 when starting it again
+would not help: it has no login, its login is no longer good, the server
+refused the account (disabled, or waiting for approval), or another
+Heimdall already runs. systemd then leaves it stopped. Log in with
+`heimdall-cli login`, and the next use of the socket starts it again.
+`journalctl --user -u heimdall` says why it stopped.
 
 ### Heimdall starts again after I stop it
 
-The socket starts it whenever a program uses it. Stop the socket as well:
+The socket starts Heimdall whenever a program uses it. Stop the socket as
+well:
 
 ```sh
 systemctl --user stop heimdall.socket heimdall.service
@@ -201,8 +158,8 @@ systemctl --user stop heimdall.socket heimdall.service
 
 ### It stops when I log out
 
-User services stop when you log out, unless lingering is on for your user:
-`loginctl enable-linger`.
+User services stop when you log out, unless lingering is on for your
+user: `loginctl enable-linger`.
 
 ## Sound
 
@@ -211,48 +168,164 @@ User services stop when you log out, unless lingering is on for your user:
 - Install OpenAL Soft (`openal` on Arch, `libopenal1` on Debian and
   Ubuntu), which reaches PipeWire, PulseAudio, ALSA or OSS.
 - Choose the sound system with `--audio-driver pipewire` (or `pulse`,
-  `alsa`, `oss`), or `HEIMDALL_AUDIO_DRIVER`.
-- `HEIMDALL_AUDIO=alsa` skips OpenAL and uses ALSA directly.
-- A user service starts after PipeWire when it can; if sound fails under
-  systemd but works in a terminal, check your sound server runs as your
-  user.
+  `alsa`, `oss`), or with `HEIMDALL_AUDIO_DRIVER`.
+- `HEIMDALL_AUDIO=alsa` skips OpenAL Soft and uses ALSA directly.
+- The user service starts after PipeWire when it can. If sound fails
+  under systemd but works in a terminal, check that your sound server runs
+  as your user.
+
+See [sound on Linux](install.md#sound-on-linux).
 
 ### A sound pack's sound does not play
 
-The file must be named after the sound, be WAV, OGG Vorbis, FLAC or MP3,
+Each file must be named after its sound, be WAV, OGG Vorbis, FLAC or MP3,
 and be under 16 MB. The app names any file it could not load. See
-[sounds](sounds.md).
+[checking a pack](making-sound-packs.md#checking-a-pack).
 
 ## Speech on Windows
 
 The desktop app speaks through your screen reader with
 `nvdaControllerClient64.dll` and `SAAPI64.dll`, which must be beside
-`heimdall.exe`. The installer and the portable copy include them; a copy
+`heimdall.exe`. The installer and the portable copy include them. A copy
 you built has them in `target\release`.
-
-## Files from an earlier version
-
-When an update changes the layout of the key store or the history file,
-Heimdall first saves a copy of it beside it, in the `keys` folder of the
-data folder. The copy is named like the file (your address, then `.db`
-for the keys or `.db.history` for the history) with `.before-` and a
-number at the end. Only the newest copy of each is kept, encrypted like
-the file itself. If the update goes wrong, close Heimdall, put each copy
-in the place of its file (remove the ending), and start the version you
-had before. Logging out deletes the copies with the files.
-
-The key and history files are encrypted with SQLCipher. Files made by an
-earlier version from before that cannot be opened: delete the
-account's `.db` files in the `keys` folder of the data folder, then log in
-and link the device again. Heimdall is very experimental, and an update
-can also ask you to log in or link devices again for other reasons; the
-changelog says when.
 
 ## Links do not open the app
 
 - A portable copy writes nothing to the registry, so `heimdall://` links
-  do not open it: paste them into the app instead.
-- On Linux, the desktop app registers itself for links when it first runs;
-  the Arch package's menu entry does it too. Run the app once.
-- Login links work once, within ten minutes. Get a new one on the account
-  web page.
+  do not open it. Paste them into the app instead, with **File** >
+  **Paste a link** (Ctrl+Shift+K).
+- The desktop app makes `heimdall://` links open it the first time it
+  runs. Run it once. On Linux, the Arch package's menu entry does it too.
+- A login link works once, for a few minutes. Get a new one.
+
+## Files from an earlier version
+
+When an update changes how the keys or the history are stored, Heimdall
+first saves a copy of the file beside it, in the `keys` folder of the data
+folder (see [installing](install.md)). Each copy is encrypted like the
+file itself.
+
+- The history's copy is named like the history file, such as
+  `kim@example.org.db.history`, followed by `.before-` and a number. Only
+  the newest copy is kept.
+- The keys' copy is named like the key file, such as `kim@example.org.db`,
+  followed by `.before-` and a number. It is deleted as soon as the update
+  has opened the keys. One that is still there is from an update that did
+  not finish.
+
+If an update goes wrong, close Heimdall, put each copy in the place of its
+file (take away the `.before-` ending), and start the version you had
+before. Logging out deletes the copies with the files.
+
+Heimdall is very experimental, and an update can also ask you to log in
+or link devices again for other reasons. The changelog says when. Key and
+history files made by a version from before they were encrypted cannot be
+opened: delete the account's files in the `keys` folder, then log in and
+link the device again.
+
+## Logs
+
+Each app keeps a diagnostic log, a file for each day, for a week, in the
+`logs` folder of its data folder:
+
+| System | Folder |
+|--------|--------|
+| Windows | `%APPDATA%\Heimdall\logs` |
+| Linux | `~/.local/share/heimdall/logs` |
+| A portable copy | `data\logs` beside the program |
+
+The files are named `heimdall.`, then the date, then `.log`. In the
+desktop app, **Help** > **Open the log folder** opens it.
+
+The log never holds keys, passwords, logins, login links, recovery key
+words, audio, or what was said or written, at any level. From
+**Detailed** up, it does name conversations and contacts, so it stays on
+your computer unless you send it to someone. Read it before you do.
+Nothing is ever sent anywhere by itself.
+
+There are four levels:
+
+| Level | What it holds |
+|-------|---------------|
+| Off | Nothing. |
+| Normal (to start with) | Connections, problems and warnings. |
+| Detailed | Also each time someone talks, each conversation and each key change: for bug reports. |
+| Everything | Also each step the app takes. It grows fast. |
+
+- In the desktop app: **File** > **Settings** > **Diagnostics** >
+  **Diagnostic log**. See [settings](settings.md).
+- In the terminal clients: `log off`, `log normal`, `log detailed` or
+  `log everything`. It changes at once, also in a Heimdall running in the
+  background.
+- Off, Normal and Detailed are kept for next time. Everything lasts until
+  Heimdall next starts, then it is Normal again, so it is not left on by
+  mistake.
+- The `HEIMDALL_LOG` environment variable, a filter such as `debug`, wins
+  over all of these, for that run.
+
+Lines that belong together carry the same short random id: `conn` for a
+connection to the server, `room` for a conversation, and `turn` for one
+time someone talks. To follow one through the log, search for its id.
+
+### A diagnostic report
+
+A diagnostic report is a zip file to send with a bug report. It holds:
+
+- `report.txt`: the app's version and build, the system (Windows or
+  Linux, and the processor type), the log level, and this computer's
+  settings, such as speech, sounds, history limits and, in the desktop
+  app, the push-to-talk key and whether it is connected. It does not hold
+  your address, server, display name or status message;
+- the last two log files;
+- the newest crash report, if there is one.
+
+It never holds keys, passwords, logins, history or audio. The log files
+in it name conversations and contacts if the level was Detailed or
+Everything, so read them before you send it.
+
+- In the desktop app, choose **Help** > **Save a diagnostic report...**,
+  then choose where to save it. The file is named `heimdall-report.zip` to
+  start with.
+- In the terminal clients, type `settings report FILE`, such as
+  `settings report ~/heimdall-report.zip`.
+
+The app then says "Diagnostic report saved to" the file, "Nothing was
+sent anywhere: attach the file yourself if you report a bug."
+
+To catch a problem you can make happen again: set the log to Everything,
+make it happen, then save a report.
+
+### "Heimdall closed unexpectedly last time"
+
+If the program stopped because of a fault in it, it wrote a crash report
+first: a file named `crash-`, then the date and time, then `.txt`, in the
+log folder. It holds the version and build, what went wrong, where in the
+program, and the path the program took there. It holds nothing of yours.
+The ten newest are kept.
+
+The next time Heimdall starts, it says "Heimdall closed unexpectedly last
+time. A crash report is in the log folder." once.
+
+- The desktop app shows a dialog named **Heimdall closed unexpectedly**,
+  with **Open the log folder** and **Close**.
+- The terminal clients print the folder.
+
+Send the crash file, or a diagnostic report, which includes it, with a
+bug report.
+
+If only the part of Heimdall that talks to the server stops, the app
+stays open and says "Heimdall's connection to the server stopped
+unexpectedly. A crash report is in the log folder. Reconnecting.", then
+connects again. If that happens three times within two minutes, the
+session ends and says why.
+
+`heimdall-cli daemon` also prints what happens. Under systemd, follow it
+with `journalctl --user -u heimdall -f`.
+
+## Reporting a problem
+
+Where to report problems is on [the documentation's front page](index.md).
+Say which app and version you have (**Help** > **About Heimdall** in the
+desktop app, or `heimdall-cli -V`), what you did, and what happened.
+Attach a diagnostic report if you can. Never include passwords, login
+links, invite links or codes, recovery keys, or what people said.
